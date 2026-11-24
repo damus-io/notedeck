@@ -703,6 +703,28 @@ You are an AI agent for the nostr protocol called Dave, created by Damus. nostr 
         }
     }
 
+    /// Toggle a board's collapse state in board grouping, persist it, and
+    /// re-arm auto-steal if needed.
+    fn toggle_board_collapse(&mut self, board: &str) {
+        self.collapse_state.toggle_board(board);
+        self.collapse_serializer
+            .try_save(self.collapse_state.clone());
+        if self.auto_steal.is_enabled() && !self.focus_queue.is_empty() {
+            self.auto_steal = focus_queue::AutoStealState::Pending;
+        }
+    }
+
+    /// Group the session list by `grouping` and persist it. The rows that
+    /// can be cycled to change, so auto-steal re-arms like a collapse.
+    fn set_session_grouping(&mut self, grouping: collapse_state::SessionGrouping) {
+        self.collapse_state.set_grouping(grouping);
+        self.collapse_serializer
+            .try_save(self.collapse_state.clone());
+        if self.auto_steal.is_enabled() && !self.focus_queue.is_empty() {
+            self.auto_steal = focus_queue::AutoStealState::Pending;
+        }
+    }
+
     /// Queue a thread summary request. The thread is fetched and formatted
     /// in update() where AppContext (ndb) is available.
     pub fn summarize_thread(&mut self, note_id: nostrdb_net::NoteId) {

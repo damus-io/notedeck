@@ -395,6 +395,12 @@ impl Dave {
                 SessionListAction::ToggleCwdCollapse(hostname, cwd) => {
                     self.toggle_cwd_collapse(&hostname, &cwd);
                 }
+                SessionListAction::ToggleBoardCollapse(board) => {
+                    self.toggle_board_collapse(&board);
+                }
+                SessionListAction::SetGrouping(grouping) => {
+                    self.set_session_grouping(grouping);
+                }
                 SessionListAction::NewSessionInCwd(hostname, cwd) => {
                     let target_host = if hostname.is_empty() {
                         None
@@ -497,6 +503,12 @@ impl Dave {
                 }
                 SessionListAction::ToggleCwdCollapse(hostname, cwd) => {
                     self.toggle_cwd_collapse(&hostname, &cwd);
+                }
+                SessionListAction::ToggleBoardCollapse(board) => {
+                    self.toggle_board_collapse(&board);
+                }
+                SessionListAction::SetGrouping(grouping) => {
+                    self.set_session_grouping(grouping);
                 }
                 SessionListAction::NewSessionInCwd(hostname, cwd) => {
                     let target_host = if hostname.is_empty() {

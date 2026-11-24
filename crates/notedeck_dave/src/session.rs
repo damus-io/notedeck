@@ -1643,6 +1643,10 @@ pub struct SessionManager {
     /// Cached agent grouping: host → project → cwd → sessions.
     /// Rebuilt via `rebuild_groups()` when sessions change.
     host_groups: Vec<HostGroup>,
+    /// Cached agent grouping by the headway board of each session's card,
+    /// for [`SessionGrouping::Board`](crate::collapse_state::SessionGrouping::Board).
+    /// Rebuilt with `host_groups`.
+    board_groups: Vec<BoardGroup>,
     /// Whether host grouping cache must be rebuilt before reads.
     host_groups_dirty: bool,
     /// Cached chat session IDs in recency order.
@@ -1740,8 +1744,74 @@ pub struct ChainSpan {
 impl CwdGroup {
     /// The chain starting at row `index`, if one does.
     pub fn chain_at(&self, index: usize) -> Option<&ChainSpan> {
+        self.row_run().chain_at(index)
+    }
+
+    /// Its rows, as the list draws them.
+    pub fn row_run(&self) -> RowRun<'_> {
+        RowRun {
+            session_ids: &self.session_ids,
+            rows: &self.rows,
+            chains: &self.chains,
+        }
+    }
+}
+
+/// The sessions whose cards are on one headway board, for the list's
+/// [`SessionGrouping::Board`](crate::collapse_state::SessionGrouping::Board)
+/// mode. Hosts and workspaces aren't levels here: a remote session names its
+/// host on its row ([`ListRow::elsewhere`]).
+#[derive(Clone)]
+pub struct BoardGroup {
+    /// The board's slug (`headway:<board>/…`), or empty for the sessions
+    /// with no card, which list last.
+    pub board: String,
+    /// Every session listed here, in draw order, like
+    /// [`CwdGroup::session_ids`].
+    pub session_ids: Vec<SessionId>,
+    /// Where each of [`session_ids`](Self::session_ids) is drawn, parallel to it.
+    pub rows: Vec<ListRow>,
+    /// The successor chains among [`session_ids`](Self::session_ids), in order.
+    pub chains: Vec<ChainSpan>,
+}
+
+impl BoardGroup {
+    /// Whether this is the group of sessions with no card.
+    pub fn is_no_card(&self) -> bool {
+        self.board.is_empty()
+    }
+
+    /// Its rows, as the list draws them.
+    pub fn row_run(&self) -> RowRun<'_> {
+        RowRun {
+            session_ids: &self.session_ids,
+            rows: &self.rows,
+            chains: &self.chains,
+        }
+    }
+}
+
+/// One group's rows, borrowed: what the list draws for a [`CwdGroup`] or a
+/// [`BoardGroup`], whichever grouping is on.
+#[derive(Clone, Copy)]
+pub struct RowRun<'a> {
+    pub session_ids: &'a [SessionId],
+    /// Parallel to [`session_ids`](Self::session_ids).
+    pub rows: &'a [ListRow],
+    pub chains: &'a [ChainSpan],
+}
+
+impl<'a> RowRun<'a> {
+    /// The chain starting at row `index`, if one does.
+    pub fn chain_at(&self, index: usize) -> Option<&'a ChainSpan> {
         self.chains.iter().find(|c| c.start == index)
     }
+}
+
+/// The board a session's card is on, as its slug.
+fn card_board(session: &ChatSession) -> Option<&str> {
+    let card = session.details.card_ref()?;
+    Some(headway::wordid::parse_ref(card)?.board)
 }
 
 /// Fallback project slug for a root that carries no persisted slug (old events /
@@ -1792,6 +1862,37 @@ fn display_cwd(session: &ChatSession) -> String {
     }
 }
 
+/// The vectors one group's rows are appended to (see [`push_entry`]).
+struct RowsMut<'g> {
+    session_ids: &'g mut Vec<SessionId>,
+    rows: &'g mut Vec<ListRow>,
+    chains: &'g mut Vec<ChainSpan>,
+}
+
+/// Append `entry`'s sessions to `into` with their places, and its chain's
+/// span. `elsewhere` says what a session's row names about where it runs.
+fn push_entry(
+    into: RowsMut<'_>,
+    entry: lineage::Entry,
+    elsewhere: impl Fn(SessionId) -> Option<String>,
+) {
+    let start = into.session_ids.len();
+    for (&id, &place) in entry.ids.iter().zip(&entry.places) {
+        into.session_ids.push(id);
+        into.rows.push(ListRow {
+            place,
+            elsewhere: elsewhere(id),
+        });
+    }
+    if entry.chain.is_none() {
+        return;
+    }
+    into.chains.push(ChainSpan {
+        start,
+        end: into.session_ids.len(),
+    });
+}
+
 /// Append `entry`'s sessions to `group` with their places, and its chain's
 /// span. A session running somewhere other than `group`'s workspace on
 /// `hostname` says where on its row.
@@ -1801,32 +1902,123 @@ fn expand_entry(
     entry: lineage::Entry,
     sessions: &HashMap<SessionId, ChatSession>,
 ) {
-    let start = group.session_ids.len();
-    for (&id, &place) in entry.ids.iter().zip(&entry.places) {
-        let session = sessions.get(&id);
-        let elsewhere = session.and_then(|s| {
-            let cwd = s.cwd().or(s.details.cwd.as_ref())?;
-            let same_host = s.details.hostname == hostname;
-            if same_host && *cwd == group.cwd {
-                return None;
-            }
-            let shown = display_cwd(s);
-            Some(if same_host {
-                shown
-            } else {
-                format!("{}:{shown}", s.details.hostname)
-            })
-        });
-        group.session_ids.push(id);
-        group.rows.push(ListRow { place, elsewhere });
-    }
-    if entry.chain.is_none() {
-        return;
-    }
-    group.chains.push(ChainSpan {
-        start,
-        end: group.session_ids.len(),
+    let cwd = &group.cwd;
+    let into = RowsMut {
+        session_ids: &mut group.session_ids,
+        rows: &mut group.rows,
+        chains: &mut group.chains,
+    };
+    push_entry(into, entry, |id| {
+        let s = sessions.get(&id)?;
+        let session_cwd = s.cwd().or(s.details.cwd.as_ref())?;
+        let same_host = s.details.hostname == hostname;
+        if same_host && session_cwd == cwd {
+            return None;
+        }
+        let shown = display_cwd(s);
+        Some(if same_host {
+            shown
+        } else {
+            format!("{}:{shown}", s.details.hostname)
+        })
     });
+}
+
+/// Append `entry`'s sessions to a board `group`. Workspaces aren't shown in
+/// board mode, so a row names only a remote session's host.
+fn expand_board_entry(
+    group: &mut BoardGroup,
+    entry: lineage::Entry,
+    sessions: &HashMap<SessionId, ChatSession>,
+) {
+    let into = RowsMut {
+        session_ids: &mut group.session_ids,
+        rows: &mut group.rows,
+        chains: &mut group.chains,
+    };
+    push_entry(into, entry, |id| {
+        let s = sessions.get(&id)?;
+        if !s.is_remote() || s.details.hostname.is_empty() {
+            return None;
+        }
+        Some(s.details.hostname.clone())
+    });
+}
+
+/// What an entry's anchor sorts by inside its group: its card, then its
+/// title, so sessions on one card sort by its ref and their rows sit
+/// together. A chain sorts by its epic, or its first link.
+fn anchor_sort_key<'a>(
+    sessions: &'a HashMap<SessionId, ChatSession>,
+    entries: &'a HashMap<SessionId, lineage::Entry>,
+    anchor: SessionId,
+) -> &'a str {
+    let session_key = |id: SessionId| {
+        sessions
+            .get(&id)
+            .map(|s| s.details.card_ref().unwrap_or(s.details.display_title()))
+            .unwrap_or("")
+    };
+    let Some(entry) = entries.get(&anchor) else {
+        return session_key(anchor);
+    };
+    match &entry.chain {
+        Some(chain) => chain
+            .epic
+            .as_deref()
+            .unwrap_or_else(|| session_key(entry.ids[0])),
+        None => session_key(entry.ids[0]),
+    }
+}
+
+/// Group the agent sessions anchoring `entries` by the board of the anchor's
+/// card: boards by slug, then the sessions with no card; inside a board,
+/// sorted like a workspace's sessions (see [`anchor_sort_key`]), each entry
+/// followed by what nests under it.
+fn board_groups(
+    order: &[SessionId],
+    sessions: &HashMap<SessionId, ChatSession>,
+    entries: &HashMap<SessionId, lineage::Entry>,
+) -> Vec<BoardGroup> {
+    let mut groups: Vec<BoardGroup> = Vec::new();
+    for &id in order {
+        if !entries.contains_key(&id) {
+            continue;
+        }
+        let Some(session) = sessions.get(&id) else {
+            continue;
+        };
+        let board = card_board(session).unwrap_or("");
+        match groups.iter_mut().find(|g| g.board == board) {
+            Some(group) => group.session_ids.push(id),
+            None => groups.push(BoardGroup {
+                board: board.to_owned(),
+                session_ids: vec![id],
+                rows: Vec::new(),
+                chains: Vec::new(),
+            }),
+        }
+    }
+    // Boards by slug, and the sessions with no card last.
+    groups.sort_by(|a, b| {
+        a.is_no_card()
+            .cmp(&b.is_no_card())
+            .then_with(|| a.board.cmp(&b.board))
+    });
+    for group in &mut groups {
+        let key = |anchor: &SessionId| anchor_sort_key(sessions, entries, *anchor);
+        group
+            .session_ids
+            .sort_by(|a, b| key(a).cmp(key(b)).then(a.cmp(b)));
+        let anchors = std::mem::take(&mut group.session_ids);
+        for anchor in anchors {
+            let Some(entry) = entries.get(&anchor) else {
+                continue;
+            };
+            expand_board_entry(group, entry.clone(), sessions);
+        }
+    }
+    groups
 }
 
 impl Default for SessionManager {
@@ -1844,6 +2036,7 @@ impl SessionManager {
             next_id: 1,
             pending_editor: None,
             host_groups: Vec::new(),
+            board_groups: Vec::new(),
             host_groups_dirty: false,
             chat_ids: Vec::new(),
             chat_ids_dirty: false,
@@ -2105,6 +2298,19 @@ impl SessionManager {
         &self.host_groups
     }
 
+    /// Get cached agent session groups by board: board → sessions.
+    pub fn board_groups(&mut self) -> &[BoardGroup] {
+        self.ensure_grouping_cache();
+        &self.board_groups
+    }
+
+    /// The board groups as of the last regroup, for a reader that can't
+    /// borrow the manager mutably: call
+    /// [`ensure_grouping_cache`](Self::ensure_grouping_cache) first.
+    pub fn board_groups_as_built(&self) -> &[BoardGroup] {
+        &self.board_groups
+    }
+
     /// Collect unique remote hostnames from all sessions.
     pub fn remote_hostnames(&self) -> Vec<String> {
         let mut hosts: Vec<String> = self
@@ -2125,8 +2331,9 @@ impl SessionManager {
         &self.chat_ids
     }
 
-    /// Session IDs in visual/display order (host → project → cwd groups, then
-    /// chats), filtered by collapse state. Sessions inside a collapsed host,
+    /// Session IDs in visual/display order (host → project → cwd groups, or
+    /// boards in [`SessionGrouping::Board`](crate::collapse_state::SessionGrouping::Board),
+    /// then chats), filtered by collapse state. Sessions inside a collapsed host,
     /// project, or workspace folder are excluded — this must mirror what
     /// `session_list` renders so keyboard nav lands only on visible rows.
     pub fn visual_order(
@@ -2135,6 +2342,15 @@ impl SessionManager {
     ) -> Vec<SessionId> {
         self.ensure_grouping_cache();
         let mut ids = Vec::new();
+        if collapse.grouping() == crate::collapse_state::SessionGrouping::Board {
+            for board in &self.board_groups {
+                if !collapse.is_board_collapsed(&board.board) {
+                    ids.extend_from_slice(&board.session_ids);
+                }
+            }
+            ids.extend_from_slice(&self.chat_ids);
+            return ids;
+        }
         for host_group in &self.host_groups {
             if collapse.is_host_collapsed(&host_group.hostname) {
                 continue;
@@ -2225,6 +2441,7 @@ impl SessionManager {
         self.lineage_edges = walked.edges;
         let mut entries: HashMap<SessionId, lineage::Entry> =
             walked.entries.into_iter().map(|e| (e.anchor, e)).collect();
+        self.board_groups = board_groups(&self.order, &self.sessions, &entries);
 
         for &id in &self.order {
             let Some(session) = self.sessions.get(&id) else {
@@ -2316,27 +2533,8 @@ impl SessionManager {
                     .sort_by(|a, b| a.display_cwd.cmp(&b.display_cwd));
 
                 for cwd_group in &mut project.cwd_groups {
-                    // By card, then title: sessions on one card sort by its
-                    // ref, so their rows sit together. A chain sorts by its
-                    // epic, or its first link.
-                    let session_key = |id: SessionId| {
-                        self.sessions
-                            .get(&id)
-                            .map(|s| s.details.card_ref().unwrap_or(s.details.display_title()))
-                            .unwrap_or("")
-                    };
-                    let key = |anchor: &SessionId| {
-                        let Some(entry) = entries.get(anchor) else {
-                            return session_key(*anchor);
-                        };
-                        match &entry.chain {
-                            Some(chain) => chain
-                                .epic
-                                .as_deref()
-                                .unwrap_or_else(|| session_key(entry.ids[0])),
-                            None => session_key(entry.ids[0]),
-                        }
-                    };
+                    let key =
+                        |anchor: &SessionId| anchor_sort_key(&self.sessions, &entries, *anchor);
                     cwd_group
                         .session_ids
                         .sort_by(|a, b| key(a).cmp(key(b)).then(a.cmp(b)));
@@ -4910,6 +5108,123 @@ mod tests {
             mgr.visual_order(&CollapseState::new()),
             vec![alpha_first, alpha_second, zeta_only]
         );
+    }
+
+    /// Sessions on two boards' cards and one with no card, spread over two
+    /// hosts and cwds, for board grouping.
+    struct BoardFixture {
+        mgr: SessionManager,
+        /// On `headway:alpha/…`: a later card, then an earlier one (remote).
+        alpha: [SessionId; 2],
+        /// On `headway:beta/…`, by issue url rather than title.
+        beta: SessionId,
+        no_card: SessionId,
+        chat: SessionId,
+    }
+
+    fn board_fixture() -> BoardFixture {
+        let mut mgr = SessionManager::new();
+        let no_card = create_grouped_session(&mut mgr, "", "/work/a", "scratch", AiMode::Agentic);
+        let alpha_late = create_grouped_session(
+            &mut mgr,
+            "",
+            "/work/b",
+            "headway:alpha/jade-knot-lark",
+            AiMode::Agentic,
+        );
+        let beta = create_grouped_session(&mut mgr, "", "/work/a", "beta work", AiMode::Agentic);
+        mgr.get_mut(beta).unwrap().details.issue_url =
+            Some("headway:beta/crane-drift-oak".to_string());
+        let alpha_early = create_grouped_session(
+            &mut mgr,
+            "remote-a",
+            "/srv/a",
+            "headway:alpha/able-bench-coil",
+            AiMode::Agentic,
+        );
+        mgr.get_mut(alpha_early).unwrap().source = SessionSource::Remote;
+        let chat = create_grouped_session(&mut mgr, "", "/chat", "Chat", AiMode::Chat);
+        mgr.rebuild_groups();
+        BoardFixture {
+            mgr,
+            alpha: [alpha_early, alpha_late],
+            beta,
+            no_card,
+            chat,
+        }
+    }
+
+    /// Board grouping lists boards by slug, then the sessions with no card;
+    /// a board's sessions sort by card, whatever host or cwd they run in,
+    /// and only a remote one names where it runs.
+    #[test]
+    fn board_groups_group_by_card_board_with_no_card_last() {
+        let mut f = board_fixture();
+        let groups = f.mgr.board_groups();
+        let boards: Vec<&str> = groups.iter().map(|g| g.board.as_str()).collect();
+        assert_eq!(boards, ["alpha", "beta", ""]);
+        assert_eq!(groups[0].session_ids, f.alpha);
+        assert_eq!(groups[1].session_ids, [f.beta]);
+        assert_eq!(groups[2].session_ids, [f.no_card]);
+        assert_eq!(groups[0].rows[0].elsewhere.as_deref(), Some("remote-a"));
+        assert_eq!(groups[0].rows[1].elsewhere, None);
+    }
+
+    /// Ctrl+J / K walks the board groups' rows in board grouping, skipping a
+    /// collapsed board, then the chats; folder grouping is untouched.
+    #[test]
+    fn visual_order_follows_board_grouping_and_board_collapse() {
+        use crate::collapse_state::SessionGrouping;
+        let mut f = board_fixture();
+        let mut collapse = CollapseState::new();
+        let folder = f.mgr.visual_order(&collapse);
+
+        collapse.set_grouping(SessionGrouping::Board);
+        let [early, late] = f.alpha;
+        assert_eq!(
+            f.mgr.visual_order(&collapse),
+            [early, late, f.beta, f.no_card, f.chat]
+        );
+
+        collapse.toggle_board("alpha");
+        assert_eq!(f.mgr.visual_order(&collapse), [f.beta, f.no_card, f.chat]);
+        collapse.toggle_board("");
+        assert_eq!(f.mgr.visual_order(&collapse), [f.beta, f.chat]);
+
+        collapse.set_grouping(SessionGrouping::Folder);
+        assert_eq!(f.mgr.visual_order(&collapse), folder);
+    }
+
+    /// A child session with no card of its own still nests under the session
+    /// that spawned it, on that session's board, not under "No card".
+    #[test]
+    fn board_groups_keep_a_child_under_its_parent() {
+        use agentium_core::session_events::SessionRelation;
+        use agentium_core::wordid::session_ref;
+        let mut f = board_fixture();
+        let [_, parent] = f.alpha;
+        let child =
+            create_grouped_session(&mut f.mgr, "", "/work/b", "which crate?", AiMode::Agentic);
+        let parent_ref = session_ref(
+            f.mgr
+                .get(parent)
+                .unwrap()
+                .agentic
+                .as_ref()
+                .unwrap()
+                .event_session_id(),
+        );
+        let s = f.mgr.get_mut(child).unwrap();
+        s.details.parent_session = Some(parent_ref);
+        s.details.relation = SessionRelation::Child;
+        f.mgr.rebuild_groups();
+
+        let groups = f.mgr.board_groups();
+        let alpha = &groups[0];
+        let at = alpha.session_ids.iter().position(|&id| id == child);
+        assert_eq!(at, Some(2), "the child follows its parent");
+        assert_eq!(alpha.rows[2].place.depth, 1);
+        assert_eq!(groups[2].session_ids, [f.no_card]);
     }
 
     #[test]

@@ -2,18 +2,37 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
 
-/// Tracks which host, project, and cwd groups are collapsed in the session list.
+/// How the session list groups agent sessions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionGrouping {
+    /// Host → project → workspace (cwd): where each session runs.
+    #[default]
+    Folder,
+    /// The headway board each session's card is on, then the sessions with
+    /// no card.
+    Board,
+}
+
+/// The session list's per-device view state: how it groups sessions, and
+/// which host, project, cwd and board groups are collapsed.
 ///
 /// Used by navigation (Ctrl+J/K, Ctrl+1-9, Ctrl+N/P) to skip sessions
 /// hidden inside collapsed folders.
 #[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CollapseState {
+    /// How the list groups sessions.
+    #[serde(default)]
+    grouping: SessionGrouping,
     hosts: HashSet<String>,
     /// Collapsed projects, stored as "hostname\0project_root" (see [`scoped_key`]).
     #[serde(default)]
     projects: HashSet<String>,
     /// Collapsed workspaces, stored as "hostname\0raw_cwd" (see [`scoped_key`]).
     cwds: HashSet<String>,
+    /// Collapsed boards in [`SessionGrouping::Board`], by slug; the empty
+    /// slug is the "No card" group.
+    #[serde(default)]
+    boards: HashSet<String>,
 }
 
 /// A host-scoped path key ("hostname\0path"), used for both project roots and
@@ -48,6 +67,27 @@ impl CollapseState {
         }
     }
 
+    /// How the list groups sessions.
+    pub fn grouping(&self) -> SessionGrouping {
+        self.grouping
+    }
+
+    /// Group the list by `grouping`. Each mode keeps its own collapsed groups.
+    pub fn set_grouping(&mut self, grouping: SessionGrouping) {
+        self.grouping = grouping;
+    }
+
+    /// Collapse or expand the board `board` (a slug, or empty for "No card").
+    pub fn toggle_board(&mut self, board: &str) {
+        if !self.boards.remove(board) {
+            self.boards.insert(board.to_string());
+        }
+    }
+
+    pub fn is_board_collapsed(&self, board: &str) -> bool {
+        self.boards.contains(board)
+    }
+
     pub fn is_host_collapsed(&self, hostname: &str) -> bool {
         self.hosts.contains(hostname)
     }
@@ -63,7 +103,7 @@ impl CollapseState {
 
 #[cfg(test)]
 mod tests {
-    use super::CollapseState;
+    use super::{CollapseState, SessionGrouping};
     use std::path::Path;
 
     #[test]
@@ -125,6 +165,29 @@ mod tests {
         assert!(restored.is_project_collapsed("remote-b", Path::new("/srv/repo")));
         assert!(restored.is_cwd_collapsed("remote-b", Path::new("/srv/api")));
         assert!(!restored.is_cwd_collapsed("remote-b", Path::new("/srv/other")));
+    }
+
+    #[test]
+    fn grouping_and_boards_roundtrip_and_default_for_old_state() {
+        let mut collapse = CollapseState::new();
+        assert_eq!(collapse.grouping(), SessionGrouping::Folder);
+        collapse.set_grouping(SessionGrouping::Board);
+        collapse.toggle_board("dave");
+
+        let json = serde_json::to_string(&collapse).expect("serialize");
+        let restored: CollapseState = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(restored.grouping(), SessionGrouping::Board);
+        assert!(restored.is_board_collapsed("dave"));
+        assert!(!restored.is_board_collapsed(""));
+
+        // State saved before board grouping has neither field.
+        let mut value = serde_json::to_value(&collapse).expect("serialize to value");
+        let fields = value.as_object_mut().expect("state is an object");
+        fields.remove("grouping");
+        fields.remove("boards");
+        let legacy: CollapseState = serde_json::from_value(value).expect("legacy state loads");
+        assert_eq!(legacy.grouping(), SessionGrouping::Folder);
+        assert!(!legacy.is_board_collapsed("dave"));
     }
 
     #[test]

@@ -7,10 +7,10 @@ use notedeck::NoteContext;
 
 use crate::agent_status::{paint_status_bar, stale_color, AgentStatus, STATUS_BAR_WIDTH};
 use crate::card_titles::CardLookup;
-use crate::collapse_state::CollapseState;
+use crate::collapse_state::{CollapseState, SessionGrouping};
 use crate::config::AiMode;
 use crate::focus_queue::{FocusPriority, FocusQueue};
-use crate::session::{now_unix, ChatSession, Nesting, SessionId, SessionManager};
+use crate::session::{now_unix, ChatSession, Nesting, RowRun, SessionId, SessionManager};
 use crate::ui::badge::{BadgeColors, BadgeVariant};
 use crate::ui::keybind_hint::{keybind_hint, paint_keybind_hint, KeybindHint};
 use crate::ui::SquareLoadingSpinner;
@@ -30,6 +30,10 @@ pub enum SessionListAction {
     ToggleHostCollapse(String),
     ToggleProjectCollapse(String, PathBuf),
     ToggleCwdCollapse(String, PathBuf),
+    /// Collapse or expand a board's group (its slug; empty for "No card").
+    ToggleBoardCollapse(String),
+    /// Group the list another way (the header's grouping toggle).
+    SetGrouping(SessionGrouping),
     NewSessionInCwd(String, PathBuf),
 }
 
@@ -162,7 +166,8 @@ impl<'a, 'n> SessionListUi<'a, 'n> {
     }
 
     /// The "Sessions" title and, at its right, the [`new_session_button`]
-    /// that starts a session the way Ctrl+T does.
+    /// that starts a session the way Ctrl+T does, and the
+    /// [`grouping_toggle`] beside it.
     fn header_ui(&self, ui: &mut egui::Ui) -> Option<SessionListAction> {
         let mut action = None;
 
@@ -173,6 +178,9 @@ impl<'a, 'n> SessionListUi<'a, 'n> {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if new_session_button(ui, self.ctrl_held).clicked() {
                     action = Some(SessionListAction::NewSession);
+                }
+                if let Some(grouping) = grouping_toggle(ui, self.collapse_state.grouping()) {
+                    action = Some(SessionListAction::SetGrouping(grouping));
                 }
             });
         });
@@ -203,14 +211,32 @@ impl<'a, 'n> SessionListUi<'a, 'n> {
             CycleHints::default()
         };
         let mut visual_index: usize = 0;
-        let host_groups = self.session_manager.host_groups().to_vec();
+        match self.collapse_state.grouping() {
+            SessionGrouping::Folder => {
+                let host_groups = self.session_manager.host_groups().to_vec();
 
-        // Agents grouped by host → project → cwd (deterministically ordered)
-        for host_group in &host_groups {
-            if let Some(a) =
-                host_section_ui(ui, self, host_group, &mut visual_index, active_id, cycle)
-            {
-                action = Some(a);
+                // Agents grouped by host → project → cwd (deterministically ordered)
+                for host_group in &host_groups {
+                    if let Some(a) =
+                        host_section_ui(ui, self, host_group, &mut visual_index, active_id, cycle)
+                    {
+                        action = Some(a);
+                    }
+                }
+            }
+            SessionGrouping::Board => {
+                self.session_manager.ensure_grouping_cache();
+                let list_ui = &*self;
+                let mut walk = RowWalk {
+                    visual_index: &mut visual_index,
+                    active_id,
+                    cycle,
+                };
+                for board in list_ui.session_manager.board_groups_as_built() {
+                    if let Some(a) = board_section_ui(ui, list_ui, board, &mut walk) {
+                        action = Some(a);
+                    }
+                }
             }
         }
 
@@ -681,6 +707,72 @@ pub(crate) fn new_session_button(ui: &mut egui::Ui, ctrl_held: bool) -> egui::Re
     if ctrl_held {
         keybind_hint(ui, "T");
     }
+    response
+}
+
+/// The grouping toggle's buttons' accessible labels, also their tooltips.
+pub(crate) const GROUP_BY_FOLDER_LABEL: &str = "Group by folder";
+pub(crate) const GROUP_BY_BOARD_LABEL: &str = "Group by board";
+
+/// Two icon buttons, a folder and a board, that pick how the list groups
+/// sessions; the one in use is highlighted. Laid out right to left, so the
+/// folder reads first. Returns the grouping clicked, unless it's `current`.
+fn grouping_toggle(ui: &mut egui::Ui, current: SessionGrouping) -> Option<SessionGrouping> {
+    ui.add_space(2.0);
+    let spacing = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 1.0);
+    let board = grouping_button(
+        ui,
+        HeaderIcon::Board,
+        GROUP_BY_BOARD_LABEL,
+        current == SessionGrouping::Board,
+    );
+    let folder = grouping_button(
+        ui,
+        HeaderIcon::Folder,
+        GROUP_BY_FOLDER_LABEL,
+        current == SessionGrouping::Folder,
+    );
+    ui.spacing_mut().item_spacing.x = spacing;
+    let picked = if board.clicked() {
+        SessionGrouping::Board
+    } else if folder.clicked() {
+        SessionGrouping::Folder
+    } else {
+        return None;
+    };
+    (picked != current).then_some(picked)
+}
+
+/// One button of the [`grouping_toggle`]: `icon` in a small square, filled
+/// when `selected`, announced as `label`.
+fn grouping_button(
+    ui: &mut egui::Ui,
+    icon: HeaderIcon,
+    label: &'static str,
+    selected: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label);
+    let visuals = ui.visuals();
+    let fill = if selected {
+        visuals.widgets.active.weak_bg_fill
+    } else if response.hovered() {
+        visuals.widgets.hovered.weak_bg_fill
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, 4.0, fill);
+    let color = if selected || response.hovered() {
+        visuals.strong_text_color()
+    } else {
+        visuals.weak_text_color()
+    };
+    let icon_rect = icon.icon_rect(rect);
+    let icon_rect = icon_rect.translate(egui::vec2(rect.center().x - icon_rect.center().x, 0.0));
+    icon.paint(ui.painter(), icon_rect, color);
     response
 }
 
@@ -1550,6 +1642,62 @@ fn project_section_ui(
     action
 }
 
+/// The header text of the board group for sessions with no card.
+const NO_CARD_LABEL: &str = "No card";
+
+/// Render one board's collapsible section in board grouping: the board's
+/// slug (or [`NO_CARD_LABEL`]) as its header, then its sessions' rows as a
+/// workspace draws them (see [`workspace_rows_ui`]). Open/closed comes from
+/// the external `CollapseState`, as for the host and project sections.
+fn board_section_ui(
+    ui: &mut egui::Ui,
+    list_ui: &SessionListUi<'_, '_>,
+    board: &crate::session::BoardGroup,
+    walk: &mut RowWalk<'_>,
+) -> Option<SessionListAction> {
+    let mut action = None;
+    let collapsed = list_ui.collapse_state.is_board_collapsed(&board.board);
+    let board_id = ui.make_persistent_id(("dave_board_collapse", board.board.as_str()));
+    let mut board_state =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), board_id, true);
+    board_state.set_open(!collapsed);
+    let openness = board_state.openness(ui.ctx());
+
+    let text = if board.is_no_card() {
+        NO_CARD_LABEL
+    } else {
+        board.board.as_str()
+    };
+    let header = collapsible_header_ui(
+        ui,
+        HeaderParams {
+            text,
+            font: egui::FontId::proportional(13.0),
+            color: HeaderColor::StrongOnHover,
+            icon: HeaderIcon::Board,
+            height: 22.0,
+            truncate_from_start: false,
+            git_lines: None,
+        },
+        openness,
+    );
+
+    board_state.show_body_unindented(ui, |ui| {
+        ui.add_space(2.0);
+        action = workspace_rows_ui(ui, list_ui, board.row_run(), walk);
+    });
+    board_state.store(ui.ctx());
+
+    // The whole row toggles collapse; the label sits on top and captures clicks
+    // over its own rect, so check both.
+    if header.clicked() {
+        action = Some(SessionListAction::ToggleBoardCollapse(board.board.clone()));
+    }
+
+    ui.add_space(4.0);
+    action
+}
+
 /// Which glyph a collapsible section header paints at its left edge.
 ///
 /// Each variant owns both where its icon sits ([`HeaderIcon::icon_rect`]) and
@@ -1563,6 +1711,8 @@ enum HeaderIcon {
     Folder,
     /// A git-branch glyph for a workspace (worktree/cwd) section.
     Worktree,
+    /// Three kanban columns for a headway board section.
+    Board,
 }
 
 impl HeaderIcon {
@@ -1584,6 +1734,13 @@ impl HeaderIcon {
                     egui::vec2(s, s * 0.8),
                 )
             }
+            HeaderIcon::Board => {
+                let (w, h) = (13.0, 11.0);
+                egui::Rect::from_min_size(
+                    egui::pos2(left, rect.center().y - h / 2.0),
+                    egui::vec2(w, h),
+                )
+            }
             HeaderIcon::Worktree => {
                 let s = 12.0;
                 egui::Rect::from_min_size(
@@ -1600,6 +1757,7 @@ impl HeaderIcon {
             HeaderIcon::Host => paint_host_icon(painter, rect, color),
             HeaderIcon::Folder => paint_folder_icon(painter, rect, color),
             HeaderIcon::Worktree => paint_worktree_icon(painter, rect, color),
+            HeaderIcon::Board => paint_board_icon(painter, rect, color),
         }
     }
 }
@@ -1772,6 +1930,21 @@ fn paint_host_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color
     );
 }
 
+/// Paint three kanban columns of falling height inside `rect`, reading as
+/// a headway board.
+fn paint_board_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let gap = 1.5;
+    let w = (rect.width() - 2.0 * gap) / 3.0;
+    for (i, frac) in [1.0, 0.7, 0.45].into_iter().enumerate() {
+        let left = rect.left() + i as f32 * (w + gap);
+        let column = egui::Rect::from_min_size(
+            egui::pos2(left, rect.top()),
+            egui::vec2(w, rect.height() * frac),
+        );
+        painter.rect_filled(column, 1.0, color);
+    }
+}
+
 /// Paint a small filled folder silhouette (a tab over a body) inside `rect`.
 fn paint_folder_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
     let rounding = 1.5;
@@ -1920,7 +2093,7 @@ fn cwd_folder_ui(
         if let Some(a) = workspace_rows_ui(
             ui,
             list_ui,
-            cwd_group,
+            cwd_group.row_run(),
             &mut RowWalk {
                 visual_index,
                 active_id,
@@ -1966,15 +2139,15 @@ struct RowWalk<'v> {
 /// Left indent of each lineage level of a nested child row.
 const NEST_INDENT: f32 = 14.0;
 
-/// Draw a workspace's rows in [`CwdGroup::session_ids`](crate::session::CwdGroup::session_ids)
-/// order, which `visual_order` and Ctrl+J / K walk, so the drawn order and the
-/// keyboard's cannot disagree: a successor chain as its block (see
-/// [`chain_ui`]), any other session as its own row, followed by its
-/// children nested under it (see [`lineage_row_ui`]).
+/// Draw a group's rows (a workspace's, or a board's in board grouping) in
+/// [`RowRun::session_ids`] order, which `visual_order` and Ctrl+J / K walk,
+/// so the drawn order and the keyboard's cannot disagree: a successor chain
+/// as its block (see [`chain_ui`]), any other session as its own row,
+/// followed by its children nested under it (see [`lineage_row_ui`]).
 fn workspace_rows_ui(
     ui: &mut egui::Ui,
     list_ui: &SessionListUi<'_, '_>,
-    group: &crate::session::CwdGroup,
+    group: RowRun<'_>,
     walk: &mut RowWalk<'_>,
 ) -> Option<SessionListAction> {
     let mut action = None;
@@ -2047,7 +2220,7 @@ fn lineage_row_ui(
 fn chain_ui(
     ui: &mut egui::Ui,
     list_ui: &SessionListUi<'_, '_>,
-    group: &crate::session::CwdGroup,
+    group: RowRun<'_>,
     chain: &crate::session::ChainSpan,
     walk: &mut RowWalk<'_>,
 ) -> Option<SessionListAction> {
@@ -2280,11 +2453,13 @@ fn delete_worktree_menu_item(
 #[cfg(test)]
 mod tests {
     use super::{
-        folder_git_lines, AgentRow, GitLines, SessionListAction, SessionListUi, NEW_SESSION_LABEL,
+        folder_git_lines, AgentRow, GitLines, SessionListAction, SessionListUi,
+        GROUP_BY_BOARD_LABEL, GROUP_BY_FOLDER_LABEL, NEW_SESSION_LABEL, NO_CARD_LABEL,
     };
     use crate::agent_status::AgentStatus;
     use crate::backend::BackendType;
     use crate::collapse_state::CollapseState;
+    use crate::collapse_state::SessionGrouping;
     use crate::config::AiMode;
     use crate::focus_queue::{FocusPriority, FocusQueue};
     use crate::session::SessionId;
@@ -2378,6 +2553,122 @@ mod tests {
             harness.state().action,
             Some(SessionListAction::NewSession)
         ));
+    }
+
+    /// Sessions on two boards' cards and one with no card, in two cwds:
+    /// what the board grouping regroups.
+    fn board_sessions() -> SessionManager {
+        let now = crate::session::now_unix();
+        let mut sm = SessionManager::new();
+        let mut add = |cwd: &str, title: &str, status: AgentStatus, mins: u64| {
+            let id = sm.new_session(PathBuf::from(cwd), AiMode::Agentic, BackendType::Claude);
+            let s = sm.get_mut(id).expect("session");
+            s.details.title = title.to_string();
+            s.details.home_dir = "/home/dev".to_string();
+            s.last_activity = Some(now - mins * 60);
+            s.source = crate::session::SessionSource::Remote;
+            s.agentic.as_mut().expect("agentic").remote_status = Some(status);
+            s.update_status();
+        };
+        add("/home/dev/crownfolk", CARDS[1].0, AgentStatus::Working, 12);
+        add(
+            "/home/dev/notedeck",
+            "headway:dave/gale-hush-iris",
+            AgentStatus::NeedsInput,
+            3,
+        );
+        add("/home/dev/crownfolk", CARDS[0].0, AgentStatus::Idle, 40);
+        add(
+            "/home/dev/notedeck",
+            "try the new tokenizer",
+            AgentStatus::Idle,
+            90,
+        );
+        add(
+            "/home/dev/notedeck",
+            "headway:dave/dune-ember-fig",
+            AgentStatus::Done,
+            30,
+        );
+        sm.rebuild_groups();
+        sm
+    }
+
+    /// Clicking the header's board button asks for board grouping, and with
+    /// it on, the list draws a header per board and one for no card; the
+    /// folder button asks to go back.
+    #[test]
+    fn the_grouping_toggle_switches_to_board_headers() {
+        let mut harness = Harness::new_ui_state(
+            |ui, state: &mut SessionListHarnessState| {
+                let mut session_list = SessionListUi::new(
+                    &mut state.ui.session_manager,
+                    &state.ui.focus_queue,
+                    &state.ui.collapse_state,
+                    state.ui.ctrl_held,
+                );
+                if let Some(action) = session_list.ui(ui) {
+                    state.action = Some(action);
+                }
+            },
+            SessionListHarnessState {
+                ui: SessionListUiOwnedState {
+                    session_manager: board_sessions(),
+                    ..SessionListUiOwnedState::new()
+                },
+                action: None,
+            },
+        );
+
+        harness.run();
+        assert!(harness.query_by_label("game").is_none(), "folder grouping");
+        harness.get_by_label(GROUP_BY_BOARD_LABEL).click();
+        harness.run();
+        let Some(SessionListAction::SetGrouping(grouping)) = harness.state_mut().action.take()
+        else {
+            panic!("the board button sets the grouping");
+        };
+        assert_eq!(grouping, SessionGrouping::Board);
+
+        // The app applies the action to its collapse state.
+        harness.state_mut().ui.collapse_state.set_grouping(grouping);
+        harness.run();
+        for header in ["dave", "game", NO_CARD_LABEL] {
+            assert!(
+                harness.query_by_label(header).is_some(),
+                "{header} header drawn"
+            );
+        }
+
+        harness.get_by_label(GROUP_BY_FOLDER_LABEL).click();
+        harness.run();
+        assert!(matches!(
+            harness.state().action,
+            Some(SessionListAction::SetGrouping(SessionGrouping::Folder))
+        ));
+    }
+
+    /// The list in board grouping: a header per board by slug, then the
+    /// sessions with no card.
+    #[test]
+    #[ignore] // requires lavapipe — run via scripts/snapshot-test
+    fn snapshot_board_grouping() {
+        let mut harness = notedeck::test_harness::with_notedeck_style(
+            Harness::builder()
+                .with_size(egui::Vec2::new(300.0, 360.0))
+                .renderer(notedeck::software_renderer())
+                .build_ui_state(
+                    |ui, sm: &mut SessionManager| {
+                        let focus_queue = FocusQueue::new();
+                        let mut collapse_state = CollapseState::new();
+                        collapse_state.set_grouping(SessionGrouping::Board);
+                        SessionListUi::new(sm, &focus_queue, &collapse_state, false).ui(ui);
+                    },
+                    board_sessions(),
+                ),
+        );
+        harness.run();
+        harness.snapshot("session_list_board_grouping");
     }
 
     #[test]
