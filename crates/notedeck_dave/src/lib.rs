@@ -714,6 +714,17 @@ You are an AI agent for the nostr protocol called Dave, created by Damus. nostr 
         }
     }
 
+    /// Toggle an epic's collapse state under `board` in board grouping,
+    /// persist it, and re-arm auto-steal if needed.
+    fn toggle_epic_collapse(&mut self, board: &str, epic: &str) {
+        self.collapse_state.toggle_epic(board, epic);
+        self.collapse_serializer
+            .try_save(self.collapse_state.clone());
+        if self.auto_steal.is_enabled() && !self.focus_queue.is_empty() {
+            self.auto_steal = focus_queue::AutoStealState::Pending;
+        }
+    }
+
     /// Group the session list by `grouping` and persist it. The rows that
     /// can be cycled to change, so auto-steal re-arms like a collapse.
     fn set_session_grouping(&mut self, grouping: collapse_state::SessionGrouping) {

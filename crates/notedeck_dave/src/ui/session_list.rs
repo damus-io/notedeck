@@ -32,6 +32,13 @@ pub enum SessionListAction {
     ToggleCwdCollapse(String, PathBuf),
     /// Collapse or expand a board's group (its slug; empty for "No card").
     ToggleBoardCollapse(String),
+    /// Collapse or expand an epic's group under a board in board grouping.
+    ToggleEpicCollapse {
+        /// The slug of the board it's listed under.
+        board: String,
+        /// The epic card's ref.
+        epic: String,
+    },
     /// Group the list another way (the header's grouping toggle).
     SetGrouping(SessionGrouping),
     NewSessionInCwd(String, PathBuf),
@@ -1503,6 +1510,7 @@ fn host_section_ui(
             height: 24.0,
             truncate_from_start: false,
             git_lines: None,
+            trailing: None,
         },
         openness,
     );
@@ -1595,6 +1603,7 @@ fn project_section_ui(
             height: 22.0,
             truncate_from_start: false,
             git_lines: None,
+            trailing: None,
         },
         openness,
     );
@@ -1678,13 +1687,21 @@ fn board_section_ui(
             height: 22.0,
             truncate_from_start: false,
             git_lines: None,
+            trailing: None,
         },
         openness,
     );
 
     board_state.show_body_unindented(ui, |ui| {
         ui.add_space(2.0);
-        action = workspace_rows_ui(ui, list_ui, board.row_run(), walk);
+        for epic in &board.epics {
+            if let Some(a) = epic_section_ui(ui, list_ui, &board.board, epic, walk) {
+                action = Some(a);
+            }
+        }
+        if let Some(a) = workspace_rows_ui(ui, list_ui, board.row_run(), walk) {
+            action = Some(a);
+        }
     });
     board_state.store(ui.ctx());
 
@@ -1697,6 +1714,75 @@ fn board_section_ui(
     ui.add_space(4.0);
     action
 }
+
+/// Render one epic's collapsible section inside a board's: the epic's
+/// title (its ref until that's looked up) and subissue progress as its
+/// header, then its sessions' rows indented under it (see
+/// [`workspace_rows_ui`]). Open/closed comes from the external
+/// `CollapseState`, scoped by `board`.
+fn epic_section_ui(
+    ui: &mut egui::Ui,
+    list_ui: &SessionListUi<'_, '_>,
+    board: &str,
+    epic: &crate::session::EpicGroup,
+    walk: &mut RowWalk<'_>,
+) -> Option<SessionListAction> {
+    let mut action = None;
+    let collapsed = list_ui.collapse_state.is_epic_collapsed(board, &epic.epic);
+    let epic_id = ui.make_persistent_id(("dave_epic_collapse", board, epic.epic.as_str()));
+    let mut epic_state =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), epic_id, true);
+    epic_state.set_open(!collapsed);
+    let openness = epic_state.openness(ui.ctx());
+
+    let header = egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: EPIC_INDENT,
+            ..Default::default()
+        })
+        .show(ui, |ui| {
+            collapsible_header_ui(
+                ui,
+                HeaderParams {
+                    text: epic.label(),
+                    font: egui::FontId::proportional(12.5),
+                    color: HeaderColor::StrongOnHover,
+                    icon: HeaderIcon::Epic,
+                    height: 20.0,
+                    truncate_from_start: false,
+                    git_lines: None,
+                    trailing: epic.progress.as_deref(),
+                },
+                openness,
+            )
+        })
+        .inner;
+
+    epic_state.show_body_unindented(ui, |ui| {
+        egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: EPIC_INDENT,
+                ..Default::default()
+            })
+            .show(ui, |ui| {
+                action = workspace_rows_ui(ui, list_ui, epic.row_run(), walk);
+            });
+    });
+    epic_state.store(ui.ctx());
+
+    if header.clicked() {
+        action = Some(SessionListAction::ToggleEpicCollapse {
+            board: board.to_owned(),
+            epic: epic.epic.clone(),
+        });
+    }
+
+    ui.add_space(2.0);
+    action
+}
+
+/// How far an epic's header and rows sit in from its board's.
+const EPIC_INDENT: i8 = 8;
 
 /// Which glyph a collapsible section header paints at its left edge.
 ///
@@ -1713,6 +1799,8 @@ enum HeaderIcon {
     Worktree,
     /// Three kanban columns for a headway board section.
     Board,
+    /// A card with a stack of subissue lines, for an epic inside a board.
+    Epic,
 }
 
 impl HeaderIcon {
@@ -1741,6 +1829,13 @@ impl HeaderIcon {
                     egui::vec2(w, h),
                 )
             }
+            HeaderIcon::Epic => {
+                let (w, h) = (11.0, 11.0);
+                egui::Rect::from_min_size(
+                    egui::pos2(left + 1.0, rect.center().y - h / 2.0),
+                    egui::vec2(w, h),
+                )
+            }
             HeaderIcon::Worktree => {
                 let s = 12.0;
                 egui::Rect::from_min_size(
@@ -1758,6 +1853,7 @@ impl HeaderIcon {
             HeaderIcon::Folder => paint_folder_icon(painter, rect, color),
             HeaderIcon::Worktree => paint_worktree_icon(painter, rect, color),
             HeaderIcon::Board => paint_board_icon(painter, rect, color),
+            HeaderIcon::Epic => paint_epic_icon(painter, rect, color),
         }
     }
 }
@@ -1801,6 +1897,9 @@ struct HeaderParams<'a> {
     /// A worktree's +/- lines, drawn right-aligned before the disclosure
     /// arrow: a cwd folder's, so its rows needn't each repeat them.
     git_lines: Option<GitLines>,
+    /// Weak text drawn right-aligned before the disclosure arrow (and any
+    /// git lines): an epic's `done/total`.
+    trailing: Option<&'a str>,
 }
 
 /// What [`collapsible_header_ui`] drew.
@@ -1858,6 +1957,17 @@ fn collapsible_header_ui(
     if let Some(lines) = params.git_lines {
         let right = egui::pos2(text_right, rect.center().y);
         text_right -= paint_git_lines(ui, lines, right) + 6.0;
+    }
+    if let Some(trailing) = params.trailing {
+        let painter = ui.painter();
+        let weak = ui.visuals().weak_text_color();
+        let galley = painter.layout_no_wrap(trailing.to_owned(), cwd_font(), weak);
+        let pos = egui::pos2(
+            text_right - galley.size().x,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        text_right -= galley.size().x + 6.0;
+        painter.galley(pos, galley, weak);
     }
 
     // Header text between the icon and the git +/- (or the arrow), as a real
@@ -1928,6 +2038,19 @@ fn paint_host_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color
         ],
         stroke,
     );
+}
+
+/// Paint a card outline with three subissue lines inside it, reading as an
+/// epic: one card holding others.
+fn paint_epic_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.2, color);
+    painter.rect_stroke(rect, 1.5, stroke, egui::StrokeKind::Inside);
+    let left = rect.left() + 3.0;
+    let right = rect.right() - 3.0;
+    for frac in [0.32, 0.52, 0.72] {
+        let y = rect.top() + rect.height() * frac;
+        painter.line_segment([egui::pos2(left, y), egui::pos2(right, y)], stroke);
+    }
 }
 
 /// Paint three kanban columns of falling height inside `rect`, reading as
@@ -2084,6 +2207,7 @@ fn cwd_folder_ui(
             height: 20.0,
             truncate_from_start: true,
             git_lines: folder_git_lines(list_ui.session_manager, cwd_group),
+            trailing: None,
         },
         openness,
     );
@@ -2590,8 +2714,73 @@ mod tests {
             AgentStatus::Done,
             30,
         );
+        // The two crownfolk cards are subissues of one epic.
+        for card in [CARDS[0].0, CARDS[1].0] {
+            let lookup = crate::card_titles::CardLookup {
+                outline: Some(notedeck::Outline {
+                    parent: Some(BOARD_EPIC.to_owned()),
+                    parts: None,
+                }),
+                ..Default::default()
+            };
+            sm.card_titles.store(card, lookup, 0.0);
+        }
+        let epic = crate::card_titles::CardLookup {
+            title: Some(BOARD_EPIC_TITLE.to_owned()),
+            outline: Some(notedeck::Outline {
+                parent: None,
+                parts: Some(notedeck::Progress { done: 1, total: 4 }),
+            }),
+            ..Default::default()
+        };
+        sm.card_titles.store(BOARD_EPIC, epic, 0.0);
         sm.rebuild_groups();
         sm
+    }
+
+    /// The epic [`board_sessions`]' crownfolk cards are subissues of.
+    const BOARD_EPIC: &str = "headway:game/sable-crown-town";
+    const BOARD_EPIC_TITLE: &str = "UT7: the Crownfolk UI drawn from the atlas";
+
+    /// Clicking an epic's header in board grouping asks to fold that epic
+    /// under its board.
+    #[test]
+    fn clicking_an_epic_header_folds_it_under_its_board() {
+        let mut harness = Harness::new_ui_state(
+            |ui, state: &mut SessionListHarnessState| {
+                let mut session_list = SessionListUi::new(
+                    &mut state.ui.session_manager,
+                    &state.ui.focus_queue,
+                    &state.ui.collapse_state,
+                    state.ui.ctrl_held,
+                );
+                if let Some(action) = session_list.ui(ui) {
+                    state.action = Some(action);
+                }
+            },
+            SessionListHarnessState {
+                ui: SessionListUiOwnedState {
+                    session_manager: board_sessions(),
+                    ..SessionListUiOwnedState::new()
+                },
+                action: None,
+            },
+        );
+        harness
+            .state_mut()
+            .ui
+            .collapse_state
+            .set_grouping(SessionGrouping::Board);
+        harness.run();
+        harness.get_by_label(BOARD_EPIC_TITLE).click();
+        harness.run();
+        let Some(SessionListAction::ToggleEpicCollapse { board, epic }) =
+            harness.state_mut().action.take()
+        else {
+            panic!("the epic header asks to fold the epic");
+        };
+        assert_eq!(board, "game");
+        assert_eq!(epic, BOARD_EPIC);
     }
 
     /// Clicking the header's board button asks for board grouping, and with
@@ -2648,7 +2837,8 @@ mod tests {
         ));
     }
 
-    /// The list in board grouping: a header per board by slug, then the
+    /// The list in board grouping: a header per board by slug, an epic's
+    /// header with its progress over its subissues' sessions, then the
     /// sessions with no card.
     #[test]
     #[ignore] // requires lavapipe — run via scripts/snapshot-test

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// How the session list groups agent sessions.
@@ -33,6 +33,12 @@ pub struct CollapseState {
     /// slug is the "No card" group.
     #[serde(default)]
     boards: HashSet<String>,
+    /// Collapsed epics in [`SessionGrouping::Board`]: epic card refs, by
+    /// the slug of the board they're listed under, so one epic listed under
+    /// two boards folds in each separately. Nested rather than a joined key
+    /// so a lookup allocates nothing.
+    #[serde(default)]
+    epics: HashMap<String, HashSet<String>>,
 }
 
 /// A host-scoped path key ("hostname\0path"), used for both project roots and
@@ -86,6 +92,22 @@ impl CollapseState {
 
     pub fn is_board_collapsed(&self, board: &str) -> bool {
         self.boards.contains(board)
+    }
+
+    /// Collapse or expand the epic `epic` (a card ref) listed under the
+    /// board `board`.
+    pub fn toggle_epic(&mut self, board: &str, epic: &str) {
+        let epics = self.epics.entry(board.to_string()).or_default();
+        if !epics.remove(epic) {
+            epics.insert(epic.to_string());
+        }
+        if epics.is_empty() {
+            self.epics.remove(board);
+        }
+    }
+
+    pub fn is_epic_collapsed(&self, board: &str, epic: &str) -> bool {
+        self.epics.get(board).is_some_and(|e| e.contains(epic))
     }
 
     pub fn is_host_collapsed(&self, hostname: &str) -> bool {
@@ -188,6 +210,33 @@ mod tests {
         let legacy: CollapseState = serde_json::from_value(value).expect("legacy state loads");
         assert_eq!(legacy.grouping(), SessionGrouping::Folder);
         assert!(!legacy.is_board_collapsed("dave"));
+    }
+
+    /// An epic folds under one board only, survives a save, and state saved
+    /// before epics loads with none folded.
+    #[test]
+    fn epics_fold_per_board_and_roundtrip() {
+        let epic = "headway:dave/subway-unusual-any";
+        let mut collapse = CollapseState::new();
+        collapse.toggle_epic("dave", epic);
+        assert!(collapse.is_epic_collapsed("dave", epic));
+        assert!(!collapse.is_epic_collapsed("ux", epic));
+
+        let json = serde_json::to_string(&collapse).expect("serialize");
+        let restored: CollapseState = serde_json::from_str(&json).expect("deserialize");
+        assert!(restored.is_epic_collapsed("dave", epic));
+
+        let mut value = serde_json::to_value(&collapse).expect("serialize to value");
+        value.as_object_mut().expect("object").remove("epics");
+        let legacy: CollapseState = serde_json::from_value(value).expect("legacy state loads");
+        assert!(!legacy.is_epic_collapsed("dave", epic));
+
+        collapse.toggle_epic("dave", epic);
+        assert!(!collapse.is_epic_collapsed("dave", epic));
+        assert!(
+            collapse == CollapseState::new(),
+            "unfolding leaves no entry"
+        );
     }
 
     #[test]

@@ -398,6 +398,9 @@ impl Dave {
                 SessionListAction::ToggleBoardCollapse(board) => {
                     self.toggle_board_collapse(&board);
                 }
+                SessionListAction::ToggleEpicCollapse { board, epic } => {
+                    self.toggle_epic_collapse(&board, &epic);
+                }
                 SessionListAction::SetGrouping(grouping) => {
                     self.set_session_grouping(grouping);
                 }
@@ -506,6 +509,9 @@ impl Dave {
                 }
                 SessionListAction::ToggleBoardCollapse(board) => {
                     self.toggle_board_collapse(&board);
+                }
+                SessionListAction::ToggleEpicCollapse { board, epic } => {
+                    self.toggle_epic_collapse(&board, &epic);
                 }
                 SessionListAction::SetGrouping(grouping) => {
                     self.set_session_grouping(grouping);

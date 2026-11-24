@@ -120,6 +120,12 @@ impl CardTitles {
             .as_deref()
     }
 
+    /// How many of `card_ref`'s card's own subissues are done, as last
+    /// looked up, when it has any.
+    pub fn parts(&self, card_ref: &str) -> Option<notedeck::Progress> {
+        self.by_ref.get(card_ref)?.outline.as_ref()?.parts
+    }
+
     /// Record a lookup of `card_ref` made at `now`. Returns whether it found
     /// a title or outline other than what was kept, so the caller regroups: a
     /// card's parent links successor chains (see
