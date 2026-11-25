@@ -399,6 +399,17 @@ pub trait App {
         Vec::new()
     }
 
+    /// Event sources this app contributes: what it can tell a trigger about
+    /// (headway's due cards, a DM arriving). Like
+    /// [`kind_renderers`](Self::kind_renderers), registered once at startup
+    /// for every installed app, opened or not; the host starts each for the
+    /// selected account and restarts it on a switch. A source must therefore
+    /// work from the db alone, without the app's [`update`](Self::update)
+    /// having run. Defaults to none. See [`events`](crate::events).
+    fn event_sources(&self) -> Vec<crate::EventSource> {
+        Vec::new()
+    }
+
     /// UI tools this app runs against its own state — move a cursor, open a
     /// pane — for key bindings, macros and (opted-in) agents to call. The shell
     /// collects these from its running apps when that set changes, never per
@@ -593,6 +604,12 @@ pub struct Notedeck {
     /// Handed to each frame's `AppContext` as a `&mut` field and read by
     /// [`pump_host_private_sync`](Self::pump_host_private_sync).
     private_channels: crate::PrivateChannels,
+    /// The registered event sources, running for the selected account, and
+    /// what they emitted that the consumer hasn't drained. Restarted by
+    /// [`tick_background`](Self::tick_background) when the account changes,
+    /// handed to each frame's `AppContext` as `events`. See
+    /// [`events`](crate::events).
+    events: crate::EventBus,
     /// Read-only, app-contributed registries handed to each frame's
     /// [`AppContext`](crate::AppContext): inline kind renderers (populated at
     /// startup) and agent tools (reset per-frame from the running apps).
@@ -853,6 +870,12 @@ impl Notedeck {
         self.pump_host_private_sync();
         self.nip05_cache.poll();
         self.zap_verifier.poll(&self.ndb, self.zaps.pay_cache());
+
+        // Event sources run for the selected account; a switch made last
+        // frame restarts them here. Pumping keeps an undrained bus bounded.
+        self.events
+            .run_for(&self.ndb, Some(self.accounts.selected_account_pubkey()));
+        self.events.pump();
     }
 
     /// The installed app's half of a frame: everything
@@ -1282,6 +1305,7 @@ impl Notedeck {
             sound,
             host_private_sync,
             private_channels: crate::PrivateChannels::default(),
+            events: crate::EventBus::new(waker.clone()),
             registries: crate::AppRegistries::default(),
             app_actions: AppActionQueue::default(),
             navigator: crate::Navigator::default(),
@@ -1357,6 +1381,7 @@ impl Notedeck {
                 app_actions: &mut self.app_actions,
                 navigator: &mut self.navigator,
                 private_channels: &mut self.private_channels,
+                events: &mut self.events,
                 waker: &self.waker,
                 egui: self.egui.as_ref(),
                 renderer3d: self.renderer3d.as_ref(),
@@ -1390,6 +1415,16 @@ impl Notedeck {
     /// dispatch it. Call at startup (see [`App::tools`]).
     pub fn register_tool(&mut self, tool: crate::RegisteredTool) {
         self.registries.tools.register(tool);
+    }
+
+    /// Register an app-contributed event source, so it runs for the selected
+    /// account and its events reach the bus. Call at startup (see
+    /// [`App::event_sources`]); a source with a bad or taken name is logged
+    /// and skipped.
+    pub fn register_event_source(&mut self, source: crate::EventSource) {
+        if let Err(err) = self.events.register(source) {
+            tracing::error!("{err}");
+        }
     }
 
     /// Replace the app-contributed tools with `update`, as each frame does when
@@ -1929,6 +1964,44 @@ mod tick_headless_tests {
         let mut notified = Box::pin(notify.notified());
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         notified.as_mut().poll(&mut cx).is_ready()
+    }
+
+    /// A registered event source starts on the host's tick for the selected
+    /// account, and what it emits reaches an app through
+    /// [`AppContext::events`].
+    #[tokio::test]
+    async fn a_registered_event_source_reaches_the_app_context() {
+        use crate::events::{Cause, Event, EventSourceSpec};
+
+        let tmp = tempfile::TempDir::new().expect("tmp dir");
+        let mut notedeck = headless_notedeck(&tmp);
+        let spec = EventSourceSpec {
+            name: "test/hello".to_owned(),
+            description: "says hello to the account".to_owned(),
+            meta: Vec::new(),
+            shared: false,
+            cause: Cause::Owner,
+        };
+        notedeck.register_event_source(crate::EventSource::new(spec, |ctx| {
+            let hello = Event {
+                source: "test/hello".to_owned(),
+                key: ctx.account.hex(),
+                ..Default::default()
+            };
+            ctx.sink.emit(hello).expect("bus open");
+        }));
+        assert!(notedeck.app_context().events.drain().next().is_none());
+
+        notedeck.tick_headless();
+
+        let ctx = notedeck.app_context();
+        let account = ctx.accounts.selected_account_pubkey().hex();
+        let keys: Vec<String> = ctx.events.drain().map(|event| event.key).collect();
+        assert_eq!(keys, vec![account]);
+        assert_eq!(
+            ctx.events.sources().map(|spec| spec.name.as_str()).next(),
+            Some("test/hello")
+        );
     }
 
     /// The headless per-frame tick must drive the installed app's background

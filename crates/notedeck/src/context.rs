@@ -74,6 +74,12 @@ pub struct AppContext<'a> {
     /// [`HostPrivateSync`](crate::HostPrivateSync) unions these onto its key-share
     /// roster and owns both directions of the wire from there.
     pub private_channels: &'a mut crate::PrivateChannels,
+    /// The host's event bus: what the registered
+    /// [`EventSource`](crate::EventSource)s (and, later, the nd socket) have
+    /// emitted for the selected account. Its one consumer, Dave, takes them
+    /// with [`drain`](crate::EventBus::drain) each update; nobody else should,
+    /// since a drained event is gone. See [`events`](crate::events).
+    pub events: &'a mut crate::EventBus,
     /// How this app asks the host for another pass — `request_repaint` in the
     /// GUI, a run-loop signal headless. Call [`wake`](AppContext::wake) from an
     /// `update` path that has just produced something to show, and clone it into

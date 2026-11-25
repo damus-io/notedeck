@@ -366,6 +366,40 @@ impl notedeck::App for NotedeckApp {
         }
     }
 
+    fn event_sources(&self) -> Vec<notedeck::EventSource> {
+        match self {
+            #[cfg(feature = "dave")]
+            NotedeckApp::Dave(dave) => dave.event_sources(),
+            NotedeckApp::Columns(columns) => columns.event_sources(),
+
+            #[cfg(feature = "notebook")]
+            NotedeckApp::Notebook(notebook) => notebook.event_sources(),
+
+            #[cfg(feature = "headway")]
+            NotedeckApp::Headway(headway) => headway.event_sources(),
+
+            #[cfg(feature = "clndash")]
+            NotedeckApp::ClnDash(clndash) => clndash.event_sources(),
+
+            #[cfg(feature = "messages")]
+            NotedeckApp::Messages(dms) => dms.event_sources(),
+
+            #[cfg(feature = "dashboard")]
+            NotedeckApp::Dashboard(db) => db.event_sources(),
+
+            #[cfg(feature = "horizon")]
+            NotedeckApp::Horizon(horizon) => horizon.event_sources(),
+
+            #[cfg(feature = "cashflow")]
+            NotedeckApp::Cashflow(cashflow) => cashflow.event_sources(),
+
+            #[cfg(feature = "nostrverse")]
+            NotedeckApp::Nostrverse(nostrverse) => nostrverse.event_sources(),
+
+            NotedeckApp::Other(_name, other) => other.event_sources(),
+        }
+    }
+
     fn tools(&self) -> Vec<notedeck::RegisteredTool> {
         match self {
             #[cfg(feature = "dave")]

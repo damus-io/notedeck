@@ -213,14 +213,18 @@ fn stop_debug_mode(options: NotedeckOptions) {
 /// Register every app's startup-scoped registry contributions with the host: the
 /// inline [`KindRenderer`](notedeck::KindRenderer)s (back half) and the
 /// [`ReferenceParser`](notedeck::ReferenceParser)s (front half) of inline
-/// references. Both are registered up front for *all* apps so a reference
-/// resolves and renders even for apps the user never opened.
+/// references, and the [`EventSource`](notedeck::EventSource)s triggers bind
+/// to. All are registered up front for *all* apps so a reference resolves and
+/// renders, and a source runs, even for apps the user never opened.
 fn setup_app_registries(notedeck: &mut Notedeck, apps: &[NotedeckApp]) {
     for renderer in apps.iter().flat_map(|app| app.kind_renderers()) {
         notedeck.register_kind_renderer(renderer);
     }
     for parser in apps.iter().flat_map(|app| app.reference_parsers()) {
         notedeck.register_reference_parser(parser);
+    }
+    for source in apps.iter().flat_map(|app| app.event_sources()) {
+        notedeck.register_event_source(source);
     }
 }
 
