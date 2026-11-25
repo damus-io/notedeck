@@ -47,6 +47,13 @@ pub const ICON_MD: f32 = 24.0;
 /// Large icon (32px) — feature icons, empty states
 pub const ICON_LG: f32 = 32.0;
 
+// --- Close Button ---
+
+/// A small close button's square (18px) — the x on a tab or a chip
+pub const CLOSE_BUTTON_SIZE: f32 = 18.0;
+/// The x glyph inside it (8px across), drawn at [`STROKE_MEDIUM`]
+pub const CLOSE_GLYPH_SIZE: f32 = 8.0;
+
 // --- Profile Picture Sizes ---
 
 /// Small profile pic (24px) — inline mentions, compact lists

@@ -12,7 +12,6 @@ use egui::{vec2, Color32, Label, Layout, Rect, RichText, Sense};
 use notedeck::{tr, App, AppContext, Localization, NotedeckOptions, TabNotifications};
 use notedeck_ui::app_images;
 use notedeck_ui::header::{paint_chevron, ChevronDir};
-use notedeck_ui::widgets::x_button;
 use oot_bitset::bitset_get;
 
 /// Render a small (`size` square) app icon for the chrome tab strip.
@@ -144,25 +143,21 @@ impl ChromeTab<'_> {
 
             tab_notification_badge(ui, self.notifications);
 
-            show_x && tab_close_button(loc, ui, tab_rect.center().y)
+            show_x && tab_close_button(loc, ui)
         })
         .inner
     }
 }
 
-/// The side of the square the tab's x sits in.
-const TAB_CLOSE_SIZE: f32 = 14.0;
-
-/// The x drawn next in the tab's row, after its label and badge, centred on
-/// `center_y`; it closes the tab the way [`CLOSE_TAB_SHORTCUT`] closes the
-/// active one. It sits beside its own label rather than at the tab's right
-/// edge: the row is left-aligned, so the edge is beside the *next* tab's
-/// icon. Allocated after the tab's own click area, so a click on it goes to
-/// the x and not to the tab. Returns whether it was clicked.
-fn tab_close_button(loc: &mut Localization, ui: &mut egui::Ui, center_y: f32) -> bool {
-    let min = egui::pos2(ui.cursor().min.x, center_y - TAB_CLOSE_SIZE / 2.0);
-    let rect = Rect::from_min_size(min, egui::Vec2::splat(TAB_CLOSE_SIZE));
-    let response = ui.add(x_button(rect));
+/// The x drawn next in the tab's row, after its label and badge
+/// ([`notedeck_ui::close_button`]); it closes the tab the way
+/// [`CLOSE_TAB_SHORTCUT`] closes the active one. It sits beside its own
+/// label rather than at the tab's right edge: the row is left-aligned, so
+/// the edge is beside the *next* tab's icon. Allocated after the tab's own
+/// click area, so a click on it goes to the x and not to the tab. Returns
+/// whether it was clicked.
+fn tab_close_button(loc: &mut Localization, ui: &mut egui::Ui) -> bool {
+    let response = notedeck_ui::close_button(ui);
     // Named for screen readers (and tests) like `notedeck_ui::icons`' own
     // buttons; the closure only runs while AccessKit is on.
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close tab"));

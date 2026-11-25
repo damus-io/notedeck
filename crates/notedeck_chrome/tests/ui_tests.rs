@@ -745,3 +745,21 @@ async fn snapshot_tab_strip_close_on_hover() {
     hover_inactive_tab(&mut harness);
     harness.snapshot("tab_strip_close_on_hover");
 }
+
+/// The tab strip with the pointer on the inactive [`HOVERED`] tab's x
+/// itself: the x's hover backdrop and its "Close tab" tooltip.
+#[cfg(all(feature = "auto-update", feature = "snapshot-testing"))]
+#[tokio::test]
+#[ignore] // requires lavapipe — run via scripts/snapshot-test
+async fn snapshot_tab_strip_close_x_hovered() {
+    let mut harness = Harness::builder()
+        .with_size(egui::Vec2::new(800.0, 600.0))
+        .renderer(notedeck::software_renderer())
+        .build_ui_state(tab_strip_frame, three_tab_state());
+
+    let label = hover_inactive_tab(&mut harness);
+    let x = tab_close_rect(&harness, label);
+    harness.hover_at(x.center());
+    let _ = harness.run_ok();
+    harness.snapshot("tab_strip_close_x_hovered");
+}

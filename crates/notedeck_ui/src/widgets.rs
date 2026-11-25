@@ -2,8 +2,8 @@ use crate::anim::{AnimationHelper, ICON_EXPANSION_MULTIPLE};
 use crate::icons::search_icon;
 use egui::{emath::GuiRounding, Align, CornerRadius, Label, Pos2, RichText, Stroke, TextEdit};
 use notedeck::tokens::{
-    EYEBROW_SIZE, EYEBROW_TRACKING, RADIUS_MD, RADIUS_PILL, RADIUS_SM, SPACING_SM, SPACING_XS,
-    STROKE_THIN,
+    CLOSE_BUTTON_SIZE, CLOSE_GLYPH_SIZE, EYEBROW_SIZE, EYEBROW_TRACKING, RADIUS_MD, RADIUS_PILL,
+    RADIUS_SM, SPACING_SM, SPACING_XS, STROKE_MEDIUM, STROKE_THIN,
 };
 use notedeck::{ColorTheme, InlineChrome, NotedeckTextStyle};
 
@@ -452,4 +452,62 @@ pub fn eyebrow_label(ui: &mut egui::Ui, theme: &ColorTheme, text: &str) -> egui:
         .extra_letter_spacing(EYEBROW_TRACKING)
         .color(theme.text_muted);
     ui.add(Label::new(text).selectable(false))
+}
+
+/// A small close button laid out in the current row: a thin x
+/// ([`CLOSE_GLYPH_SIZE`] across, [`STROKE_MEDIUM`]) in a
+/// [`CLOSE_BUTTON_SIZE`] square, for closing a tab or a chip.
+///
+/// Quiet at rest so it doesn't outweigh the label beside it: the x is in the
+/// weak text colour with nothing behind it. Hovered, the x takes the full text
+/// colour over a rounded `weak_bg_fill` square, the same backdrop the chrome's
+/// back and forward buttons use; pressed, the backdrop deepens. No grow
+/// animation, unlike [`x_button`]. Doesn't allocate.
+pub fn close_button(ui: &mut egui::Ui) -> egui::Response {
+    let size = egui::Vec2::splat(CLOSE_BUTTON_SIZE);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+
+    let visuals = ui.visuals();
+    let backdrop = if response.is_pointer_button_down_on() {
+        Some(visuals.widgets.active.weak_bg_fill)
+    } else if response.hovered() {
+        Some(visuals.widgets.hovered.weak_bg_fill)
+    } else {
+        None
+    };
+    let color = if backdrop.is_some() {
+        visuals.text_color()
+    } else {
+        visuals.weak_text_color()
+    };
+
+    let painter = ui.painter();
+    if let Some(fill) = backdrop {
+        painter.rect_filled(rect, RADIUS_SM, fill);
+    }
+
+    let ppp = ui.ctx().pixels_per_point();
+    let center = rect.center().round_to_pixel_center(ppp);
+    let half = CLOSE_GLYPH_SIZE / 2.0;
+    let stroke = Stroke::new(STROKE_MEDIUM, color);
+    painter.line_segment(
+        [
+            center + egui::vec2(-half, -half),
+            center + egui::vec2(half, half),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            center + egui::vec2(-half, half),
+            center + egui::vec2(half, -half),
+        ],
+        stroke,
+    );
+
+    response
 }
