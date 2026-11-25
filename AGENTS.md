@@ -173,6 +173,7 @@ done-comment described under Work Tracking above.
 
 - **Structured tool system** (`crates/notedeck_dave/src/tools.rs`): Defines tool metadata, JSON argument parsing, and execution into typed responses. Great reference for agent capabilities (search, present notes).
 - **Streaming UI**: Uses `mpsc` channels to surface streaming AI output while continuing to render frames (`crates/notedeck_dave/docs/developer-guide.md`).
+- **No app-specific dependencies**: Dave reaches cards through notedeck's reference registry (`ReferenceParser`, `KindRenderer::title`/`outline`) and event sources (`App::event_sources`), never the `headway` crate. `crates/bin_testing/tests/dave_no_headway.rs` fails if `notedeck_dave` depends on it again.
 - **Custom rendering**: Demonstrates embedding WebGPU callbacks for 3D avatars while remaining within egui’s lifecycle.
 
 ## Coding Conventions & Practices

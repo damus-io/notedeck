@@ -14,3 +14,5 @@ serde_json = { workspace = true }
 # each offender its line.
 proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "2", features = ["full", "visit"] }
+# tests/dave_no_headway.rs reads notedeck_dave's Cargo.toml.
+toml = { workspace = true }

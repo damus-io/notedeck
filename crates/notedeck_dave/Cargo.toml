@@ -9,7 +9,6 @@ agentium-core = { workspace = true }
 # without its `microvm` feature (no microsandbox), which only `sandbox`
 # below turns on; it tells every build whether it can run guests.
 agentium-sandbox = { workspace = true }
-headway = { workspace = true }
 notedeck_ipc = { workspace = true }
 async-openai = { version = "0.28.0", default-features = false, features = ["rustls-webpki-roots"] }
 claude-agent-sdk-rs = { git = "https://github.com/jb55/claude-agent-sdk-rs", rev = "a0e4b81f157e" }

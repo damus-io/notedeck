@@ -1482,6 +1482,7 @@ dependencies = [
  "serde_json",
  "syn 2.0.117",
  "tempfile",
+ "toml",
 ]
 
 [[package]]
@@ -7855,7 +7856,6 @@ dependencies = [
  "egui_nav",
  "futures",
  "gethostname",
- "headway",
  "hex",
  "hyper",
  "image",
