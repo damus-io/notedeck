@@ -487,6 +487,42 @@ fn the_worker_spawns_a_local_firing_once_and_claims_a_shared_one() {
     assert!(actions.contains(&TriggerAction::Claim { key: shared.key }));
 }
 
+/// A worker that re-plans before its claim is published (a second firing
+/// arrived meanwhile) doesn't claim the held firing again; a claim that
+/// never got out is made afresh once the settle window has passed.
+#[test]
+fn a_worker_claims_a_held_firing_once_before_the_log_has_it() {
+    let store = Store::new();
+    let mut pending = Pending {
+        account: store.account,
+        firings: BTreeMap::new(),
+        claimed: HashMap::new(),
+    };
+    let shared = one_firing();
+    let claim = TriggerAction::Claim {
+        key: shared.key.clone(),
+    };
+    pending.take(Input::Fire(shared.clone()));
+    assert_eq!(pending.plan(&store.ndb, "monad"), [claim]);
+
+    let local = local_firing("1");
+    pending.take(Input::Fire(local.clone()));
+    assert_eq!(
+        pending.plan(&store.ndb, "monad"),
+        [TriggerAction::Spawn(local)],
+        "the held firing's claim isn't planned twice"
+    );
+
+    let mut log = TriggerLog::default();
+    let now = session_events::now_secs();
+    *pending.claimed.get_mut(&shared.key).unwrap() = now - SETTLE_SECS;
+    pending.merge_claimed(&mut log, "monad", now);
+    assert!(
+        log.claims.is_empty(),
+        "a claim that never got out is dropped"
+    );
+}
+
 /// Off the host's bus: a due card from a source registered as shared is
 /// claimed, an `ext/` event with no registered source is host-local and
 /// spawns, and the bus is left empty.

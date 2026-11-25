@@ -47,7 +47,7 @@
 //!
 //! [`Dave::poll_spec_triggers`]: crate::Dave::poll_spec_triggers
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::thread;
 use std::time::Duration;
 
@@ -331,6 +331,12 @@ enum Input {
 struct Pending {
     account: Pubkey,
     firings: BTreeMap<String, Firing>,
+    /// Claims this worker planned, by key, with when. The main thread
+    /// publishes a claim after the plan, so a re-plan before it reaches the
+    /// log (a second firing arriving meanwhile) would claim again; until
+    /// the log has it, the claim counts as made. Dropped once the log has
+    /// it, or after [`SETTLE_SECS`] (it never got out: claim afresh).
+    claimed: HashMap<String, u64>,
 }
 
 impl Pending {
@@ -340,6 +346,7 @@ impl Pending {
             Input::Watch(account) => {
                 self.account = account;
                 self.firings.clear();
+                self.claimed.clear();
             }
             Input::Fire(firing) => {
                 self.firings.entry(firing.key.clone()).or_insert(firing);
@@ -355,17 +362,41 @@ impl Pending {
             return Vec::new();
         };
         let now = session_events::now_secs();
-        let log = TriggerLog::load(
+        let mut log = TriggerLog::load(
             ndb,
             &txn,
             &self.account,
             now.saturating_sub(LOG_LOOKBACK_SECS),
         );
+        self.merge_claimed(&mut log, me, now);
         let actions = plan(self.firings.values(), &log, me, now);
+        for action in &actions {
+            if let TriggerAction::Claim { key } = action {
+                self.claimed.insert(key.clone(), now);
+            }
+        }
         self.firings.retain(|_, firing| {
             matches!(firing_step(firing, me, now, &log), Step::Claim | Step::Wait)
         });
         actions
+    }
+
+    /// Forget each claim of ours the log has caught up with, or that never
+    /// got out within [`SETTLE_SECS`], and count the rest as made in `log`.
+    fn merge_claimed(&mut self, log: &mut TriggerLog, me: &str, now: u64) {
+        self.claimed.retain(|key, at| {
+            let landed = log
+                .claims
+                .iter()
+                .any(|c| &c.key == key && c.host == me && c.at >= *at);
+            !landed && now.saturating_sub(*at) < SETTLE_SECS
+        });
+        log.claims
+            .extend(self.claimed.iter().map(|(key, at)| Claim {
+                key: key.clone(),
+                host: me.to_string(),
+                at: *at,
+            }));
     }
 }
 
@@ -398,6 +429,7 @@ impl TriggerScheduler {
                 let mut pending = Pending {
                     account,
                     firings: BTreeMap::new(),
+                    claimed: HashMap::new(),
                 };
                 loop {
                     // Nothing held: sleep until a firing arrives. Something
