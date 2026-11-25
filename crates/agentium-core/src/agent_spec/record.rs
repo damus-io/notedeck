@@ -341,14 +341,14 @@ fn spec_from_note(note: &Note, slug: &str) -> Result<AgentSpec, String> {
             "trigger-match" => {
                 let index: usize = parse_number(name, at(1)?)?;
                 let values = (3..tag.count())
-                    .map(|i| at(i).map(str::to_owned))
+                    .map(|i| owned_value(&tag, name, i))
                     .collect::<Result<Vec<_>, _>>()?;
                 matches.push((index, at(2)?.to_owned(), values));
             }
             "trigger-from" => {
                 let index: usize = parse_number(name, at(1)?)?;
                 let senders = (2..tag.count())
-                    .map(|i| at(i).map(str::to_owned))
+                    .map(|i| owned_value(&tag, name, i))
                     .collect::<Result<Vec<_>, _>>()?;
                 froms.push((index, senders));
             }
@@ -386,6 +386,20 @@ fn spec_from_note(note: &Note, slug: &str) -> Result<AgentSpec, String> {
         },
         triggers,
     })
+}
+
+/// Value `i` of a `trigger-match` or `trigger-from` tag, owned. Those values
+/// are what an event carries, and a `nostr/` source's are often 64 hex
+/// characters (a sender's pubkey, a conversation id), which nostrdb stores as
+/// a 32-byte id that [`get_str`](nostrdb::Tag::get_str) can't read: such a
+/// value is read back with [`get_id`](nostrdb::Tag::get_id) as lowercase hex.
+fn owned_value(tag: &nostrdb::Tag, name: &str, i: u16) -> Result<String, String> {
+    if let Some(value) = tag.get_str(i) {
+        return Ok(value.to_owned());
+    }
+    tag.get_id(i)
+        .map(hex::encode)
+        .ok_or_else(|| format!("its {name} tag has no readable value {i}"))
 }
 
 /// One `toolset` tag back into its [`Toolset`].
@@ -515,9 +529,12 @@ mod tests {
                     vec!["dm".to_owned(), "urgent".to_owned()],
                 ),
                 ("relay".to_owned(), vec!["wss://r.example".to_owned()]),
+                ("chat".to_owned(), vec!["0b".repeat(32)]),
             ]
             .into(),
-            from: Some(vec!["alice".to_owned(), "bob".to_owned()]),
+            // A 64-hex value, which nostrdb packs as an id: a `nostr/`
+            // source's sender pubkey or conversation id.
+            from: Some(vec!["alice".to_owned(), "aa".repeat(32)]),
             session: TriggerSession::Per("thread".into()),
             prompt: "Reply to {content}".into(),
         });

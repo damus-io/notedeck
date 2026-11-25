@@ -1135,6 +1135,12 @@ impl notedeck::App for Damus {
         update_damus(self, ctx);
     }
 
+    /// The account's DMs and mentions as `nostr/dm` and `nostr/mention`
+    /// events, for spec triggers (see [`nostr_events`](crate::nostr_events)).
+    fn event_sources(&self) -> Vec<notedeck::EventSource> {
+        crate::nostr_events::event_sources()
+    }
+
     /// The read-only nostr data tools (`nd nostr profile|thread|timeline`),
     /// which an agent spec's `Notedeck { apps: ["nostr"] }` toolset offers.
     fn tools(&self) -> Vec<notedeck::RegisteredTool> {
