@@ -116,7 +116,8 @@ fn two_specs_bound_to_one_event_each_fire_under_their_own_key() {
 }
 
 /// An event with no `ref` is titled by its spec and links nothing; a
-/// per-conversation trigger is skipped until it is built.
+/// per-conversation trigger doesn't fire on an event without its meta key,
+/// which names no conversation.
 #[test]
 fn an_event_without_a_ref_is_titled_by_its_spec() {
     let mut per = trigger("ext/ping", "x", "Per {content}");
@@ -130,11 +131,125 @@ fn an_event_without_a_ref_is_titled_by_its_spec() {
         false,
         &specs,
     );
-    assert_eq!(fired.len(), 1, "the per trigger is skipped");
+    assert_eq!(fired.len(), 1, "the per trigger names no conversation");
+    assert_eq!(fired[0].conversation, None);
     assert_eq!(fired[0].title, "pinger");
     assert_eq!(fired[0].issue_url, None);
     assert_eq!(fired[0].prompt, "Ping: idea 1");
     assert_eq!(fired[0].key, "trigger:pinger:ext/ping:42");
+}
+
+/// The meta key [`chat_spec`]'s conversations are per.
+const PER: &str = "thread";
+
+/// A `chatter` spec holding one conversation per `thread` of `ext/chat`.
+fn chat_spec() -> Vec<AgentSpec> {
+    let mut per = trigger("ext/chat", "x", "{content}");
+    per.session = TriggerSession::Per(PER.into());
+    vec![spec("chatter", vec![per])]
+}
+
+/// The `chatter` firing of an `ext/chat` event `key` in `thread`, seen on
+/// every host (`shared`) or only this one.
+fn chat_firing(key: &str, thread: &str, shared: bool) -> Firing {
+    let event = Event {
+        content: format!("message {key}"),
+        ..event("ext/chat", key, &[("label", &["x"]), (PER, &[thread])])
+    };
+    firings(&event, shared, &chat_spec()).remove(0)
+}
+
+/// A per-conversation trigger's firing names its conversation by spec,
+/// source and the event's value for the trigger's key, and is titled by
+/// spec and value.
+#[test]
+fn a_per_trigger_fires_into_its_conversation() {
+    let firing = chat_firing("1", "alice", false);
+    assert_eq!(
+        firing.conversation.as_deref(),
+        Some("chatter:ext/chat:alice")
+    );
+    assert_eq!(firing.key, "trigger:chatter:ext/chat:1");
+    assert_eq!(firing.title, "chatter: alice");
+    assert_eq!(firing.prompt, "message 1");
+    assert_eq!(
+        chat_firing("2", "bob", false).conversation.as_deref(),
+        Some("chatter:ext/chat:bob")
+    );
+}
+
+/// A log whose conversations say `conversation` is held by `session_id` on
+/// `host`.
+fn holding(conversation: &str, session_id: &str, host: &str) -> TriggerLog {
+    let mut log = TriggerLog::default();
+    log.conversations.live.insert(
+        conversation.into(),
+        ConversationSession {
+            session_id: session_id.into(),
+            host: host.into(),
+        },
+    );
+    log
+}
+
+/// The pure decision for a conversation: no session spawns it, once; with
+/// a session, the event is sent there by whoever should send it; a session
+/// on its way, or an event already sent, does nothing.
+#[test]
+fn a_conversation_spawns_once_then_is_sent_to() {
+    let first = chat_firing("1", "alice", false);
+    let second = chat_firing("2", "alice", false);
+    let bob = chat_firing("3", "bob", false);
+    let conversation = first.conversation.clone().unwrap();
+    let now = 1_000_000;
+
+    // Two events of one conversation in one plan: only the first spawns.
+    let empty = TriggerLog::default();
+    assert_eq!(
+        plan([&first, &second, &bob], &empty, "monad", now),
+        [
+            TriggerAction::Spawn(first.clone()),
+            TriggerAction::Spawn(bob.clone())
+        ]
+    );
+
+    // The session is on its way: wait.
+    let mut log = TriggerLog::default();
+    log.conversations.spawning.insert(conversation.clone());
+    assert_eq!(plan([&second], &log, "monad", now), []);
+
+    // It's live here: send.
+    let mut log = holding(&conversation, "s-1", "monad");
+    let send = TriggerAction::Send {
+        firing: second.clone(),
+        session_id: "s-1".into(),
+    };
+    assert_eq!(
+        plan([&second], &log, "monad", now),
+        std::slice::from_ref(&send)
+    );
+    // A host-local event goes to the session wherever it runs.
+    assert_eq!(plan([&second], &log, "hydra", now), [send]);
+    // Sent already: nothing.
+    log.conversations.delivered.insert(second.key.clone());
+    assert_eq!(plan([&second], &log, "monad", now), []);
+    // The spawn carried it: nothing.
+    let mut log = holding(&conversation, "s-1", "monad");
+    log.spawned.insert(first.key.clone());
+    assert_eq!(plan([&first], &log, "monad", now), []);
+
+    // A shared event goes to the session only from the session's own host.
+    let shared = chat_firing("4", "alice", true);
+    let log = holding(&conversation, "s-1", "monad");
+    assert_eq!(plan([&shared], &log, "hydra", now), []);
+    assert_eq!(plan([&shared], &log, "monad", now).len(), 1);
+    // With no session, a shared event claims before it spawns.
+    assert_eq!(
+        plan([&shared], &TriggerLog::default(), "monad", now),
+        [TriggerAction::Claim {
+            key: shared.key.clone()
+        }]
+    );
 }
 
 /// The butler's firing on its card, due today, from a shared source.
@@ -287,7 +402,7 @@ impl Store {
     /// Publish `actions` as host `me`, waiting until each note is readable.
     fn publish(&self, me: &str, spawned: &mut HashSet<String>, actions: Vec<TriggerAction>) {
         let filter = Filter::new()
-            .kinds([AI_SESSION_COMMAND_KIND as u64])
+            .kinds([AI_SESSION_COMMAND_KIND as u64, AI_CONVERSATION_KIND as u64])
             .authors([self.account.bytes()])
             .build();
         let sub = self.ndb.subscribe(&[filter]).unwrap();
@@ -326,6 +441,182 @@ impl Store {
             .filter(|r| session_events::get_tag_value(&r.note, "idempotency_key") == Some(key))
             .count()
     }
+}
+
+impl Store {
+    /// The spawn command carrying `key`, as the host would read it.
+    fn spawn_command(&self, key: &str) -> SpawnSeen {
+        let txn = Transaction::new(&self.ndb).unwrap();
+        let filter = Filter::new()
+            .kinds([AI_SESSION_COMMAND_KIND as u64])
+            .authors([self.account.bytes()])
+            .build();
+        let results = self.ndb.query(&txn, &[filter], 64).unwrap();
+        let note = &results
+            .iter()
+            .find(|r| session_events::get_tag_value(&r.note, "idempotency_key") == Some(key))
+            .expect("a spawn carrying the key")
+            .note;
+        let tag = |name| session_events::get_tag_value(note, name).map(str::to_owned);
+        SpawnSeen {
+            spawn_id: tag("spawn_id").unwrap(),
+            conversation: tag(CONVERSATION_TAG),
+        }
+    }
+
+    /// Store session `session_id`'s state on `host`, as its host publishes
+    /// it after materializing a spawn: answering `spawn_id`, holding
+    /// `conversation`, with `status` (`deleted` tombstones it).
+    fn store_state(
+        &self,
+        session_id: &str,
+        host: &str,
+        seen: &SpawnSeen,
+        status: &str,
+        created_at: u64,
+    ) {
+        let state = SessionState {
+            claude_session_id: session_id.into(),
+            title: "chat".into(),
+            cwd: "/home/me".into(),
+            status: status.into(),
+            hostname: host.into(),
+            home_dir: "/home/me".into(),
+            backend: Some("openai".into()),
+            agent_spec: Some("chatter".into()),
+            spawn_id: Some(seen.spawn_id.clone()),
+            conversation: seen.conversation.clone(),
+            created_at,
+            ..Default::default()
+        };
+        let event = state.build_event(&self.sk).unwrap();
+        let sub = self.ndb.subscribe(&[Filter::new().build()]).unwrap();
+        self.ndb
+            .process_event_with(
+                &event.to_event_json(),
+                nostrdb::IngestMetadata::new().client(true),
+            )
+            .unwrap();
+        let ready = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(
+                self.ndb
+                    .wait_for_all_notes_within(sub, 1, StdDuration::from_secs(5)),
+            );
+        assert!(ready.is_ok(), "state ingested");
+    }
+
+    /// The trigger keys session `session_id`'s messages carry.
+    fn sent(&self, session_id: &str) -> Vec<String> {
+        let txn = Transaction::new(&self.ndb).unwrap();
+        let mut keys = HashSet::new();
+        delivered_keys(&self.ndb, &txn, &self.account, session_id, 0, &mut keys);
+        let mut keys: Vec<String> = keys.into_iter().collect();
+        keys.sort();
+        keys
+    }
+}
+
+/// What a test reads off a spawn command.
+struct SpawnSeen {
+    spawn_id: String,
+    conversation: Option<String>,
+}
+
+/// One worker's planning, without its thread: hold `firings` and plan them
+/// as `me` over the store, publishing what is planned.
+fn plan_and_publish(
+    store: &Store,
+    pending: &mut Pending,
+    published: &mut HashSet<String>,
+    firings: &[&Firing],
+) -> Vec<TriggerAction> {
+    for firing in firings {
+        pending.take(Input::Fire((*firing).clone()));
+    }
+    let actions = pending.plan(&store.ndb, "monad");
+    store.publish("monad", published, actions.clone());
+    actions
+}
+
+/// A conversation end to end over a real store, the card's four cases: two
+/// events with one value make one spawn then one send; another value makes
+/// a second session; a restarted worker (no memory, only the store) sends
+/// the next event to the existing session and doesn't resend; and once the
+/// session is deleted, the conversation's next event starts a new one.
+#[test]
+fn a_conversation_spawns_once_sends_after_and_survives_a_restart() {
+    let store = Store::new();
+    let mut pending = Pending::new(store.account);
+    let mut published = HashSet::new();
+    let first = chat_firing("1", "alice", false);
+    let second = chat_firing("2", "alice", false);
+    let bob = chat_firing("3", "bob", false);
+
+    // The first event spawns, carrying the conversation.
+    let actions = plan_and_publish(&store, &mut pending, &mut published, &[&first]);
+    assert_eq!(actions, [TriggerAction::Spawn(first.clone())]);
+    let seen = store.spawn_command(&first.key);
+    assert_eq!(seen.conversation, first.conversation);
+
+    // The second arrives before the session exists: it waits, held.
+    let actions = plan_and_publish(&store, &mut pending, &mut published, &[&second]);
+    assert_eq!(actions, []);
+    assert_eq!(pending.firings, std::slice::from_ref(&second));
+
+    // Another value is another conversation: a second spawn.
+    let actions = plan_and_publish(&store, &mut pending, &mut published, &[&bob]);
+    assert_eq!(actions, [TriggerAction::Spawn(bob.clone())]);
+
+    // The host materializes the spawn; the held event is sent into it, once.
+    let now = session_events::now_secs();
+    store.store_state("alice-1", "monad", &seen, "idle", now);
+    let actions = plan_and_publish(&store, &mut pending, &mut published, &[]);
+    assert_eq!(
+        actions,
+        [TriggerAction::Send {
+            firing: second.clone(),
+            session_id: "alice-1".into()
+        }]
+    );
+    assert_eq!(store.sent("alice-1"), std::slice::from_ref(&second.key));
+    assert!(pending.firings.is_empty());
+    assert_eq!(store.spawns(&first.key), 1);
+
+    // A restart: a fresh worker and process over the same store. Both events
+    // re-emitted are found delivered; a new one goes to the session.
+    let mut pending = Pending::new(store.account);
+    let mut published = HashSet::new();
+    let third = chat_firing("4", "alice", false);
+    let actions = plan_and_publish(
+        &store,
+        &mut pending,
+        &mut published,
+        &[&first, &second, &third],
+    );
+    assert_eq!(
+        actions,
+        [TriggerAction::Send {
+            firing: third.clone(),
+            session_id: "alice-1".into()
+        }]
+    );
+    assert_eq!(
+        store.sent("alice-1"),
+        [second.key.clone(), third.key.clone()]
+    );
+
+    // The session is deleted: the conversation's next event starts anew.
+    store.store_state("alice-1", "monad", &seen, "deleted", now + 1);
+    let fourth = chat_firing("5", "alice", false);
+    let actions = plan_and_publish(&store, &mut pending, &mut published, &[&fourth]);
+    assert_eq!(actions, [TriggerAction::Spawn(fourth.clone())]);
+    assert_eq!(
+        store.spawn_command(&fourth.key).conversation,
+        fourth.conversation
+    );
 }
 
 /// Two hosts over one synced log, the way the account's hosts see it: both
@@ -469,7 +760,7 @@ fn the_worker_spawns_a_local_firing_once_and_claims_a_shared_one() {
     scheduler.fire(first.clone());
     let actions = next_plan(&scheduler);
     assert_eq!(actions, [TriggerAction::Spawn(first.clone())]);
-    let mut spawned = std::mem::take(&mut scheduler.spawned);
+    let mut spawned = std::mem::take(&mut scheduler.published);
     store.publish("monad", &mut spawned, actions);
 
     let second = local_firing("2");
@@ -493,11 +784,7 @@ fn the_worker_spawns_a_local_firing_once_and_claims_a_shared_one() {
 #[test]
 fn a_worker_claims_a_held_firing_once_before_the_log_has_it() {
     let store = Store::new();
-    let mut pending = Pending {
-        account: store.account,
-        firings: BTreeMap::new(),
-        claimed: HashMap::new(),
-    };
+    let mut pending = Pending::new(store.account);
     let shared = one_firing();
     let claim = TriggerAction::Claim {
         key: shared.key.clone(),

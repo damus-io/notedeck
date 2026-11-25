@@ -308,6 +308,7 @@ impl AppTool for SendMessage {
         let target = writer.live(&args.session, DeletedMiss::Send)?;
         let opts = SendOptions {
             from_session: args.from_session.as_deref().filter(|s| !s.is_empty()),
+            ..Default::default()
         };
         let built = writer
             .engine
@@ -631,6 +632,7 @@ impl SlowTool for Spawn {
             profile: target.profile.as_deref(),
             spec,
             spec_overrides: Some(&spec_overrides),
+            conversation: None,
         };
         // `allow_duplicate` omits the key: opting out of the guard has to opt
         // out of the host's dedupe too, or the host would re-impose it.

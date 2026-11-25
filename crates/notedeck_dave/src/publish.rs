@@ -208,6 +208,7 @@ pub(crate) fn session_state_snapshot(
         issue_url: session.details.issue_url.clone(),
         parent_session: session.details.parent_session.clone(),
         relation: session.details.relation,
+        conversation: session.details.conversation.clone(),
         project: session.details.project_slug.clone(),
         project_root: session
             .details

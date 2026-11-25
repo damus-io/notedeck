@@ -116,6 +116,10 @@ struct SpawnRequest {
     /// What the session changes about `spec`'s prompt and budget, from the
     /// command's `spec-*` tags. Empty without a spec.
     spec_overrides: SpecOverrides,
+    /// The trigger conversation the session holds, from the command's
+    /// `conversation` tag: a spec's `session: {per: …}` trigger spawned it.
+    /// Stamped into the new session's details, like `issue_url`.
+    conversation: Option<String>,
     /// The request's identity, from the command's `idempotency_key` tag.
     /// Two commands carrying the same key are one spawn asked for twice, so
     /// the second is answered with the session the first produced rather
@@ -276,6 +280,10 @@ fn decode_session_command(
             } else {
                 SpecOverrides::default()
             };
+            let conversation =
+                session_events::get_tag_value(note, session_events::CONVERSATION_TAG)
+                    .filter(|c| !c.is_empty())
+                    .map(|s| s.to_string());
             // A spec's model is served by the native loop, never a CLI.
             let backend = if spec.is_some() {
                 BackendType::OpenAI
@@ -298,6 +306,7 @@ fn decode_session_command(
                     profile,
                     spec,
                     spec_overrides,
+                    conversation,
                     idempotency_key,
                 }),
             })
@@ -350,6 +359,7 @@ impl Dave {
             profile,
             spec,
             spec_overrides,
+            conversation,
             idempotency_key,
         } = request;
 
@@ -421,6 +431,7 @@ impl Dave {
             session.details.issue_url = issue_url;
             session.details.parent_session = parent_session;
             session.details.relation = relation;
+            session.details.conversation = conversation;
             // Before the first message dispatches below, like the spec: the
             // dispatch resolves the spec with them.
             session.details.spec_overrides = spec_overrides;
@@ -920,6 +931,65 @@ mod tests {
         assert_eq!(state.agent_spec.as_deref(), Some("butler"));
     }
 
+    /// A spawn a per-conversation trigger sent carries its conversation onto
+    /// the session the host makes and into its kind-31988 state, which is
+    /// where the trigger dispatcher finds the session for the conversation's
+    /// next event (headway:dave/violin-marine-universe).
+    #[tokio::test]
+    async fn a_spawn_carries_its_trigger_conversation_onto_the_session() {
+        let sk = test_secret_key();
+        let TempNdb { dir: _dir, ndb } = TempNdb::new();
+        let cmd = session_events::build_spawn_command_event(
+            "host-a",
+            "/work/chat",
+            "openai",
+            &session_events::SpawnOptions {
+                spec: Some("chatter"),
+                conversation: Some("chatter:ext/chat:alice"),
+                ..Default::default()
+            },
+            "spawn-chat",
+            None,
+            &sk,
+        )
+        .unwrap();
+        let sub = ndb.subscribe(&[nostrdb::Filter::new().build()]).unwrap();
+        ndb.process_event_with(&cmd.to_event_json(), IngestMetadata::new().client(true))
+            .unwrap();
+        ndb.wait_for_all_notes(sub, 1).await.unwrap();
+        let request = {
+            let txn = Transaction::new(&ndb).unwrap();
+            let note = ndb.get_note_by_id(&txn, &cmd.note_id).unwrap();
+            let Some(SessionCommand::Spawn { request, .. }) =
+                decode_session_command(&note, "host-a", BackendType::Claude)
+            else {
+                panic!("expected a Spawn command for this host");
+            };
+            *request
+        };
+
+        let mut host = TestDave::new();
+        let before: Vec<_> = host.dave.session_manager.iter().map(|s| s.id).collect();
+        host.dave.apply_spawn_command(request, 1_800_000_000);
+        let spawned = host
+            .dave
+            .session_manager
+            .iter()
+            .find(|s| !before.contains(&s.id))
+            .expect("the spawn materialized a session");
+        assert_eq!(
+            spawned.details.conversation.as_deref(),
+            Some("chatter:ext/chat:alice")
+        );
+        let state =
+            crate::publish::session_state_snapshot(spawned, "idle".into(), "host-a".into(), 1)
+                .expect("agentic session");
+        assert_eq!(
+            state.conversation.as_deref(),
+            Some("chatter:ext/chat:alice")
+        );
+    }
+
     /// A spawn's overrides of its spec (the model, the prompt and the
     /// budget) reach the session the host makes, for it alone, and ride its
     /// kind-31988 state so a restart or another host runs it the same way
@@ -1219,6 +1289,7 @@ mod tests {
             profile: None,
             spec: None,
             spec_overrides: SpecOverrides::default(),
+            conversation: None,
             idempotency_key: key.map(str::to_string),
         }
     }

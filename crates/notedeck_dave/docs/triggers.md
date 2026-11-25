@@ -32,13 +32,52 @@ the bus in `crates/notedeck/src/events.rs`, and the dispatcher in
   ones the running notedeck knows.
 - `match`: each key's values must all be among the event's meta values of
   that key. Left out, every event of the source matches.
-- `session`: `"new"` starts a session per event.
+- `session`: `"new"` starts a session per event; `{"per": "<meta key>"}`
+  holds a conversation per value of that key (see below).
 - `prompt`: the session's first message. `{content}` is the event's text and
   `{<key>}` its meta values of that key.
 
 An event fires a trigger once: the spawn is recorded under
 `trigger:<spec>:<source>:<event key>`, and a key already spawned never
 spawns again, across restarts.
+
+## Conversations: `session: {per: <meta key>}`
+
+A `per` trigger is a chat thread with the agent. Events with the same value
+for the meta key go to one ongoing session instead of spawning one each:
+
+```json
+"triggers": [{
+  "source": "ext/chat",
+  "session": {"per": "thread"},
+  "prompt": "{from} says:\n\n{content}"
+}]
+```
+
+```text
+event (thread=alice) ─▶ no session holds chatter:ext/chat:alice ─▶ spawn it, carrying the conversation
+event (thread=alice) ─▶ agentium:… holds it                    ─▶ send the prompt into it as a user message
+event (thread=bob)   ─▶ no session holds chatter:ext/chat:bob   ─▶ spawn a second session
+```
+
+- **The conversation** is `<spec>:<source>:<value>`. The spawned session
+  records it on its kind-31988 state (the `conversation` tag), so every
+  host, and a restarted one, finds the session for the next event.
+- **Later events** are sent the way `nd agentium send` sends: a `user`
+  message, queued if the agent is mid-turn. For a shared source (every host
+  sees the event) only the session's own host sends it; a host-local event
+  (an `nd events emit`) is sent from the host that got it, wherever the
+  session runs.
+- **Once per event.** The first event rides the spawn (keyed
+  `trigger:<spec>:<source>:<event key>`, like a `new` firing); each later one
+  is stamped on its message with that key (the `trigger_key` tag), and a key
+  already in the session's messages isn't sent again, across restarts.
+- **One session per conversation.** Events that arrive while the session is
+  still being spawned wait for it and are sent in the order they came.
+- **Deleted.** Delete the session and the conversation's next event starts a
+  new one.
+- An event without the meta key names no conversation, so the trigger
+  doesn't fire on it.
 
 ## External events: any script is a trigger
 

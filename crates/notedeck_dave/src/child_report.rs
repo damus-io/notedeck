@@ -178,6 +178,7 @@ fn send_report(sessions: &SessionManager, report: &ChildReport, host: &HostCtx<'
     };
     let opts = agentium_core::SendOptions {
         from_session: Some(&report.from),
+        ..Default::default()
     };
     match engine.send_message(parent_id, &report.body, opts) {
         Ok(_) => {

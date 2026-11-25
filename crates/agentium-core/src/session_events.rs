@@ -695,6 +695,11 @@ fn build_single_event(
         builder = builder.start_tag().tag_str(FROM_SESSION_TAG).tag_str(from);
     }
 
+    // -- Trigger tag (a user note a per-conversation trigger delivered) --
+    if let Some(key) = tags.trigger_key {
+        builder = builder.start_tag().tag_str(TRIGGER_KEY_TAG).tag_str(key);
+    }
+
     // -- Queued tag (a user note sent while a turn was in flight) --
     if tags.queued {
         builder = builder.start_tag().tag_str("queued").tag_str("1");
@@ -752,6 +757,11 @@ pub struct LiveEventTags<'a> {
     /// ([`FROM_SESSION_TAG`]), when another session sent it rather than a
     /// person typing it (see [`from_session`]).
     pub from_session: Option<&'a str>,
+    /// The trigger firing a `user` note delivers ([`TRIGGER_KEY_TAG`]), when
+    /// a spec's per-conversation trigger sent it into the conversation's
+    /// session rather than a person typing it. It is what tells the trigger
+    /// dispatcher the event was already delivered.
+    pub trigger_key: Option<&'a str>,
     /// The note this one is about (an unmarked `["e", <id>]`, beside the NIP-10
     /// `root`/`reply` threading tags): a [`DISPATCHED_ROLE`] marker's user note.
     pub refs: Option<&'a [u8; 32]>,
@@ -1664,6 +1674,15 @@ pub fn build_session_state_event(
             .tag_str(containment.as_str());
     }
 
+    // The trigger conversation this session holds, so a later event of it
+    // finds the session on any host and after a restart.
+    if let Some(conversation) = state.conversation.as_deref().filter(|c| !c.is_empty()) {
+        builder = builder
+            .start_tag()
+            .tag_str(CONVERSATION_TAG)
+            .tag_str(conversation);
+    }
+
     // Real Claude CLI session ID for backend --resume.
     // Empty string means the backend hasn't started yet.
     // Absent (old events) means the d-tag itself is the CLI ID.
@@ -1870,6 +1889,13 @@ pub struct SpawnOptions<'a> {
     /// [`model`](Self::model). Carried only beside a spec; `None` or an
     /// empty set runs the spec as it is.
     pub spec_overrides: Option<&'a crate::agent_spec::SpecOverrides>,
+    /// The trigger conversation the new session carries
+    /// ([`CONVERSATION_TAG`]): `<spec>:<source>:<meta value>`, for a session
+    /// a spec's `session: {per: …}` trigger spawned, so later events of the
+    /// same conversation are sent into it. The host copies it onto the
+    /// session's kind-31988 state. `None`/empty for every other spawn.
+    /// Ignored on a resume, whose rehydrated state already carries it.
+    pub conversation: Option<&'a str>,
 }
 
 /// How long a host and client treat a spawn's [`idempotency_key`] as still
@@ -2102,6 +2128,14 @@ pub fn build_spawn_command_event(
                 builder = overrides.write_tags(builder);
             }
         }
+        // The trigger conversation, named like the kind-31988 tag the host
+        // copies it to. A resumed session keeps the one its state records.
+        if let Some(conversation) = opts.conversation.filter(|c| !c.is_empty()) {
+            builder = builder
+                .start_tag()
+                .tag_str(CONVERSATION_TAG)
+                .tag_str(conversation);
+        }
     }
 
     builder = builder.start_tag().tag_str("spawn_id").tag_str(spawn_id);
@@ -2140,6 +2174,13 @@ pub const TRIGGER_KEY_TAG: &str = "trigger_key";
 
 /// The tag naming the host that made a claim.
 pub const TRIGGER_CLAIMANT_TAG: &str = "claimant";
+
+/// The tag naming the trigger conversation a session belongs to,
+/// `<spec>:<source>:<meta value>`: on the spawn command a spec's
+/// `session: {per: …}` trigger sends, and on the session's kind-31988 state,
+/// which every host reads to find the session a later event of the same
+/// conversation goes to.
+pub const CONVERSATION_TAG: &str = "conversation";
 
 /// Build a kind-31989 claim on one firing of a spec's trigger: `host` says it
 /// means to spawn the session the firing named `trigger_key` asks for.

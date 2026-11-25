@@ -1267,6 +1267,9 @@ fn hydrate_session_from_state(
     session.details.containment = state.containment;
     session.details.parent_session = state.parent_session.clone();
     session.details.relation = state.relation;
+    // The trigger conversation it holds, so the next state it publishes
+    // keeps the tag later events of the conversation find it by.
+    session.details.conversation = state.conversation.clone();
     session.spawn_id = state.spawn_id.clone();
 
     // Restore focus indicator from the state event.
@@ -1410,6 +1413,7 @@ mod tests {
             agent_spec: None,
             spec_overrides: Default::default(),
             containment: None,
+            conversation: Some("triage:ext/chat:alice".to_string()),
         }
     }
 
@@ -1468,6 +1472,11 @@ mod tests {
             Some("agentium:the-parent-ref")
         );
         assert_eq!(details.relation, session_events::SessionRelation::Successor);
+        // And the trigger conversation it holds, so its next state keeps it.
+        assert_eq!(
+            details.conversation.as_deref(),
+            Some("triage:ext/chat:alice")
+        );
         // And the model picked with `/model`, so its next CLI starts on it.
         assert_eq!(details.requested_model.as_deref(), Some("sonnet"));
         // And the backend profile, so it resumes on the same endpoint rather

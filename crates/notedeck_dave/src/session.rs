@@ -250,6 +250,14 @@ pub struct SessionDetails {
     /// observer, who has no copy of the spec, learns it. `None` under no
     /// spec, and before a spec session's first turn.
     pub containment: Option<Containment>,
+    /// The trigger conversation this session holds,
+    /// `<spec>:<source>:<meta value>`: a spec's `session: {per: …}` trigger
+    /// spawned it, and later events of that conversation are sent into it
+    /// (see `spec_triggers`). Set at spawn and fixed for its life, synced
+    /// through the kind-31988 `conversation` tag; a clone doesn't copy it,
+    /// so one conversation never has two sessions. `None` for every other
+    /// session.
+    pub conversation: Option<String>,
     /// Model currently reported by the backend for display.
     ///
     /// This may differ from `requested_model` if the backend resolved an alias
@@ -957,6 +965,7 @@ impl ChatSession {
                 agent_spec: None,
                 spec_overrides: SpecOverrides::default(),
                 containment: None,
+                conversation: None,
                 model: None,
             },
             backend_type,
@@ -1051,6 +1060,7 @@ impl ChatSession {
                 agent_spec: None,
                 spec_overrides: SpecOverrides::default(),
                 containment: None,
+                conversation: None,
                 model: None,
             },
             backend_type,

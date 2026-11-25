@@ -1118,6 +1118,12 @@ pub struct SessionState {
     /// How this session relates to [`parent_session`](Self::parent_session):
     /// the `relation` tag, absent (and so [`SessionRelation::None`]) by default.
     pub relation: crate::session_events::SessionRelation,
+    /// The trigger conversation the session holds
+    /// ([`CONVERSATION_TAG`](crate::session_events::CONVERSATION_TAG)),
+    /// `<spec>:<source>:<meta value>`: a spec's `session: {per: …}` trigger
+    /// spawned it, and later events of that conversation are sent into it.
+    /// Absent for every other session.
+    pub conversation: Option<String>,
 }
 
 /// Total ordering for a session list: newest state revision first, ties broken
@@ -1198,6 +1204,9 @@ impl SessionState {
             relation: crate::session_events::SessionRelation::parse(get_tag_value(
                 note, "relation",
             )),
+            conversation: get_tag_value(note, crate::session_events::CONVERSATION_TAG)
+                .filter(|c| !c.is_empty())
+                .map(|s| s.to_string()),
         })
     }
 
@@ -2324,6 +2333,7 @@ mod tests {
     /// looks at (id, cli id, title) are meaningful; the rest are inert defaults.
     fn sess(id: &str, cli: Option<&str>, title: &str) -> SessionState {
         SessionState {
+            conversation: None,
             model: None,
             claude_session_id: id.to_string(),
             title: title.to_string(),
@@ -3902,6 +3912,7 @@ mod tests {
     #[test]
     fn sort_sessions_orders_a_merged_list() {
         let mk = |id: &str, created_at: u64| SessionState {
+            conversation: None,
             model: None,
             claude_session_id: id.to_string(),
             title: String::new(),
@@ -3999,6 +4010,7 @@ mod tests {
         let ndb = Ndb::new(dir.path().to_str().unwrap(), &test_config()).unwrap();
 
         let state = SessionState {
+            conversation: Some("triage:ext/chat:alice".to_string()),
             model: Some("sonnet".to_string()),
             claude_session_id: "round-trip".to_string(),
             title: "derived".to_string(),

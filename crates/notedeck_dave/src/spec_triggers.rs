@@ -8,8 +8,19 @@
 //! with `session: new`, is a [`Firing`]: one new session, named by its spec,
 //! the event's source and the event's key ([`trigger_key`]). What the
 //! session is told is the trigger's prompt, filled from the event
-//! ([`Trigger::prompt_for`]). `session: {per: …}` triggers feed a
-//! conversation's session instead, which isn't built yet: they are skipped.
+//! ([`Trigger::prompt_for`]).
+//!
+//! A `session: {per: "<meta key>"}` trigger holds a **conversation** instead,
+//! like a chat thread with the agent: events with the same value for that key
+//! go to one ongoing session. The conversation is named
+//! `<spec>:<source>:<meta value>` ([`conversation_id`]) and rides the
+//! session's kind-31988 state (its `conversation` tag), so every host and a
+//! restarted one find it. The first event of a conversation spawns the
+//! session (carrying the conversation) exactly as a `session: new` firing
+//! would; each later one is sent into it as a `user` message
+//! ([`TriggerAction::Send`]), the way `nd agentium send` does, stamped with
+//! its trigger key so it is delivered once. A conversation whose session was
+//! deleted starts a new one. See [`conversation_step`].
 //!
 //! ```text
 //!  ctx.events.drain() ─▶ firings(event, shared, specs) ─▶ worker (log read, plan)
@@ -36,7 +47,16 @@
 //! A source with no registered spec (an `ext/…` event from the nd socket) is
 //! host-local.
 //!
-//! Two halves, so the decision is testable without a host: [`plan`] is pure
+//! A conversation's later events are sent by the session's own host when
+//! the source is shared (every host sees the event; only one may send it),
+//! and by the host that saw it when it is host-local (nobody else will).
+//! Delivery is once per event: the account's command log holds the spawn
+//! that carried the first event, and the session's messages carry each sent
+//! event's trigger key ([`TRIGGER_KEY_TAG`]). Between the plan and the store
+//! catching up, this process remembers what it published
+//! ([`TriggerScheduler::published`]) and which conversations it is spawning.
+//!
+//! Two halves, so the decision is testable without a host: [`steps`] is pure
 //! over the firings, the command log, the host and the clock, and
 //! [`TriggerScheduler`] runs it on a worker thread, which reads the log off
 //! the frame. The main thread sends the worker each new firing and publishes
@@ -47,15 +67,17 @@
 //!
 //! [`Dave::poll_spec_triggers`]: crate::Dave::poll_spec_triggers
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::thread;
 use std::time::Duration;
 
 use agentium_core::agent_spec::{AgentSpec, TriggerSession};
 use agentium_core::events::Event;
 use agentium_core::session_events::{
-    self, AI_SESSION_COMMAND_KIND, TRIGGER_CLAIMANT_TAG, TRIGGER_CLAIM_COMMAND, TRIGGER_KEY_TAG,
+    self, AI_CONVERSATION_KIND, AI_SESSION_COMMAND_KIND, CONVERSATION_TAG, TRIGGER_CLAIMANT_TAG,
+    TRIGGER_CLAIM_COMMAND, TRIGGER_KEY_TAG,
 };
+use agentium_core::session_loader::{self, SessionState};
 use crossbeam_channel as chan;
 use nostrdb::{Filter, Ndb, Note, Transaction};
 use nostrdb_net::Pubkey;
@@ -100,8 +122,14 @@ pub(crate) fn trigger_key(spec: &str, event: &Event) -> String {
     format!("{TRIGGER_KEY_PREFIX}{spec}:{}:{}", event.source, event.key)
 }
 
-/// A trigger that has fired: one event matched one spec's `session: new`
-/// trigger.
+/// The name of the conversation a `session: {per: …}` trigger of `spec`
+/// holds for `event`: the spec, the source and the event's `value` for the
+/// trigger's meta key. Events naming the same conversation go to one session.
+pub(crate) fn conversation_id(spec: &str, event: &Event, value: &str) -> String {
+    format!("{spec}:{}:{value}", event.source)
+}
+
+/// A trigger that has fired: one event matched one spec's trigger.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Firing {
     /// [`trigger_key`] of the spec and the event.
@@ -117,12 +145,20 @@ pub(crate) struct Firing {
     /// Whether every host of the account sees the event, so the firing is
     /// claimed before it spawns.
     pub(crate) shared: bool,
+    /// The conversation a `session: {per: …}` trigger's firing belongs to
+    /// ([`conversation_id`]): sent into its session when one is live, else
+    /// spawning it. `None` for a `session: new` firing, which always spawns.
+    pub(crate) conversation: Option<String>,
 }
 
 /// Every firing of `event` across `specs`, in their order and their
 /// triggers' order. `shared` is whether the event's source is seen by every
-/// host of the account. A `per`-conversation trigger is skipped (not built
-/// yet).
+/// host of the account.
+///
+/// A `session: {per: <key>}` trigger's firing carries its conversation, and
+/// is titled `<spec>: <value>` when the event has no [`REF_META`]. An event
+/// without the trigger's meta key names no conversation, so that trigger
+/// doesn't fire on it.
 pub(crate) fn firings(event: &Event, shared: bool, specs: &[AgentSpec]) -> Vec<Firing> {
     let reference = event.meta.get(REF_META).and_then(|values| values.first());
     let mut fired = Vec::new();
@@ -131,21 +167,35 @@ pub(crate) fn firings(event: &Event, shared: bool, specs: &[AgentSpec]) -> Vec<F
             if !trigger.matches(event) {
                 continue;
             }
-            if let TriggerSession::Per(per) = &trigger.session {
-                tracing::debug!(
-                    "spec triggers: {} matched {}'s per-{per} trigger, which isn't run yet",
-                    event.source,
-                    spec.slug
-                );
-                continue;
-            }
+            // The event's value for a `per` trigger's meta key.
+            let per_value = match &trigger.session {
+                TriggerSession::New => None,
+                TriggerSession::Per(per) => {
+                    let Some(value) = event.meta.get(per).and_then(|values| values.first()) else {
+                        tracing::debug!(
+                            "spec triggers: {} event {:?} has no {per} for {}'s conversation",
+                            event.source,
+                            event.key,
+                            spec.slug
+                        );
+                        continue;
+                    };
+                    Some(value)
+                }
+            };
+            let title = match (reference, per_value) {
+                (Some(reference), _) => reference.clone(),
+                (None, Some(value)) => format!("{}: {value}", spec.slug),
+                (None, None) => spec.slug.clone(),
+            };
             fired.push(Firing {
                 key: trigger_key(&spec.slug, event),
                 spec: spec.slug.clone(),
-                title: reference.cloned().unwrap_or_else(|| spec.slug.clone()),
+                title,
                 issue_url: reference.cloned(),
                 prompt: trigger.prompt_for(event),
                 shared,
+                conversation: per_value.map(|value| conversation_id(&spec.slug, event, value)),
             });
         }
     }
@@ -163,14 +213,33 @@ pub(crate) struct Claim {
     pub(crate) at: u64,
 }
 
+/// A spawn command that carried a trigger conversation, read back from the
+/// command log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConversationSpawn {
+    /// The conversation the spawned session holds.
+    pub(crate) conversation: String,
+    /// The spawn's id, which the session's kind-31988 state echoes once it
+    /// exists.
+    pub(crate) spawn_id: String,
+    /// When it was sent, in unix seconds.
+    pub(crate) at: u64,
+}
+
 /// What the account's command log says about trigger firings: who claimed
-/// which, and which have been spawned.
+/// which, and which have been spawned. Beside it, what the session states
+/// and messages say about the conversations a held firing belongs to.
 #[derive(Debug, Default)]
 pub(crate) struct TriggerLog {
     /// Every claim read.
     pub(crate) claims: Vec<Claim>,
     /// The firings some host has spawned a session for.
     pub(crate) spawned: HashSet<String>,
+    /// Every spawn that carried a conversation.
+    pub(crate) conversation_spawns: Vec<ConversationSpawn>,
+    /// The held firings' conversations, read only when one is held
+    /// ([`Conversations::load`]).
+    pub(crate) conversations: Conversations,
 }
 
 impl TriggerLog {
@@ -213,8 +282,136 @@ impl TriggerLog {
                 {
                     self.spawned.insert(key.to_string());
                 }
+                if let (Some(conversation), Some(spawn_id)) =
+                    (tag(CONVERSATION_TAG), tag("spawn_id"))
+                {
+                    self.conversation_spawns.push(ConversationSpawn {
+                        conversation: conversation.to_string(),
+                        spawn_id: spawn_id.to_string(),
+                        at: note.created_at(),
+                    });
+                }
             }
             _ => {}
+        }
+    }
+}
+
+/// The live session holding a conversation, from its kind-31988 state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConversationSession {
+    /// Its stable id (the state's `d` tag), what a message is sent to.
+    pub(crate) session_id: String,
+    /// The host running it.
+    pub(crate) host: String,
+}
+
+/// What the account's session states and messages say about trigger
+/// conversations.
+#[derive(Debug, Default)]
+pub(crate) struct Conversations {
+    /// Each conversation's live (not deleted) session; the newest when
+    /// there are several.
+    pub(crate) live: HashMap<String, ConversationSession>,
+    /// Conversations whose session is on its way: a spawn carrying the
+    /// conversation, younger than [`STALE_SECS`], whose session hasn't
+    /// published a state yet. Also those this process just planned a spawn
+    /// for, before the spawn reached the log ([`Pending::spawning`]).
+    pub(crate) spawning: HashSet<String>,
+    /// The trigger keys already sent into a live session as messages.
+    pub(crate) delivered: HashSet<String>,
+}
+
+impl Conversations {
+    /// Read what the store says about `wanted` conversations: the live
+    /// session holding each, the spawns of `log` still on their way, and the
+    /// trigger keys each live session's messages since `since` carry.
+    pub(crate) fn load(
+        ndb: &Ndb,
+        txn: &Transaction,
+        account: &Pubkey,
+        log: &TriggerLog,
+        wanted: &HashSet<&str>,
+        now: u64,
+        since: u64,
+    ) -> Self {
+        let mut conversations = Self::default();
+        let live = session_loader::load_session_states_for_author(ndb, txn, account);
+        let deleted = session_loader::load_deleted_session_states_for_author(ndb, txn, account);
+        // Every spawn some session (live or deleted) answers; one no state
+        // answers is still on its way.
+        let answered: HashSet<&str> = live
+            .iter()
+            .chain(&deleted)
+            .filter_map(|state| state.spawn_id.as_deref())
+            .collect();
+        // Newest first, so the first state of a conversation is its newest.
+        for state in &live {
+            let Some(conversation) = state.conversation.as_deref() else {
+                continue;
+            };
+            if !wanted.contains(conversation) || conversations.live.contains_key(conversation) {
+                continue;
+            }
+            conversations
+                .live
+                .insert(conversation.to_owned(), ConversationSession::from(state));
+        }
+        for spawn in &log.conversation_spawns {
+            let on_its_way = wanted.contains(spawn.conversation.as_str())
+                && !conversations.live.contains_key(&spawn.conversation)
+                && !answered.contains(spawn.spawn_id.as_str())
+                && now.saturating_sub(spawn.at) < STALE_SECS;
+            if on_its_way {
+                conversations.spawning.insert(spawn.conversation.clone());
+            }
+        }
+        for session in conversations.live.values() {
+            delivered_keys(
+                ndb,
+                txn,
+                account,
+                &session.session_id,
+                since,
+                &mut conversations.delivered,
+            );
+        }
+        conversations
+    }
+}
+
+impl From<&SessionState> for ConversationSession {
+    fn from(state: &SessionState) -> Self {
+        Self {
+            session_id: state.claude_session_id.clone(),
+            host: state.hostname.clone(),
+        }
+    }
+}
+
+/// Add the trigger key of every message in session `session_id` since
+/// `since` that carries one to `into`: the events already sent into it.
+fn delivered_keys(
+    ndb: &Ndb,
+    txn: &Transaction,
+    account: &Pubkey,
+    session_id: &str,
+    since: u64,
+    into: &mut HashSet<String>,
+) {
+    let filter = Filter::new()
+        .kinds([AI_CONVERSATION_KIND as u64])
+        .authors([account.bytes()])
+        .tags([session_id], 'd')
+        .since(since)
+        .limit(LOG_LIMIT as u64)
+        .build();
+    let Ok(results) = ndb.query(txn, &[filter], LOG_LIMIT) else {
+        return;
+    };
+    for result in results {
+        if let Some(key) = session_events::get_tag_value(&result.note, TRIGGER_KEY_TAG) {
+            into.insert(key.to_string());
         }
     }
 }
@@ -229,7 +426,10 @@ pub(crate) enum Step {
     /// Our claim has settled and won (or the event is ours alone): spawn the
     /// session.
     Spawn,
-    /// A session was spawned for it already.
+    /// Send it into its conversation's live session.
+    Send,
+    /// A session was spawned for it already, or (for a conversation) it was
+    /// sent, or another host sends it.
     Done,
 }
 
@@ -264,10 +464,13 @@ pub(crate) fn step(key: &str, me: &str, now: u64, log: &TriggerLog) -> Step {
     }
 }
 
-/// Decide [`Step`] for `firing` on host `me` at `now`: a shared firing runs
-/// the claim protocol ([`step`]); a host-local one spawns unless it already
-/// has.
+/// Decide [`Step`] for `firing` on host `me` at `now`: a conversation's
+/// firing goes by [`conversation_step`]; a shared firing runs the claim
+/// protocol ([`step`]); a host-local one spawns unless it already has.
 pub(crate) fn firing_step(firing: &Firing, me: &str, now: u64, log: &TriggerLog) -> Step {
+    if let Some(conversation) = &firing.conversation {
+        return conversation_step(firing, conversation, me, now, log);
+    }
     if firing.shared {
         return step(&firing.key, me, now, log);
     }
@@ -276,6 +479,77 @@ pub(crate) fn firing_step(firing: &Firing, me: &str, now: u64, log: &TriggerLog)
     } else {
         Step::Spawn
     }
+}
+
+/// Decide [`Step`] for a firing of `conversation` on host `me` at `now`.
+///
+/// Delivered already (its spawn or its message is in the store): done. A
+/// live session holds the conversation: send it there, if this host runs the
+/// session or the event is this host's alone; another host's session gets a
+/// shared event from its own host. A session on its way: wait for it. None:
+/// spawn one, the way a `session: new` firing does (claiming first when the
+/// source is shared).
+pub(crate) fn conversation_step(
+    firing: &Firing,
+    conversation: &str,
+    me: &str,
+    now: u64,
+    log: &TriggerLog,
+) -> Step {
+    let conversations = &log.conversations;
+    if log.spawned.contains(&firing.key) || conversations.delivered.contains(&firing.key) {
+        return Step::Done;
+    }
+    if let Some(session) = conversations.live.get(conversation) {
+        return if !firing.shared || session.host == me {
+            Step::Send
+        } else {
+            Step::Done
+        };
+    }
+    if conversations.spawning.contains(conversation) {
+        return Step::Wait;
+    }
+    if firing.shared {
+        step(&firing.key, me, now, log)
+    } else {
+        Step::Spawn
+    }
+}
+
+/// One firing and what to do about it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Planned<'a> {
+    /// The firing.
+    pub(crate) firing: &'a Firing,
+    /// What host `me` does about it now.
+    pub(crate) step: Step,
+}
+
+/// [`firing_step`] for each of `fired`, in order, where a conversation's
+/// first firing with no session is the only one that may start it: each
+/// later firing of that conversation waits, and is sent once the session
+/// exists. So two events of one conversation never spawn two sessions.
+pub(crate) fn steps<'a>(
+    fired: impl IntoIterator<Item = &'a Firing>,
+    log: &TriggerLog,
+    me: &str,
+    now: u64,
+) -> Vec<Planned<'a>> {
+    let mut starting: HashSet<&str> = HashSet::new();
+    fired
+        .into_iter()
+        .map(|firing| {
+            let mut step = firing_step(firing, me, now, log);
+            let starts = matches!(step, Step::Claim | Step::Wait | Step::Spawn);
+            if let Some(conversation) = firing.conversation.as_deref().filter(|_| starts) {
+                if !starting.insert(conversation) {
+                    step = Step::Wait;
+                }
+            }
+            Planned { firing, step }
+        })
+        .collect()
 }
 
 /// What the main thread publishes for one firing.
@@ -288,24 +562,50 @@ pub(crate) enum TriggerAction {
     },
     /// Spawn the firing's session on this host.
     Spawn(Firing),
+    /// Send the firing's prompt into its conversation's session.
+    Send {
+        /// The firing delivered.
+        firing: Firing,
+        /// The session holding its conversation.
+        session_id: String,
+    },
 }
 
-/// The actions host `me` takes at `now` for `fired`, given `log`.
+impl TriggerAction {
+    /// The action for one planned firing, if it has one.
+    fn of(planned: Planned<'_>, log: &TriggerLog) -> Option<Self> {
+        let firing = planned.firing;
+        match planned.step {
+            Step::Claim => Some(Self::Claim {
+                key: firing.key.clone(),
+            }),
+            Step::Spawn => Some(Self::Spawn(firing.clone())),
+            Step::Send => {
+                let conversation = firing.conversation.as_deref()?;
+                let session = log.conversations.live.get(conversation)?;
+                Some(Self::Send {
+                    firing: firing.clone(),
+                    session_id: session.session_id.clone(),
+                })
+            }
+            Step::Wait | Step::Done => None,
+        }
+    }
+}
+
+/// The actions host `me` takes at `now` for `fired`, given `log`: [`steps`]
+/// and [`TriggerAction::of`], which the worker runs itself because it also
+/// keeps what is waiting ([`Pending::plan`]).
+#[cfg(test)]
 pub(crate) fn plan<'a>(
     fired: impl IntoIterator<Item = &'a Firing>,
     log: &TriggerLog,
     me: &str,
     now: u64,
 ) -> Vec<TriggerAction> {
-    fired
+    steps(fired, log, me, now)
         .into_iter()
-        .filter_map(|firing| match firing_step(firing, me, now, log) {
-            Step::Claim => Some(TriggerAction::Claim {
-                key: firing.key.clone(),
-            }),
-            Step::Spawn => Some(TriggerAction::Spawn(firing.clone())),
-            Step::Wait | Step::Done => None,
-        })
+        .filter_map(|planned| TriggerAction::of(planned, log))
         .collect()
 }
 
@@ -326,11 +626,18 @@ enum Input {
     Fire(Firing),
 }
 
-/// The firings the worker holds for one account, by key, until each is
-/// spawned or found done.
+/// The firings the worker holds for one account, in the order they came,
+/// until each is spawned, sent or found done.
 struct Pending {
     account: Pubkey,
-    firings: BTreeMap<String, Firing>,
+    /// Held firings, at most one per key, in arrival order, so a
+    /// conversation's first event is the one that spawns its session.
+    firings: Vec<Firing>,
+    /// Conversations this worker planned a spawn for, with when: the spawn
+    /// may not be in the log by the next plan, and without this a second
+    /// event of the conversation would spawn a second session. Dropped once
+    /// the log has the spawn (or the session), or after [`STALE_SECS`].
+    spawning: HashMap<String, u64>,
     /// Claims this worker planned, by key, with when. The main thread
     /// publishes a claim after the plan, so a re-plan before it reaches the
     /// log (a second firing arriving meanwhile) would claim again; until
@@ -340,45 +647,92 @@ struct Pending {
 }
 
 impl Pending {
+    /// Nothing held yet, for `account`.
+    fn new(account: Pubkey) -> Self {
+        Self {
+            account,
+            firings: Vec::new(),
+            spawning: HashMap::new(),
+            claimed: HashMap::new(),
+        }
+    }
+
     /// Take one input: a firing joins (once per key), a new account clears.
     fn take(&mut self, input: Input) {
         match input {
             Input::Watch(account) => {
                 self.account = account;
                 self.firings.clear();
+                self.spawning.clear();
                 self.claimed.clear();
             }
             Input::Fire(firing) => {
-                self.firings.entry(firing.key.clone()).or_insert(firing);
+                if !self.firings.iter().any(|held| held.key == firing.key) {
+                    self.firings.push(firing);
+                }
             }
         }
     }
 
     /// Read the log and plan every held firing as host `me`, dropping each
-    /// one that is planned to spawn or is already done; claimed and waiting
-    /// ones stay for the next tick.
+    /// one that is planned to spawn or send, or is already done; claimed
+    /// and waiting ones stay for the next tick.
     fn plan(&mut self, ndb: &Ndb, me: &str) -> Vec<TriggerAction> {
         let Ok(txn) = Transaction::new(ndb) else {
             return Vec::new();
         };
         let now = session_events::now_secs();
-        let mut log = TriggerLog::load(
-            ndb,
-            &txn,
-            &self.account,
-            now.saturating_sub(LOG_LOOKBACK_SECS),
-        );
-        self.merge_claimed(&mut log, me, now);
-        let actions = plan(self.firings.values(), &log, me, now);
-        for action in &actions {
-            if let TriggerAction::Claim { key } = action {
-                self.claimed.insert(key.clone(), now);
-            }
+        let since = now.saturating_sub(LOG_LOOKBACK_SECS);
+        let mut log = TriggerLog::load(ndb, &txn, &self.account, since);
+        let wanted: HashSet<&str> = self
+            .firings
+            .iter()
+            .filter_map(|firing| firing.conversation.as_deref())
+            .collect();
+        if !wanted.is_empty() {
+            log.conversations =
+                Conversations::load(ndb, &txn, &self.account, &log, &wanted, now, since);
         }
-        self.firings.retain(|_, firing| {
-            matches!(firing_step(firing, me, now, &log), Step::Claim | Step::Wait)
-        });
+        self.merge_spawning(&mut log, now);
+        self.merge_claimed(&mut log, me, now);
+
+        let planned = steps(&self.firings, &log, me, now);
+        let mut actions = Vec::new();
+        let mut keep = HashSet::new();
+        for planned in planned {
+            if matches!(planned.step, Step::Claim | Step::Wait) {
+                keep.insert(planned.firing.key.clone());
+            }
+            if let (Step::Spawn, Some(conversation)) =
+                (planned.step, planned.firing.conversation.as_ref())
+            {
+                self.spawning.insert(conversation.clone(), now);
+            }
+            if planned.step == Step::Claim {
+                self.claimed.insert(planned.firing.key.clone(), now);
+            }
+            actions.extend(TriggerAction::of(planned, &log));
+        }
+        self.firings.retain(|firing| keep.contains(&firing.key));
         actions
+    }
+
+    /// Forget each conversation spawn the log or the states have caught up
+    /// with, or that went stale, and count the rest as on their way in `log`.
+    fn merge_spawning(&mut self, log: &mut TriggerLog, now: u64) {
+        let caught_up = |conversation: &str, at: u64| {
+            log.conversations.live.contains_key(conversation)
+                || log
+                    .conversation_spawns
+                    .iter()
+                    .any(|spawn| spawn.conversation == conversation && spawn.at >= at)
+        };
+        self.spawning.retain(|conversation, at| {
+            !caught_up(conversation, *at) && now.saturating_sub(*at) < STALE_SECS
+        });
+        log.conversations
+            .spawning
+            .extend(self.spawning.keys().cloned());
     }
 
     /// Forget each claim of ours the log has caught up with, or that never
@@ -412,9 +766,9 @@ pub(crate) struct TriggerScheduler {
     plan_rx: chan::Receiver<TriggerPlan>,
     /// The account the worker plans for.
     account: Pubkey,
-    /// Firings this process already spawned, so a plan computed before the
-    /// spawn reached nostrdb can't spawn it again.
-    pub(crate) spawned: HashSet<String>,
+    /// Firings this process already spawned or sent, so a plan computed
+    /// before the spawn or message reached nostrdb can't publish it again.
+    pub(crate) published: HashSet<String>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -426,11 +780,7 @@ impl TriggerScheduler {
         let worker = thread::Builder::new()
             .name("dave-spec-triggers".to_string())
             .spawn(move || {
-                let mut pending = Pending {
-                    account,
-                    firings: BTreeMap::new(),
-                    claimed: HashMap::new(),
-                };
+                let mut pending = Pending::new(account);
                 loop {
                     // Nothing held: sleep until a firing arrives. Something
                     // settling: wake each tick to re-plan it.
@@ -478,7 +828,7 @@ impl TriggerScheduler {
             input_tx: Some(input_tx),
             plan_rx,
             account,
-            spawned: HashSet::new(),
+            published: HashSet::new(),
             worker: Some(worker),
         })
     }
@@ -524,20 +874,27 @@ impl Drop for TriggerScheduler {
     }
 }
 
-/// Publish one plan as host `me`: each claim, and the spawn of each firing
-/// won, skipping a firing this process already spawned (`spawned`, which a
-/// spawn joins once it is published).
+/// Publish one plan as host `me`: each claim, the spawn of each firing won
+/// and each conversation message, skipping a firing this process already
+/// spawned or sent (`published`, which a firing joins once it is out).
 ///
 /// A spawn goes out as an ordinary kind-31989 spawn command addressed to
 /// `me`, so the host's command poll materializes it like any other: under
 /// the firing's spec, titled (and linked to what it is about, when the event
-/// names it), in `cwd`, with the trigger key as its idempotency key, which
-/// is also what marks the firing done in the command log.
+/// names it), in `cwd`, carrying its conversation if it has one, with the
+/// trigger key as its idempotency key, which is also what marks the firing
+/// done in the command log.
+///
+/// A send goes through the engine's
+/// [`send_message`](agentium_core::Engine::send_message), as `nd agentium
+/// send` does, stamped with the trigger key, which is what marks it done in
+/// the session's messages. It is ingested here and the host fans it out, so
+/// a session on another host gets it over the relay.
 pub(crate) fn publish(
     engine: &agentium_core::Engine,
     me: &str,
     cwd: &str,
-    spawned: &mut HashSet<String>,
+    published: &mut HashSet<String>,
     actions: Vec<TriggerAction>,
 ) {
     for action in actions {
@@ -549,7 +906,7 @@ pub(crate) fn publish(
                 }
             }
             TriggerAction::Spawn(firing) => {
-                if spawned.contains(&firing.key) {
+                if published.contains(&firing.key) {
                     continue;
                 }
                 tracing::info!("spec triggers: spawning {}", firing.key);
@@ -559,6 +916,7 @@ pub(crate) fn publish(
                     idempotency_key: Some(&firing.key),
                     issue_url: firing.issue_url.as_deref(),
                     spec: Some(&firing.spec),
+                    conversation: firing.conversation.as_deref(),
                     ..Default::default()
                 };
                 let spawn_id = uuid::Uuid::new_v4().to_string();
@@ -572,7 +930,22 @@ pub(crate) fn publish(
                     tracing::warn!("spec triggers: failed to spawn {}: {err:?}", firing.key);
                     continue;
                 }
-                spawned.insert(firing.key);
+                published.insert(firing.key);
+            }
+            TriggerAction::Send { firing, session_id } => {
+                if published.contains(&firing.key) {
+                    continue;
+                }
+                tracing::info!("spec triggers: sending {} to {session_id}", firing.key);
+                let opts = agentium_core::SendOptions {
+                    trigger_key: Some(&firing.key),
+                    ..Default::default()
+                };
+                if let Err(err) = engine.send_message(&session_id, &firing.prompt, opts) {
+                    tracing::warn!("spec triggers: failed to send {}: {err:?}", firing.key);
+                    continue;
+                }
+                published.insert(firing.key);
             }
         }
     }
@@ -652,7 +1025,7 @@ impl crate::Dave {
             &engine,
             &self.hostname,
             &cwd,
-            &mut scheduler.spawned,
+            &mut scheduler.published,
             actions,
         );
     }

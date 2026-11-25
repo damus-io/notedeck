@@ -135,6 +135,12 @@ pub struct SendOptions<'a> {
     /// the receiving chat shows who it came from. `None` when a person sent
     /// it.
     pub from_session: Option<&'a str>,
+    /// The trigger firing the message delivers, stamped on the note as its
+    /// [`TRIGGER_KEY_TAG`](crate::session_events::TRIGGER_KEY_TAG) so the
+    /// trigger dispatcher can tell the event was already sent into the
+    /// conversation's session. `None` for anything but a per-conversation
+    /// trigger's send.
+    pub trigger_key: Option<&'a str>,
 }
 
 impl Engine {
@@ -437,6 +443,7 @@ impl Engine {
         let tags = crate::session_events::LiveEventTags {
             queued: self.session_in_turn(session_id),
             from_session: opts.from_session,
+            trigger_key: opts.trigger_key,
             ..Default::default()
         };
         let mut built = self.make_user_message(session_id, text, tags)?;
@@ -1334,6 +1341,7 @@ mod tests {
         let sender = "agentium:loud-review-oyster";
         let opts = SendOptions {
             from_session: Some(sender),
+            ..Default::default()
         };
         a.send_message(session_id, "hi from A", opts).expect("send");
 

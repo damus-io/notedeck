@@ -314,6 +314,7 @@ pub(crate) mod tests {
     /// card; these exercise the pure rendering/filtering logic.)
     pub fn session(host: &str, title: &str, status: &str, created_at: u64) -> SessionState {
         SessionState {
+            conversation: None,
             model: None,
             claude_session_id: format!("{host}-{title}"),
             title: title.to_string(),
