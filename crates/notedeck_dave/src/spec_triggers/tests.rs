@@ -1,196 +1,182 @@
-//! Which specs' triggers fire where ([`card_rules`], [`firings`]), the
-//! decision ([`plan`]) over a command log, and the claim and spawn notes it
-//! publishes read back through a real store as the log a later scan, a
-//! restarted host or a second host sees.
+//! Which events fire which specs' triggers ([`firings`]), the decision
+//! ([`plan`]) over a command log, the claim and spawn notes it publishes read
+//! back through a real store as the log a later plan, a restarted host or a
+//! second host sees, and the worker that runs it.
 
 use super::*;
+use crate::agent_specs::AgentSpecs;
 use crate::test_support::{test_config, test_secret_key};
-use agentium_core::agent_spec::builtin;
-use headway::event::{CardView, ColumnView, Priority};
+use agentium_core::agent_spec::record::SpecRecord;
+use agentium_core::agent_spec::{builtin, Trigger};
 use std::time::Duration as StdDuration;
 use tempfile::TempDir;
 
-fn date(s: &str) -> Date {
-    Date::parse(s).unwrap()
-}
+/// The card ref the butler's test events are about.
+const CARD: &str = "headway:ideas/apple-banana-cherry";
 
-/// A card `n` with `labels` and an optional due date.
-fn card(n: u8, labels: &[&str], due: Option<&str>) -> CardView {
-    CardView {
-        id: NoteId::new([n; 32]),
-        author: [0; 32],
-        title: format!("idea {n}"),
-        description: String::new(),
-        description_attachments: Vec::new(),
-        labels: labels.iter().map(|l| l.to_string()).collect(),
-        priority: Priority::None,
-        due: due.map(date),
-        estimate: None,
-        rank: String::new(),
-        seq: None,
-        placed_at: 0,
-        created_at: 0,
-        updated_at: 0,
-        comments: Vec::new(),
-        reviews: Vec::new(),
-        activity: Vec::new(),
-        parent: None,
-        subissues: Vec::new(),
-        blocked_by: Vec::new(),
-        blocks: Vec::new(),
-        related: Vec::new(),
+/// An event from `source` keyed `key`, with `meta`.
+fn event(source: &str, key: &str, meta: &[(&str, &[&str])]) -> Event {
+    Event {
+        source: source.into(),
+        key: key.into(),
+        content: "idea 1".into(),
+        meta: meta
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
+            .collect(),
     }
 }
 
-/// A board `ideas` with a Todo column and a terminal Done column.
-fn board(todo: Vec<CardView>, done: Vec<CardView>) -> BoardView {
-    let column = |id: &str, terminal, cards| ColumnView {
-        id: id.to_string(),
-        name: id.to_string(),
-        terminal,
-        cards,
-    };
-    BoardView {
-        id: "ideas".to_string(),
-        author: [0; 32],
-        title: "Ideas".to_string(),
-        description: String::new(),
-        created_at: 0,
-        columns: vec![column("todo", false, todo), column("done", true, done)],
-        archived: Vec::new(),
-        deleted: false,
-    }
+/// A `headway/card_due` event for [`CARD`], due on `due`, labelled
+/// `labels`: what card 4's source will emit.
+fn card_due_event(labels: &[&str], due: &str) -> Event {
+    event(
+        "headway/card_due",
+        &format!("{CARD}:{due}"),
+        &[
+            ("ref", &[CARD]),
+            ("card", &[CARD]),
+            ("due", &[due]),
+            ("label", labels),
+        ],
+    )
 }
 
-/// A spec's `headway/card_due` trigger on cards labelled `label`.
-fn card_due(label: &str, prompt: &str) -> Trigger {
+/// A spec `slug` with only `triggers`.
+fn spec(slug: &str, triggers: Vec<Trigger>) -> AgentSpec {
+    let mut spec = builtin::find("butler").unwrap();
+    spec.slug = slug.into();
+    spec.triggers = triggers;
+    spec
+}
+
+/// A trigger on `source` matching `label`, starting a new session.
+fn trigger(source: &str, label: &str, prompt: &str) -> Trigger {
     Trigger {
-        source: CARD_DUE_SOURCE.into(),
+        source: source.into(),
         r#match: [("label".to_owned(), vec![label.to_owned()])].into(),
-        session: Default::default(),
+        session: TriggerSession::New,
         prompt: prompt.into(),
     }
 }
 
-/// The butler's own trigger, as a rule: its spec, its label and its prompt.
-fn butler_rules() -> Vec<CardRule> {
-    card_rules(&[builtin::find("butler").unwrap()])
+/// The butler, as the account runs it with no record of its own.
+fn butler() -> Vec<AgentSpec> {
+    vec![builtin::find("butler").unwrap()]
 }
 
-/// The butler's card trigger is config: one rule, read from its spec.
+/// The butler's own trigger fires on its labelled card's due event: named
+/// by spec, source and event key, titled and linked by the event's `ref`,
+/// with its prompt filled from the event.
 #[test]
-fn the_butlers_trigger_is_one_card_rule() {
-    let rules = butler_rules();
-    assert_eq!(rules.len(), 1);
-    assert_eq!(rules[0].spec, "butler");
-    assert_eq!(rules[0].trigger.r#match["label"], ["butler"]);
-    assert!(rules[0].trigger.prompt.contains("{card}"));
+fn the_butlers_trigger_fires_on_its_cards_due_event() {
+    let event = card_due_event(&["butler", "idea"], "2026-11-18");
+    let fired = firings(&event, true, &butler());
+    assert_eq!(fired.len(), 1);
+    let firing = &fired[0];
+    assert_eq!(firing.spec, "butler");
+    assert_eq!(
+        firing.key,
+        format!("trigger:butler:headway/card_due:{CARD}:2026-11-18")
+    );
+    assert_eq!(firing.title, CARD);
+    assert_eq!(firing.issue_url.as_deref(), Some(CARD));
+    assert!(firing.shared);
+    assert!(firing.prompt.contains(CARD));
+    assert!(firing.prompt.contains("2026-11-18"));
+    assert!(!firing.prompt.contains("{card}"));
 }
 
-/// Only specs with triggers give rules, the account's record replaces the
-/// built-in of its slug (here dropping the butler's trigger), and a spec of
-/// the account's own can add one with no code.
+/// An event matching no trigger fires nothing: the wrong label, or a source
+/// no spec binds to.
 #[test]
-fn an_accounts_records_decide_which_triggers_run() {
-    let record = |spec: AgentSpec| SpecRecord {
-        slug: spec.slug.clone(),
-        updated_at: 1,
-        spec: Ok(spec),
-    };
-    let mut quiet_butler = builtin::find("butler").unwrap();
-    quiet_butler.triggers.clear();
-    let mut triage = builtin::find("butler").unwrap();
-    triage.slug = "triage".into();
-    triage.triggers = vec![
-        card_due("bug", "Re-check {card}."),
-        // Another source, and a card trigger matching no label: neither is
-        // scanned for.
-        Trigger {
-            source: "ext/cron-daily".into(),
-            ..card_due("bug", "Sweep.")
-        },
-        Trigger {
-            r#match: BTreeMap::new(),
-            ..card_due("bug", "Every card.")
-        },
-    ];
-    let records: BTreeMap<String, SpecRecord> = [record(quiet_butler), record(triage)]
-        .into_iter()
-        .map(|r| (r.slug.clone(), r))
-        .collect();
-    let rules = card_rules(&triggered_specs(&records));
+fn an_event_matching_nothing_does_nothing() {
     assert_eq!(
-        rules,
-        [CardRule {
-            spec: "triage".into(),
-            trigger: card_due("bug", "Re-check {card}."),
-        }]
+        firings(&card_due_event(&["idea"], "2026-11-18"), true, &butler()),
+        []
     );
-    assert_eq!(
-        card_rules(&triggered_specs(&BTreeMap::new())),
-        butler_rules()
-    );
+    let elsewhere = event("ext/cron-daily", "1", &[("label", &["butler"])]);
+    assert_eq!(firings(&elsewhere, false, &butler()), []);
 }
 
-/// Only a labelled card whose date arrived, outside a terminal column,
-/// fires; it is named by its spec, card and date, and its prompt names them.
+/// Two specs bound to one event each fire, under their own keys.
 #[test]
-fn only_a_labelled_card_whose_date_arrived_fires() {
-    let today = date("2026-11-18");
-    let boards = [board(
-        vec![
-            card(1, &["butler"], Some("2026-11-18")),
-            card(2, &["butler"], Some("2026-11-02")),
-            card(3, &["butler"], Some("2026-11-19")),
-            card(4, &["idea"], Some("2026-11-18")),
-            card(5, &["butler"], None),
-        ],
-        vec![card(6, &["butler"], Some("2026-11-01"))],
-    )];
-    let fired = firings(&boards, &butler_rules(), today);
-    let refs: Vec<&str> = fired.iter().map(|f| f.card_ref.as_str()).collect();
-    assert_eq!(
-        refs,
-        [
-            headway::wordid::card_ref("ideas", &[1; 32]),
-            headway::wordid::card_ref("ideas", &[2; 32]),
-        ]
-    );
-    assert_eq!(fired[0].spec, "butler");
-    assert_eq!(
-        fired[0].key,
-        format!("trigger:butler:{}:2026-11-18", hex::encode([1u8; 32]))
-    );
-    assert!(fired[0].prompt.contains(&fired[0].card_ref));
-    assert!(fired[0].prompt.contains("2026-11-18"));
-    assert!(!fired[0].prompt.contains("{card}"));
-}
-
-/// One card two specs trigger on fires once for each, under separate keys.
-#[test]
-fn a_card_two_specs_watch_fires_for_each() {
-    let mut rules = butler_rules();
-    rules.push(CardRule {
-        spec: "triage".into(),
-        trigger: card_due("bug", "Re-check {card}."),
-    });
-    let boards = [board(
-        vec![card(1, &["butler", "bug"], Some("2026-11-18"))],
-        vec![],
-    )];
-    let fired = firings(&boards, &rules, date("2026-11-18"));
-    let specs: Vec<&str> = fired.iter().map(|f| f.spec.as_str()).collect();
-    assert_eq!(specs, ["butler", "triage"]);
+fn two_specs_bound_to_one_event_each_fire_under_their_own_key() {
+    let mut specs = butler();
+    specs.push(spec(
+        "triage",
+        vec![trigger("headway/card_due", "bug", "Re-check {card}.")],
+    ));
+    let event = card_due_event(&["butler", "bug"], "2026-11-18");
+    let fired = firings(&event, true, &specs);
+    let names: Vec<&str> = fired.iter().map(|f| f.spec.as_str()).collect();
+    assert_eq!(names, ["butler", "triage"]);
     assert_ne!(fired[0].key, fired[1].key);
+    assert_eq!(fired[1].prompt, format!("Re-check {CARD}."));
 }
 
-/// The butler's firing on card 1, due today.
-fn one_firing() -> Firing {
-    let boards = [board(
-        vec![card(1, &["butler"], Some("2026-11-18"))],
-        vec![],
+/// An event with no `ref` is titled by its spec and links nothing; a
+/// per-conversation trigger is skipped until it is built.
+#[test]
+fn an_event_without_a_ref_is_titled_by_its_spec() {
+    let mut per = trigger("ext/ping", "x", "Per {content}");
+    per.session = TriggerSession::Per("thread".into());
+    let specs = [spec(
+        "pinger",
+        vec![trigger("ext/ping", "x", "Ping: {content}"), per],
     )];
-    firings(&boards, &butler_rules(), date("2026-11-18")).remove(0)
+    let fired = firings(
+        &event("ext/ping", "42", &[("label", &["x"])]),
+        false,
+        &specs,
+    );
+    assert_eq!(fired.len(), 1, "the per trigger is skipped");
+    assert_eq!(fired[0].title, "pinger");
+    assert_eq!(fired[0].issue_url, None);
+    assert_eq!(fired[0].prompt, "Ping: idea 1");
+    assert_eq!(fired[0].key, "trigger:pinger:ext/ping:42");
+}
+
+/// The butler's firing on its card, due today, from a shared source.
+fn one_firing() -> Firing {
+    firings(&card_due_event(&["butler"], "2026-11-18"), true, &butler()).remove(0)
+}
+
+/// A host-local firing: the butler bound to a socket event.
+fn local_firing(key: &str) -> Firing {
+    let specs = [spec("pinger", vec![trigger("ext/ping", "x", "Ping")])];
+    firings(&event("ext/ping", key, &[("label", &["x"])]), false, &specs).remove(0)
+}
+
+/// An event matching a binding on a shared source plans a claim, not a
+/// spawn.
+#[test]
+fn a_shared_event_plans_a_claim() {
+    let firing = one_firing();
+    assert_eq!(
+        plan(
+            std::slice::from_ref(&firing),
+            &TriggerLog::default(),
+            "monad",
+            1_000_000
+        ),
+        [TriggerAction::Claim { key: firing.key }]
+    );
+}
+
+/// A host-local firing spawns at once, with no claim, and once the log has
+/// the spawn, never again.
+#[test]
+fn a_host_local_event_spawns_at_once_once() {
+    let firing = local_firing("1");
+    let fired = [firing.clone()];
+    let mut log = TriggerLog::default();
+    assert_eq!(
+        plan(&fired, &log, "monad", 1_000_000),
+        [TriggerAction::Spawn(firing.clone())]
+    );
+    log.spawned.insert(firing.key);
+    assert_eq!(plan(&fired, &log, "monad", 1_000_001), []);
 }
 
 /// One host: claim, wait out the settle window, spawn once, then nothing.
@@ -354,7 +340,7 @@ fn two_hosts_spawn_exactly_one_command_and_a_restart_does_not_refire() {
     let mut monad_spawned = HashSet::new();
     let mut hydra_spawned = HashSet::new();
 
-    // Both scan before either claim has synced.
+    // Both plan before either claim has synced.
     let empty = store.log();
     let monad = plan(&fired, &empty, "monad", now);
     let hydra = plan(&fired, &empty, "hydra", now);
@@ -374,7 +360,7 @@ fn two_hosts_spawn_exactly_one_command_and_a_restart_does_not_refire() {
     store.publish("hydra", &mut hydra_spawned, hydra);
     assert_eq!(store.spawns(&firing.key), 1);
 
-    // A restart: a fresh scan over only what the store holds.
+    // A restart: the source re-emits, and a fresh plan reads only the store.
     let log = store.log();
     assert!(log.spawned.contains(&firing.key));
     for host in ["monad", "hydra", "fresh-host"] {
@@ -384,8 +370,8 @@ fn two_hosts_spawn_exactly_one_command_and_a_restart_does_not_refire() {
 }
 
 /// The spawn a firing publishes is addressed to its host and runs the
-/// firing's spec on the card: titled and linked to it, with the trigger's
-/// filled prompt and the trigger key for idempotency.
+/// firing's spec on what the event is about: titled and linked to it, with
+/// the trigger's filled prompt and the trigger key for idempotency.
 #[test]
 fn a_firings_spawn_runs_its_spec_on_its_card() {
     let store = Store::new();
@@ -421,8 +407,8 @@ fn a_firings_spawn_runs_its_spec_on_its_card() {
     assert_eq!(tag("command"), Some("spawn_session"));
     assert_eq!(tag("target_host"), Some("monad"));
     assert_eq!(tag(agentium_core::agent_spec::SPEC_TAG), Some("butler"));
-    assert_eq!(tag("custom_title"), Some(firing.card_ref.as_str()));
-    assert_eq!(tag("issue_url"), Some(firing.card_ref.as_str()));
+    assert_eq!(tag("custom_title"), Some(CARD));
+    assert_eq!(tag("issue_url"), Some(CARD));
     assert_eq!(tag("idempotency_key"), Some(firing.key.as_str()));
     assert_eq!(tag("prompt"), Some(firing.prompt.as_str()));
 }
@@ -453,4 +439,102 @@ fn a_claim_targets_no_host() {
     assert_eq!(tag("target_host"), Some(""));
     assert_eq!(tag(TRIGGER_KEY_TAG), Some(firing.key.as_str()));
     assert_eq!(tag(TRIGGER_CLAIMANT_TAG), Some("monad"));
+}
+
+/// The worker's next plan, waiting up to five seconds for it.
+fn next_plan(scheduler: &TriggerScheduler) -> Vec<TriggerAction> {
+    scheduler
+        .plan_rx
+        .recv_timeout(StdDuration::from_secs(5))
+        .expect("the worker plans")
+        .actions
+}
+
+/// The worker end to end over a real log: a host-local firing is planned
+/// at once; sent again once its spawn is in the log, it is found done, so
+/// the next plan holds only a firing it hasn't seen; a shared one plans its
+/// claim.
+#[test]
+fn the_worker_spawns_a_local_firing_once_and_claims_a_shared_one() {
+    let store = Store::new();
+    let mut scheduler = TriggerScheduler::start(
+        store.ndb.clone(),
+        Waker::noop(),
+        "monad".into(),
+        store.account,
+    )
+    .unwrap();
+
+    let first = local_firing("1");
+    scheduler.fire(first.clone());
+    let actions = next_plan(&scheduler);
+    assert_eq!(actions, [TriggerAction::Spawn(first.clone())]);
+    let mut spawned = std::mem::take(&mut scheduler.spawned);
+    store.publish("monad", &mut spawned, actions);
+
+    let second = local_firing("2");
+    let shared = one_firing();
+    scheduler.fire(first);
+    scheduler.fire(second.clone());
+    scheduler.fire(shared.clone());
+    let mut actions = next_plan(&scheduler);
+    // The fires may land in separate plans; gather until both are in.
+    while actions.len() < 2 {
+        actions.extend(next_plan(&scheduler));
+    }
+    assert_eq!(actions.len(), 2, "{actions:?}");
+    assert!(actions.contains(&TriggerAction::Spawn(second)));
+    assert!(actions.contains(&TriggerAction::Claim { key: shared.key }));
+}
+
+/// Off the host's bus: a due card from a source registered as shared is
+/// claimed, an `ext/` event with no registered source is host-local and
+/// spawns, and the bus is left empty.
+#[test]
+fn events_drained_from_the_bus_fire_by_their_sources_sharing() {
+    use notedeck::events::{Cause, EventSourceSpec};
+    let store = Store::new();
+    let scheduler = TriggerScheduler::start(
+        store.ndb.clone(),
+        Waker::noop(),
+        "monad".into(),
+        store.account,
+    )
+    .unwrap();
+    let mut bus = notedeck::EventBus::new(Waker::noop());
+    let card_due = EventSourceSpec {
+        name: "headway/card_due".into(),
+        description: "a card's due date arrived".into(),
+        meta: Vec::new(),
+        shared: true,
+        cause: Cause::Owner,
+    };
+    bus.register(notedeck::EventSource::new(card_due, |_| {}))
+        .unwrap();
+    let pinger = AgentSpecs::from_records(
+        [SpecRecord {
+            slug: "pinger".into(),
+            updated_at: 1,
+            spec: Ok(spec("pinger", vec![trigger("ext/ping", "x", "Ping")])),
+        }],
+        |record| record.slug.as_str(),
+    );
+
+    let sink = bus.external_sink();
+    sink.emit(card_due_event(&["butler"], "2026-11-18"))
+        .unwrap();
+    sink.emit(event("ext/ping", "1", &[("label", &["x"])]))
+        .unwrap();
+    fire_events(&mut bus, &pinger, &scheduler);
+    assert!(bus.is_empty(), "drained");
+
+    let mut actions = next_plan(&scheduler);
+    while actions.len() < 2 {
+        actions.extend(next_plan(&scheduler));
+    }
+    assert_eq!(actions.len(), 2, "{actions:?}");
+    assert!(actions.contains(&TriggerAction::Claim {
+        key: one_firing().key
+    }));
+    assert!(actions.contains(&TriggerAction::Spawn(local_firing("1"))));
 }
