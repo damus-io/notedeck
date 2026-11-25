@@ -1,6 +1,7 @@
-//! Splitting a card title into the parts a narrow surface shows separately.
+//! Splitting a title into the parts a narrow surface shows separately.
 //!
-//! Card titles are often full sentences shaped `CODE: headline — detail`, e.g.
+//! Titles (a card's, a session's) are often full sentences shaped
+//! `CODE: headline — detail`, e.g.
 //! `UT7c: the key list, bindings, Escape menu, settings and console drawn from
 //! the atlas — crews-keys-2, bindings-1, …`. Cut to sidebar width that reads as
 //! nothing useful, so every surface that shows a title in little room (a session
@@ -20,7 +21,7 @@ const CODE_SEP: &str = ": ";
 /// What separates the headline from the detail: an em dash with spaces.
 const DETAIL_SEP: &str = " — ";
 
-/// A card title split into `CODE: headline — detail`, as slices borrowed from
+/// A title split into `CODE: headline — detail`, as slices borrowed from
 /// the title (see the module docs). Built by [`TitleParts::split`], which never
 /// allocates, so a per-frame caller can split without caching the result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

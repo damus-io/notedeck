@@ -21,6 +21,7 @@ pub mod mention;
 pub mod nip51_set;
 pub mod note;
 pub mod profile;
+pub mod title;
 mod username;
 pub mod widgets;
 

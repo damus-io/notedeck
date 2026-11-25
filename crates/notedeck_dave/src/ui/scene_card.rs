@@ -9,7 +9,7 @@
 use std::hash::{Hash, Hasher};
 
 use egui::{Color32, RichText};
-use headway::title::TitleParts;
+use notedeck_ui::title::TitleParts;
 
 use super::dave::FROM_SESSION_VIOLET;
 use super::scene::{node_code, shown_title};

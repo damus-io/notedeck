@@ -9,7 +9,7 @@ use crate::ui::dave::FROM_SESSION_VIOLET;
 use crate::ui::paint_keybind_hint;
 use crate::ui::scene_card::HoverCard;
 use egui::{Color32, Pos2, Rect, Response, Sense, Vec2};
-use headway::title::TitleParts;
+use notedeck_ui::title::TitleParts;
 
 /// The RTS-style scene view for managing agents
 pub struct AgentScene {

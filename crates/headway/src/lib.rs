@@ -65,7 +65,6 @@ pub(crate) const INGEST_TIMEOUT: std::time::Duration = std::time::Duration::from
 pub(crate) use ndb_testing::test_config;
 
 pub mod teams;
-pub mod title;
 pub mod traversal;
 pub mod views;
 pub mod wordid;
