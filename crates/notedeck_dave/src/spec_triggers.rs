@@ -23,7 +23,7 @@
 //! deleted starts a new one. See [`conversation_step`].
 //!
 //! ```text
-//!  ctx.events.drain() ─▶ firings(event, shared, specs) ─▶ worker (log read, plan)
+//!  ctx.events.drain() ─▶ firings(event, origin, specs) ─▶ worker (log read, plan)
 //!                                                              │ TriggerAction
 //!                                    publish (claim / spawn) ◀─┘
 //! ```
@@ -46,6 +46,21 @@
 //!
 //! A source with no registered spec (an `ext/…` event from the nd socket) is
 //! host-local.
+//!
+//! **Events anyone can cause.** A source whose events anyone can cause (its
+//! spec's [`Cause::Anyone`]: a DM, a mention, an `ext/` source emitted
+//! `--anyone`) is a stranger's way to put words in front of an agent. Such an
+//! event fires a trigger only if the trigger names its senders, or its spec
+//! reads no private data ([`AgentSpec::check_open_trigger`]); a refused
+//! trigger never fires, and each refusal is a warning in the log. What it
+//! fires is told the event is data ([`Trigger::untrusted_prompt_for`]) and
+//! starts in Manual mode, so no gated tool runs unasked whatever the host's
+//! default. An event whose source the bus doesn't know (an `ext/` source
+//! after a restart, before its next emit) counts as anyone's. An event never
+//! answers a permission request: approvals come only from the user.
+//!
+//! [`Cause::Anyone`]: notedeck::events::Cause::Anyone
+//! [`Trigger::untrusted_prompt_for`]: agentium_core::agent_spec::Trigger::untrusted_prompt_for
 //!
 //! A conversation's later events are sent by the session's own host when
 //! the source is shared (every host sees the event; only one may send it),
@@ -129,6 +144,34 @@ pub(crate) fn conversation_id(spec: &str, event: &Event, value: &str) -> String 
     format!("{spec}:{}:{value}", event.source)
 }
 
+/// The session mode a firing anyone could have caused starts in: Manual,
+/// where every gated tool asks the user.
+const ANYONE_PERMISSION_MODE: &str = "default";
+
+/// What the bus says about an event's source, which decides how its firings
+/// run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EventOrigin {
+    /// Whether every host of the account sees the event, so a firing is
+    /// claimed before it spawns.
+    pub(crate) shared: bool,
+    /// Whether anyone who can reach the account could have caused it, so a
+    /// trigger fires only past [`AgentSpec::check_open_trigger`] and its
+    /// prompt quotes the event as untrusted.
+    pub(crate) anyone: bool,
+}
+
+impl EventOrigin {
+    /// The origin of an event from the source `spec` describes; `None`, a
+    /// source the bus doesn't know, is host-local and anyone's.
+    pub(crate) fn of(spec: Option<&notedeck::events::EventSourceSpec>) -> Self {
+        Self {
+            shared: spec.is_some_and(|s| s.shared),
+            anyone: spec.is_none_or(|s| s.cause == notedeck::events::Cause::Anyone),
+        }
+    }
+}
+
 /// A trigger that has fired: one event matched one spec's trigger.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Firing {
@@ -140,11 +183,15 @@ pub(crate) struct Firing {
     pub(crate) title: String,
     /// The session's issue link: the event's [`REF_META`] value, if any.
     pub(crate) issue_url: Option<String>,
-    /// The session's first message, its placeholders filled.
+    /// The session's first message, its placeholders filled (fenced as
+    /// untrusted when [`anyone`](Self::anyone) caused the event).
     pub(crate) prompt: String,
     /// Whether every host of the account sees the event, so the firing is
     /// claimed before it spawns.
     pub(crate) shared: bool,
+    /// Whether anyone could have caused the event, so a session it spawns
+    /// starts in Manual mode ([`ANYONE_PERMISSION_MODE`]).
+    pub(crate) anyone: bool,
     /// The conversation a `session: {per: …}` trigger's firing belongs to
     /// ([`conversation_id`]): sent into its session when one is live, else
     /// spawning it. `None` for a `session: new` firing, which always spawns.
@@ -152,20 +199,33 @@ pub(crate) struct Firing {
 }
 
 /// Every firing of `event` across `specs`, in their order and their
-/// triggers' order. `shared` is whether the event's source is seen by every
-/// host of the account.
+/// triggers' order. `origin` says whether the event's source is seen by
+/// every host of the account, and whether anyone could have caused it, in
+/// which case a trigger [`AgentSpec::check_open_trigger`] refuses doesn't
+/// fire (the refusal is logged) and the prompt quotes the event as
+/// untrusted.
 ///
 /// A `session: {per: <key>}` trigger's firing carries its conversation, and
 /// is titled `<spec>: <value>` when the event has no [`REF_META`]. An event
 /// without the trigger's meta key names no conversation, so that trigger
 /// doesn't fire on it.
-pub(crate) fn firings(event: &Event, shared: bool, specs: &[AgentSpec]) -> Vec<Firing> {
+pub(crate) fn firings(event: &Event, origin: EventOrigin, specs: &[AgentSpec]) -> Vec<Firing> {
     let reference = event.meta.get(REF_META).and_then(|values| values.first());
     let mut fired = Vec::new();
     for spec in specs {
         for trigger in &spec.triggers {
             if !trigger.matches(event) {
                 continue;
+            }
+            if origin.anyone {
+                if let Err(refused) = spec.check_open_trigger(trigger) {
+                    tracing::warn!(
+                        "spec triggers: not firing on {} event {:?}: {refused}",
+                        event.source,
+                        event.key
+                    );
+                    continue;
+                }
             }
             // The event's value for a `per` trigger's meta key.
             let per_value = match &trigger.session {
@@ -193,8 +253,12 @@ pub(crate) fn firings(event: &Event, shared: bool, specs: &[AgentSpec]) -> Vec<F
                 spec: spec.slug.clone(),
                 title,
                 issue_url: reference.cloned(),
-                prompt: trigger.prompt_for(event),
-                shared,
+                prompt: match origin.anyone {
+                    true => trigger.untrusted_prompt_for(event),
+                    false => trigger.prompt_for(event),
+                },
+                shared: origin.shared,
+                anyone: origin.anyone,
                 conversation: per_value.map(|value| conversation_id(&spec.slug, event, value)),
             });
         }
@@ -917,6 +981,7 @@ pub(crate) fn publish(
                     issue_url: firing.issue_url.as_deref(),
                     spec: Some(&firing.spec),
                     conversation: firing.conversation.as_deref(),
+                    permission_mode: firing.anyone.then_some(ANYONE_PERMISSION_MODE),
                     ..Default::default()
                 };
                 let spawn_id = uuid::Uuid::new_v4().to_string();
@@ -952,8 +1017,8 @@ pub(crate) fn publish(
 }
 
 /// Drain `bus` and hand `scheduler` every firing its events cause across
-/// `specs`, each marked shared by its source's registered spec (a source
-/// with none is host-local).
+/// `specs`, each event's [`EventOrigin`] read from its source's registered
+/// spec (a source with none is host-local, and anyone's).
 pub(crate) fn fire_events(
     bus: &mut notedeck::EventBus,
     specs: &crate::agent_specs::AgentSpecs,
@@ -967,8 +1032,8 @@ pub(crate) fn fire_events(
     }
     let specs = specs.all();
     for event in &events {
-        let shared = bus.spec(&event.source).is_some_and(|s| s.shared);
-        for firing in firings(event, shared, &specs) {
+        let origin = EventOrigin::of(bus.spec(&event.source));
+        for firing in firings(event, origin, &specs) {
             scheduler.fire(firing);
         }
     }

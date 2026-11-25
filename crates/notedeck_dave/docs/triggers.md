@@ -32,6 +32,9 @@ the bus in `crates/notedeck/src/events.rs`, and the dispatcher in
   ones the running notedeck knows.
 - `match`: each key's values must all be among the event's meta values of
   that key. Left out, every event of the source matches.
+- `from`: the senders whose events fire it (see *Events anyone can cause*).
+  Each of the event's `from` meta values must be one of these. Never empty
+  and never `"*"`. Leave it out to take every sender.
 - `session`: `"new"` starts a session per event; `{"per": "<meta key>"}`
   holds a conversation per value of that key (see below).
 - `prompt`: the session's first message. `{content}` is the event's text and
@@ -78,6 +81,40 @@ event (thread=bob)   ─▶ no session holds chatter:ext/chat:bob   ─▶ spawn
   new one.
 - An event without the meta key names no conversation, so the trigger
   doesn't fire on it.
+
+## Events anyone can cause
+
+`nd events sources` says who can cause each source's events: `owner` (a card
+the account filed coming due, a cron of its own) or `anyone` (a DM, a
+mention, an `ext/` source emitted `--anyone`). A trigger on an `anyone`
+source lets a stranger put words in front of the agent, so for those events:
+
+- **A door.** The trigger fires only if it names its senders
+  (`"from": ["<sender>", …]`) or its spec reads no private data: no
+  `notedeck` and no `coding` toolset, so no boards and no shell either. A
+  refused trigger never fires. Each refusal is a warning in notedeck's log,
+  naming the spec and source.
+- **The event is data.** Every value the event fills into the prompt is
+  fenced, `<event-data source="nostr/dm">…</event-data>`, under a notice
+  that fenced text is quoted from the event and isn't the user's instruction.
+  The fence is a label, not a boundary: the door and the spec's policy are
+  what keep the user's data out of reach.
+- **Manual mode.** The session it spawns starts in Manual, so every gated
+  tool asks you, whatever the host's default. No event can answer a
+  permission request.
+
+```json
+"triggers": [{
+  "source": "nostr/dm",
+  "from": ["<alice's hex pubkey>"],
+  "session": {"per": "from"},
+  "prompt": "A DM from {from}:\n\n{content}"
+}]
+```
+
+A source the running notedeck doesn't know counts as `anyone`. An `ext/`
+source is forgotten on restart until its next emit, and until then its
+events are treated as anyone's.
 
 ## External events: any script is a trigger
 

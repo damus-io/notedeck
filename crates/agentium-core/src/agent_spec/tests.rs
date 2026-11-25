@@ -410,3 +410,46 @@ fn example_models_resolve_to_a_builtin_provider() {
         assert_eq!(endpoint.model, spec.model.model);
     }
 }
+
+/// A trigger on an event anyone could cause fires under a spec with private
+/// data only when it names its senders; a spec with nothing private (the
+/// researcher) takes anyone's event. Every coding toolset counts as private,
+/// so "nothing private" also means "no shell", on any runner.
+#[test]
+fn a_trigger_anyone_can_fire_needs_senders_or_nothing_private() {
+    let open: Trigger =
+        serde_json::from_str(r#"{"source":"nostr/dm","prompt":"Reply to {content}"}"#).unwrap();
+    let listed = Trigger {
+        from: Some(vec!["alice".into()]),
+        ..open.clone()
+    };
+
+    let butler = spec(BUTLER);
+    assert!(matches!(
+        butler.check_open_trigger(&open),
+        Err(SpecError::OpenTrigger { ref spec, ref on })
+            if spec == "butler" && on == "nostr/dm"
+    ));
+    butler.check_open_trigger(&listed).unwrap();
+
+    let researcher = spec(RESEARCHER);
+    researcher.check_open_trigger(&open).unwrap();
+    researcher.check_open_trigger(&listed).unwrap();
+
+    for runner in [
+        Runner::LocalExecutor,
+        Runner::Microsandbox {
+            git: SandboxGit::ReadOnly,
+        },
+        Runner::Microsandbox {
+            git: SandboxGit::ReadWrite,
+        },
+    ] {
+        let mut coder = researcher.clone();
+        coder.toolsets = vec![Toolset::Coding { runner }];
+        assert!(
+            coder.check_open_trigger(&open).is_err(),
+            "a {runner:?} shell is open to anyone"
+        );
+    }
+}

@@ -15,3 +15,4 @@ status-line tests, a flaky fan-out), so each card reruns them on a stash.
 - headway:ux-feedback/space-chair-between — read this file and skipped the rerun: the same two ui status-line tests were the only red ones
 - headway:dave/demand-vocal-spin — read this file and skipped the rerun: the same two ui status-line tests were the only red ones
 - headway:dave/oval-letter-hotel — read this file and skipped the rerun: the same two ui status-line tests were the only red ones
+- headway:dave/believe-impact-crisp — read this file and skipped the rerun: the same two ui status-line tests were the only red ones

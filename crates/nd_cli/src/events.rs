@@ -211,7 +211,8 @@ fn sources(reach: &Reach, json: bool) -> Result<(), Failure> {
 
 /// What `nd events sources` prints: one line per source (name, whether
 /// every host sees it, who causes it, what it is), its meta keys under it,
-/// and a closing line saying `ext/*` is open.
+/// and closing lines saying `ext/*` is open and what a trigger on an
+/// `anyone` source needs to fire.
 fn listing(sources: &[SourceInfo]) -> String {
     let width = sources.iter().map(|s| s.name.len()).max().unwrap_or(0);
     let mut out = String::new();
@@ -243,6 +244,11 @@ fn listing(sources: &[SourceInfo]) -> String {
     out.push_str(
         "ext/<name> is open: `nd events emit --source ext/<name>` emits under any such name \
          (local, the owner's unless --anyone).\n",
+    );
+    out.push_str(
+        "A trigger on an anyone source fires only if it names its senders (\"from\") or its \
+         spec reads no private data; what it fires is quoted as untrusted and starts in Manual \
+         mode.\n",
     );
     out
 }
@@ -361,6 +367,7 @@ headway/card_due  shared  owner   a card's review date arrived
 ext/chat          local   anyone  emitted over the nd socket
 
 ext/<name> is open: `nd events emit --source ext/<name>` emits under any such name (local, the owner's unless --anyone).
+A trigger on an anyone source fires only if it names its senders (\"from\") or its spec reads no private data; what it fires is quoted as untrusted and starts in Manual mode.
 "
         );
         assert!(listing(&[]).starts_with("ext/<name> is open"));

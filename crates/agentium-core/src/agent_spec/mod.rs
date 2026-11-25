@@ -370,6 +370,15 @@ pub enum SpecError {
         #[source]
         source: TriggerError,
     },
+    /// A trigger that can't fire on an event anyone could have caused: it
+    /// names no senders, and the spec reads private data
+    /// ([`AgentSpec::check_open_trigger`]).
+    #[error(
+        "agent spec {spec}: its trigger on {on}, which anyone can cause, names no \
+         senders (\"from\") and the spec reads private data, so it fires only on the \
+         owner's events: list the senders it answers, or drop the private toolsets"
+    )]
+    OpenTrigger { spec: String, on: String },
     /// The policy is malformed.
     #[error("agent spec {spec}: {source}")]
     Policy {
@@ -475,6 +484,35 @@ impl AgentSpec {
                     runner: Runner::LocalExecutor
                 }
             )
+    }
+
+    /// Check `trigger`, one of this spec's, may fire on an event anyone
+    /// could have caused (a DM, a mention): it names its senders
+    /// ([`Trigger::from`]), or the spec holds no private data, so a stranger
+    /// who reaches it reaches nothing of the user's. The dispatcher asks
+    /// only for a source whose cause is anyone's; an owner's source fires
+    /// any trigger.
+    ///
+    /// "Holds no private data" also means "runs no shell": every
+    /// [`Toolset::Coding`] holds private data, so a spec that passes has
+    /// web, sub-agent and nothing else. Its tools then act as nobody, since
+    /// the tools that act as the user are notedeck's, which hold private
+    /// data too, so no widening in its policy lets an event post as the
+    /// user. A spec with a sender list keeps all of its power for those
+    /// senders: the list is the owner saying they trust them.
+    ///
+    /// [`Trigger::from`]: trigger::Trigger::from
+    pub fn check_open_trigger(&self, trigger: &Trigger) -> Result<(), SpecError> {
+        if trigger.from.is_some() {
+            return Ok(());
+        }
+        if !self.toolsets.iter().any(Toolset::holds_private_data) {
+            return Ok(());
+        }
+        Err(SpecError::OpenTrigger {
+            spec: self.slug.clone(),
+            on: trigger.source.clone(),
+        })
     }
 
     /// What the new-session picker calls it: its [`name`](Self::name), else

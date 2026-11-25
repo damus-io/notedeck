@@ -29,6 +29,7 @@
 //! | `["max_steps", n]`, `["max_cost_cents", n]`, `["timeout_secs", n]` | `budget` |
 //! | `["trigger", source, session, prompt]` | `triggers`, `session` as `new` or `per:<key>` |
 //! | `["trigger-match", i, key, value, …]` | `triggers[i].match[key]` |
+//! | `["trigger-from", i, sender, …]` | `triggers[i].from`, when set |
 //!
 //! The reader is as strict as [`AgentSpec::from_json`]'s `deny_unknown_fields`:
 //! a tag it doesn't know fails the whole record, so a restriction a newer
@@ -226,6 +227,15 @@ pub fn build_agent_spec_event_at(
                 b = b.tag_str(value);
             }
         }
+        if let Some(from) = &trigger.from {
+            b = b
+                .start_tag()
+                .tag_str("trigger-from")
+                .tag_str(&i.to_string());
+            for sender in from {
+                b = b.tag_str(sender);
+            }
+        }
     }
     finalize_built_event(b, secret_key, AI_AGENT_SPEC_KIND)
 }
@@ -285,6 +295,8 @@ fn spec_from_note(note: &Note, slug: &str) -> Result<AgentSpec, String> {
     // `trigger-match` tags, applied once every trigger is read: (index,
     // key, values).
     let mut matches = Vec::new();
+    // `trigger-from` tags, likewise: (index, senders).
+    let mut froms = Vec::new();
     for tag in note.tags() {
         let name = tag.get_str(0).ok_or("a tag with no readable name")?;
         let at = |i: u16| -> Result<&str, String> {
@@ -322,6 +334,7 @@ fn spec_from_note(note: &Note, slug: &str) -> Result<AgentSpec, String> {
             "trigger" => triggers.push(Trigger {
                 source: at(1)?.to_owned(),
                 r#match: BTreeMap::new(),
+                from: None,
                 session: parse_session(at(2)?)?,
                 prompt: at(3)?.to_owned(),
             }),
@@ -332,6 +345,13 @@ fn spec_from_note(note: &Note, slug: &str) -> Result<AgentSpec, String> {
                     .collect::<Result<Vec<_>, _>>()?;
                 matches.push((index, at(2)?.to_owned(), values));
             }
+            "trigger-from" => {
+                let index: usize = parse_number(name, at(1)?)?;
+                let senders = (2..tag.count())
+                    .map(|i| at(i).map(str::to_owned))
+                    .collect::<Result<Vec<_>, _>>()?;
+                froms.push((index, senders));
+            }
             other => return Err(format!("an unknown tag {other:?}")),
         }
     }
@@ -341,6 +361,14 @@ fn spec_from_note(note: &Note, slug: &str) -> Result<AgentSpec, String> {
             .ok_or_else(|| format!("a trigger-match tag for no trigger {index}"))?;
         if trigger.r#match.insert(key.clone(), values).is_some() {
             return Err(format!("trigger {index} matches {key:?} twice"));
+        }
+    }
+    for (index, senders) in froms {
+        let trigger = triggers
+            .get_mut(index)
+            .ok_or_else(|| format!("a trigger-from tag for no trigger {index}"))?;
+        if trigger.from.replace(senders).is_some() {
+            return Err(format!("trigger {index} lists its senders twice"));
         }
     }
     Ok(AgentSpec {
@@ -478,23 +506,25 @@ mod tests {
         butler.budget.timeout_secs = Some(600);
         butler.budget.max_cost_cents = Some(250);
         // A second trigger with a per-conversation session, a two-key
-        // multi-value match, and one with no match at all.
+        // multi-value match and a sender list, and one with no match at all.
         butler.triggers.push(Trigger {
             source: "nostr/dm".into(),
             r#match: [
                 (
-                    "from".to_owned(),
-                    vec!["alice".to_owned(), "bob".to_owned()],
+                    "label".to_owned(),
+                    vec!["dm".to_owned(), "urgent".to_owned()],
                 ),
                 ("relay".to_owned(), vec!["wss://r.example".to_owned()]),
             ]
             .into(),
+            from: Some(vec!["alice".to_owned(), "bob".to_owned()]),
             session: TriggerSession::Per("thread".into()),
             prompt: "Reply to {content}".into(),
         });
         butler.triggers.push(Trigger {
             source: "ext/cron-daily".into(),
             r#match: BTreeMap::new(),
+            from: None,
             session: TriggerSession::New,
             prompt: "Daily sweep".into(),
         });
