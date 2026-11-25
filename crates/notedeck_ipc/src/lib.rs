@@ -11,6 +11,13 @@
 //! line. Every other request is spelled in v1, so an older notedeck still
 //! answers it, and each answer carries the version its request did.
 //!
+//! Protocol v3 carries events, which trigger agents: a script
+//! [emits](Request::EmitEvent) one under an `ext/<name>` source,
+//! [lists](Request::ListSources) the sources an agent can bind to, and
+//! [tails](Request::TailEvents) the events passing the host's bus, as a v2
+//! stream does. They are requests of their own, not tools, so a model (an
+//! agent, `nd mcp`) can never emit the events that start agents.
+//!
 //! This crate depends on serde alone, so a client builds without notedeck.
 //!
 //! ```text
@@ -21,10 +28,13 @@
 //! → {"v":2,"type":"subscribe","name":"agentium_follow_log","args":{"follow":true}}
 //! ← {"v":2,"notedeck":"0.11.0","status":"ok","event":{"role":"user",…},"text":"…"}
 //! ← {"v":2,"notedeck":"0.11.0","status":"ok","event":{"role":"assistant",…},"text":"…"}
+//! → {"v":3,"type":"emit_event","source":"ext/backup","content":"backup done","meta":{"host":["monad"]}}
+//! ← {"v":3,"notedeck":"0.11.0","status":"ok","emitted":{"source":"ext/backup","key":"6f0c…"}}
 //! ```
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[cfg(unix)]
@@ -41,10 +51,18 @@ pub use server::{Connection, EventQueue, Incoming, Listener, Pushed, Watch, DROP
 /// oldest version that spells it ([`Request::version`]), and is answered in
 /// that version; a request carrying a version above this one, or none, is
 /// refused.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// The version that added [`Request::Subscribe`] and [`Reply::Event`].
 pub const STREAMS_VERSION: u32 = 2;
+
+/// The version that added events: [`Request::EmitEvent`],
+/// [`Request::ListSources`] and [`Request::TailEvents`].
+pub const EVENTS_VERSION: u32 = 3;
+
+/// What every source a client may emit under starts with: an app's own
+/// sources (`headway/card_due`) can't be emitted from outside.
+pub const EXTERNAL_SOURCE_PREFIX: &str = "ext/";
 
 /// Overrides [`socket_path`] when set, so tests and a second notedeck can
 /// listen somewhere other than the user's one socket.
@@ -123,6 +141,92 @@ pub enum Request {
         #[serde(default)]
         args: Value,
     },
+    /// Put one event on the host's bus, where an agent's trigger may bind to
+    /// it; answered with [`Reply::Emitted`]. `source` must be
+    /// `ext/<name>` ([`EXTERNAL_SOURCE_PREFIX`]). Protocol v3.
+    EmitEvent {
+        /// `ext/<name>`: lowercase ASCII letters, digits, `_` and `-`.
+        source: String,
+        /// Names this occurrence: an event whose key already fired a
+        /// trigger never fires it again. Omitted, the host makes a fresh
+        /// one, so every emit is its own occurrence.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        /// The event's text, which a trigger's prompt reads as `{content}`.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        content: String,
+        /// What the emitter says about it, by key; a trigger matches on these
+        /// and its prompt reads each as `{<key>}`.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        meta: BTreeMap<String, Vec<String>>,
+        /// Who caused it. The socket is the user's own, so an event is the
+        /// owner's unless the emitter says otherwise: a script forwarding
+        /// strangers' messages says [`Anyone`](EventCause::Anyone), and its
+        /// source is marked so from then on.
+        #[serde(default, skip_serializing_if = "EventCause::is_owner")]
+        cause: EventCause,
+    },
+    /// Every event source the host knows, answered with
+    /// [`Reply::Sources`]. Protocol v3.
+    ListSources,
+    /// Follow the events passing the host's bus as they arrive, one
+    /// [`Reply::Event`] line each, as a [`Subscribe`](Self::Subscribe)
+    /// stream is followed. Protocol v3.
+    TailEvents,
+}
+
+/// Who can cause an event: the wire form of `notedeck::events::Cause`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventCause {
+    /// Only the account itself.
+    #[default]
+    Owner,
+    /// Anyone who can reach the account: a forwarded message.
+    Anyone,
+}
+
+impl EventCause {
+    /// Whether it is [`Owner`](Self::Owner), the default left off the wire.
+    pub fn is_owner(&self) -> bool {
+        *self == Self::Owner
+    }
+}
+
+/// One event source as [`Request::ListSources`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceInfo {
+    /// `<app>/<name>`, what a trigger's `source` names.
+    pub name: String,
+    /// What it emits and when.
+    pub description: String,
+    /// The meta keys its events carry.
+    #[serde(default)]
+    pub meta: Vec<MetaInfo>,
+    /// Whether every host of the account sees the same events, so agents
+    /// claim one before acting on it.
+    pub shared: bool,
+    /// Who can cause its events.
+    pub cause: EventCause,
+    /// An `ext/` source some client emitted under, rather than one an app
+    /// registered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external: bool,
+}
+
+/// One meta key of a [`SourceInfo`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaInfo {
+    pub name: String,
+    pub description: String,
+}
+
+/// What [`Request::EmitEvent`] put on the bus.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmittedInfo {
+    pub source: String,
+    /// The key it went out with: the one asked for, or the fresh one made.
+    pub key: String,
 }
 
 /// Who signs a [`Request::CallTool`]'s comments, when not the app's account.
@@ -167,12 +271,16 @@ pub struct Versioned {
 impl Request {
     /// The oldest protocol version that spells this request, which
     /// [`to_line`](Self::to_line) sends: 1 for a list or a call, so a
-    /// notedeck that predates streams still answers them, and
-    /// [`STREAMS_VERSION`] for a subscribe.
+    /// notedeck that predates streams still answers them,
+    /// [`STREAMS_VERSION`] for a subscribe, and [`EVENTS_VERSION`] for the
+    /// event requests.
     pub fn version(&self) -> u32 {
         match self {
             Request::ListTools | Request::CallTool { .. } => 1,
             Request::Subscribe { .. } => STREAMS_VERSION,
+            Request::EmitEvent { .. } | Request::ListSources | Request::TailEvents => {
+                EVENTS_VERSION
+            }
         }
     }
 
@@ -268,6 +376,10 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
     },
+    /// To [`Request::ListSources`].
+    Sources { sources: Vec<SourceInfo> },
+    /// To [`Request::EmitEvent`].
+    Emitted { emitted: EmittedInfo },
 }
 
 /// What became of a tool's request that the window act.
@@ -650,10 +762,47 @@ mod tests {
         );
     }
 
+    /// An emit round-trips; a bare one leaves its defaults off the wire and
+    /// reads back as the owner's, with no key. The event requests need v3.
+    #[test]
+    fn event_requests_round_trip_in_v3() {
+        let full = Request::EmitEvent {
+            source: "ext/backup".to_owned(),
+            key: Some("2026-11-25".to_owned()),
+            content: "backup done".to_owned(),
+            meta: BTreeMap::from([("host".to_owned(), vec!["monad".to_owned()])]),
+            cause: EventCause::Anyone,
+        };
+        let bare = Request::EmitEvent {
+            source: "ext/ping".to_owned(),
+            key: None,
+            content: String::new(),
+            meta: BTreeMap::new(),
+            cause: EventCause::Owner,
+        };
+        assert_eq!(
+            bare.to_line(),
+            r#"{"v":3,"type":"emit_event","source":"ext/ping"}"#
+        );
+        for request in [full, bare, Request::ListSources, Request::TailEvents] {
+            assert_eq!(request.version(), EVENTS_VERSION);
+            let line = request.to_line();
+            assert_eq!(Request::from_line(&line), Ok(request), "{line}");
+        }
+        let line = r#"{"v":3,"type":"emit_event","source":"ext/x","cause":"anyone"}"#;
+        let Ok(Request::EmitEvent { cause, .. }) = Request::from_line(line) else {
+            panic!("an emit");
+        };
+        assert_eq!(cause, EventCause::Anyone);
+        let err =
+            Request::from_line(r#"{"v":2,"type":"emit_event","source":"ext/x"}"#).unwrap_err();
+        assert!(err.contains("needs protocol version 3"), "{err}");
+    }
+
     #[test]
     fn another_version_or_type_is_refused() {
-        let err = Request::from_line(r#"{"v":3,"type":"list_tools"}"#).unwrap_err();
-        assert!(err.contains("version 3"), "{err}");
+        let err = Request::from_line(r#"{"v":4,"type":"list_tools"}"#).unwrap_err();
+        assert!(err.contains("version 4"), "{err}");
         let err = Request::from_line(r#"{"v":1,"type":"reboot"}"#).unwrap_err();
         assert!(err.contains("invalid request"), "{err}");
         let err = Request::from_line("not json").unwrap_err();
@@ -691,6 +840,28 @@ mod tests {
             Reply::Event {
                 event: json!(null),
                 text: None,
+            },
+            Reply::Sources {
+                sources: vec![SourceInfo {
+                    name: "headway/card_due".to_owned(),
+                    description: "a card's review date arrived".to_owned(),
+                    meta: vec![MetaInfo {
+                        name: "label".to_owned(),
+                        description: "the card's labels".to_owned(),
+                    }],
+                    shared: true,
+                    cause: EventCause::Owner,
+                    external: false,
+                }],
+            },
+            Reply::Sources {
+                sources: Vec::new(),
+            },
+            Reply::Emitted {
+                emitted: EmittedInfo {
+                    source: "ext/backup".to_owned(),
+                    key: "k1".to_owned(),
+                },
             },
         ];
         for reply in replies {

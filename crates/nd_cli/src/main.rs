@@ -19,6 +19,7 @@
 
 mod caller;
 mod commands;
+mod events;
 mod help;
 mod listing;
 mod mcp;
@@ -65,6 +66,8 @@ enum Command {
     Mcp { exposure: mcp::Exposure },
     /// `nd spawn [--json] [<dir>]`.
     Spawn { json: bool, dir: Option<String> },
+    /// `nd events emit|sources|tail …`.
+    Events(events::Events),
     /// `nd <ns> <verb> …`: a command a tool declares, read against the tool
     /// list once it's fetched. `help` is set for `nd help <ns> …`.
     App { words: Vec<String>, help: bool },
@@ -277,6 +280,11 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, String> {
                 dir: positionals.pop(),
             }
         }
+        "events" => Command::Events(events::parse(events::Line {
+            positionals,
+            flags: &flags,
+            values: &values,
+        })?),
         other => unreachable!("'{other}' is in the help table but not dispatched"),
     };
     Ok(Invocation::Run { command, no_start })
@@ -296,6 +304,7 @@ fn run(command: Command, reach: &Reach) -> Result<(), Failure> {
         Command::Call { name, pairs, base } => call(reach, &name, &pairs, base),
         Command::Mcp { exposure } => mcp::serve(exposure, &mut |request| answer(reach, request)),
         Command::Spawn { json, dir } => spawn(reach, json, dir.as_deref()),
+        Command::Events(events) => events::run(events, reach),
         Command::App { words, help } => app(reach, &words, help),
     }
 }
@@ -315,7 +324,7 @@ fn app(reach: &Reach, words: &[String], help: bool) -> Result<(), Failure> {
             output,
             streams: Some(mode),
             ..
-        } => stream::follow(reach, tool, args, mode, output),
+        } => stream::follow(reach, Request::Subscribe { name: tool, args }, mode, output),
         commands::Action::Call {
             tool,
             mut args,
@@ -452,6 +461,9 @@ fn send_call(
         }
         Reply::Event { .. } => {
             return Err(Failure::new("notedeck answered a call with a stream event"));
+        }
+        Reply::Sources { .. } | Reply::Emitted { .. } => {
+            return Err(Failure::new("notedeck answered a call with an event reply"));
         }
     }
     Ok(())

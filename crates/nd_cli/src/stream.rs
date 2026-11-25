@@ -24,19 +24,18 @@ use notedeck_ipc::{Request, StreamMode};
 use serde_json::Value;
 use std::io::{self, IsTerminal, Write};
 
-/// Subscribe to `tool` with `args` and show its events as `mode` and
-/// `output` say, until the stream ends.
+/// Send `request`, one that streams (a [`Request::Subscribe`] to a tool,
+/// or [`Request::TailEvents`]), and show its events as `mode` and `output`
+/// say, until the stream ends.
 #[cfg(unix)]
 pub fn follow(
     reach: &Reach,
-    tool: String,
-    args: Value,
+    request: Request,
     mode: StreamMode,
     output: Output,
 ) -> Result<(), Failure> {
     use notedeck_ipc::{Outcome, Reply};
 
-    let request = Request::Subscribe { name: tool, args };
     let version = request.version();
     let mut client = reach.subscribe(&request)?;
     let tty = io::stdout().is_terminal();
@@ -68,7 +67,7 @@ pub fn follow(
         }
         let Reply::Event { event, text } = reply else {
             return Err(Failure::new(
-                "notedeck answered a subscribe with something other than an event",
+                "notedeck answered a stream with something other than an event",
             ));
         };
         if view.show(&event, text.as_deref()).is_err() {
@@ -82,14 +81,11 @@ pub fn follow(
 #[cfg(not(unix))]
 pub fn follow(
     reach: &Reach,
-    tool: String,
-    args: Value,
+    request: Request,
     _mode: StreamMode,
     _output: Output,
 ) -> Result<(), Failure> {
-    reach
-        .exchange(&Request::Subscribe { name: tool, args })
-        .map(|_| ())
+    reach.exchange(&request).map(|_| ())
 }
 
 /// Where a stream's events are shown, and how.

@@ -1040,7 +1040,12 @@ fn fake_notedeck() {
                 text: Some(format!("the started notedeck ran {name}\n")),
                 notice: None,
             }),
-            Ok(Request::Subscribe { .. }) => Response::error("the fake notedeck doesn't stream"),
+            Ok(Request::Subscribe { .. } | Request::TailEvents) => {
+                Response::error("the fake notedeck doesn't stream")
+            }
+            Ok(Request::EmitEvent { .. } | Request::ListSources) => {
+                Response::error("the fake notedeck has no event bus")
+            }
             Err(e) => Response::error(e),
         };
         let _ = writeln!(reader.get_mut(), "{}", answer.line_as(1));
@@ -1349,4 +1354,132 @@ fn a_shim_refuses_the_old_identity_flags() {
         matches!(&seen[1], Request::CallTool { name, .. } if name == "agentium_list_sessions"),
         "{seen:?}"
     );
+}
+
+/// `nd events emit` sends one v3 emit with what its flags say and prints
+/// the key notedeck answers with; `--json` prints the whole answer.
+#[test]
+fn events_emit_sends_the_event_and_prints_its_key() {
+    let dir = socket_dir();
+    let emitted = || {
+        Response::ok(Reply::Emitted {
+            emitted: notedeck_ipc::EmittedInfo {
+                source: "ext/backup".to_owned(),
+                key: "k1".to_owned(),
+            },
+        })
+    };
+    let Fake { socket, server } = serve(&dir, vec![emitted(), emitted()]);
+    let out = nd(
+        &socket,
+        &[
+            "events",
+            "emit",
+            "--source",
+            "ext/backup",
+            "--meta",
+            "host=monad",
+            "--anyone",
+            "backup",
+            "done",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "k1\n");
+    let out = nd(
+        &socket,
+        &[
+            "events",
+            "emit",
+            "--json",
+            "--source",
+            "ext/backup",
+            "--key",
+            "k1",
+        ],
+    );
+    let answer: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(answer, json!({"source": "ext/backup", "key": "k1"}));
+    let seen = server.join().unwrap();
+    assert_eq!(
+        seen[0],
+        Request::EmitEvent {
+            source: "ext/backup".to_owned(),
+            key: None,
+            content: "backup done".to_owned(),
+            meta: [("host".to_owned(), vec!["monad".to_owned()])].into(),
+            cause: notedeck_ipc::EventCause::Anyone,
+        }
+    );
+    assert!(
+        matches!(&seen[1], Request::EmitEvent { key: Some(k), content, .. } if k == "k1" && content.is_empty())
+    );
+}
+
+/// An emit never starts a notedeck, even where nd would: the one it starts
+/// runs no agents, so the event would go nowhere. It exits 2 saying so.
+#[test]
+fn events_emit_never_starts_a_notedeck() {
+    let dir = socket_dir();
+    let socket = dir.path().join("nd.sock");
+    let bin = notedeck_script(dir.path(), "exit 0");
+    let out = nd_starting(
+        &socket,
+        &bin,
+        &["events", "emit", "--source", "ext/x", "hi"],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("nothing would see the event"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!dir.path().join("args").exists(), "started a notedeck");
+}
+
+/// `nd events tail` follows a v3 tail, printing each event's text; `nd
+/// events sources` lists what notedeck answers and says ext/ is open.
+#[test]
+fn events_tail_and_sources_print_what_notedeck_sends() {
+    let dir = socket_dir();
+    let line = |text: &str| {
+        Response::ok(Reply::Event {
+            event: json!({"source": "ext/backup", "key": "k1"}),
+            text: Some(text.to_owned()),
+        })
+    };
+    let sources = Response::ok(Reply::Sources {
+        sources: vec![notedeck_ipc::SourceInfo {
+            name: "ext/backup".to_owned(),
+            description: "emitted over the nd socket".to_owned(),
+            meta: Vec::new(),
+            shared: false,
+            cause: notedeck_ipc::EventCause::Owner,
+            external: true,
+        }],
+    });
+    let Fake { socket, server } = serve_lines(
+        &dir,
+        vec![
+            vec![line("ext/backup  k1  one\n"), line("ext/backup  k2  two\n")],
+            vec![sources],
+        ],
+    );
+    let out = nd(&socket, &["events", "tail"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "ext/backup  k1  one\next/backup  k2  two\n");
+    let out = nd(&socket, &["events", "sources"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).starts_with("ext/backup  local   owner"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        stdout(&out).contains("ext/<name> is open"),
+        "{}",
+        stdout(&out)
+    );
+    let seen = server.join().unwrap();
+    assert_eq!(seen, vec![Request::TailEvents, Request::ListSources]);
 }

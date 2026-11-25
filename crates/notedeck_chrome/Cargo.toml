@@ -33,6 +33,7 @@ notedeck_cashflow = { workspace = true, optional = true }
 notedeck_wasm = { workspace = true, optional = true }
 notedeck = { workspace = true, features = ["sound"] }
 nostrdb = { workspace = true }
+crossbeam-channel = { workspace = true }
 nostrdb_net = { workspace = true }
 oot_bitset = { workspace = true }
 puffin = { workspace = true, optional = true }

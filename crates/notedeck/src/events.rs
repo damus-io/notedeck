@@ -14,14 +14,21 @@
 //!                           │ run_for(account)   (every tick; restarts on switch)
 //!                           ▼
 //!  source thread ◀─ SourceCtx { ndb, account, sink, stop }
-//!       │ sink.emit(Event)            ext/<name> (nd socket) ─ external_sink().emit
+//!       │ sink.emit(Event)            ext/<name> (nd socket) ─ emit_external
 //!       ▼                                       │
 //!  channel ──────────── pump (every tick) ◀─────┘
-//!                           ▼
+//!                           ▼ ──────────────────▶ taps (nd events tail)
 //!                  pending (bounded, oldest dropped)
 //!                           ▼
 //!                  ctx.events.drain()  ─▶ Dave
 //! ```
+//!
+//! **External sources.** Anything outside notedeck can emit too, over the nd
+//! socket ([`emit_external`](EventBus::emit_external)), but only under an
+//! `ext/<name>` source, a name no app may register, so a script can't pass
+//! for an app's source. Each `ext/` name emitted under is remembered as a
+//! host-local source whose cause is the owner's until an emit says anyone
+//! caused it, after which it stays [`Cause::Anyone`].
 //!
 //! The host knows no kind of event, only sources by name; what an event means
 //! is between its source and the triggers that bind to it.
@@ -45,6 +52,19 @@ use serde::Serialize;
 use crate::Waker;
 
 pub use agentium_core::events::{is_source_name, Event};
+
+/// What an external source's name starts with: the nd socket emits only
+/// under these, and no app may register one.
+pub const EXTERNAL_PREFIX: &str = "ext/";
+
+/// Whether `name` is an external source's: `ext/<name>`, a valid source
+/// name.
+pub fn is_external_source(name: &str) -> bool {
+    name.starts_with(EXTERNAL_PREFIX) && is_source_name(name)
+}
+
+/// How a source emitted under `ext/` is described in the source list.
+const EXTERNAL_DESCRIPTION: &str = "emitted over the nd socket (`nd events emit`)";
 
 /// How many undrained events the bus keeps before it drops the oldest.
 pub const DEFAULT_CAPACITY: usize = 1024;
@@ -224,6 +244,8 @@ pub enum RegisterError {
     BadName(String),
     /// Another source already goes by its name.
     Duplicate(String),
+    /// Its name is `ext/…`, which only the nd socket emits under.
+    Reserved(String),
 }
 
 impl std::fmt::Display for RegisterError {
@@ -231,11 +253,55 @@ impl std::fmt::Display for RegisterError {
         match self {
             Self::BadName(name) => write!(f, "event source name {name:?} is not <app>/<name>"),
             Self::Duplicate(name) => write!(f, "event source {name:?} is already registered"),
+            Self::Reserved(name) => write!(
+                f,
+                "event source {name:?} is external: {EXTERNAL_PREFIX}… names are the nd socket's"
+            ),
         }
     }
 }
 
 impl std::error::Error for RegisterError {}
+
+/// An event from outside notedeck, as [`EventBus::emit_external`] takes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalEvent {
+    /// `ext/<name>`.
+    pub source: String,
+    /// Names the occurrence; `None` makes a fresh one, so the emit is an
+    /// occurrence of its own.
+    pub key: Option<String>,
+    /// The event's text.
+    pub content: String,
+    /// What the emitter says about it, by key.
+    pub meta: std::collections::BTreeMap<String, Vec<String>>,
+    /// Who the emitter says caused it.
+    pub cause: Cause,
+}
+
+/// Why [`EventBus::emit_external`] refused an event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmitError {
+    /// Its source isn't `ext/<name>`: an app's source, or no valid name.
+    NotExternal(String),
+    /// Its key is empty.
+    EmptyKey,
+}
+
+impl std::fmt::Display for EmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotExternal(name) => write!(
+                f,
+                "source {name:?} is not {EXTERNAL_PREFIX}<name> (lowercase letters, digits, _ and -): \
+                 only external sources can be emitted from outside notedeck"
+            ),
+            Self::EmptyKey => f.write_str("an event's key can't be empty; leave it out for a fresh one"),
+        }
+    }
+}
+
+impl std::error::Error for EmitError {}
 
 /// The sources running for one account.
 struct Running {
@@ -258,6 +324,10 @@ pub struct EventBus {
     rx: Receiver<Emitted>,
     waker: Waker,
     sources: Vec<EventSource>,
+    /// The `ext/` sources emitted under on this host, in first-emit order.
+    external: Vec<EventSourceSpec>,
+    /// Followers of every event that passes ([`tap`](Self::tap)).
+    taps: Vec<Sender<Event>>,
     pending: VecDeque<Emitted>,
     capacity: usize,
     running: Option<Running>,
@@ -280,6 +350,8 @@ impl EventBus {
             rx,
             waker,
             sources: Vec::new(),
+            external: Vec::new(),
+            taps: Vec::new(),
             pending: VecDeque::new(),
             capacity: capacity.max(1),
             running: None,
@@ -295,6 +367,9 @@ impl EventBus {
         if !is_source_name(name) {
             return Err(RegisterError::BadName(name.clone()));
         }
+        if name.starts_with(EXTERNAL_PREFIX) {
+            return Err(RegisterError::Reserved(name.clone()));
+        }
         if self.spec(name).is_some() {
             return Err(RegisterError::Duplicate(name.clone()));
         }
@@ -305,9 +380,19 @@ impl EventBus {
         Ok(())
     }
 
-    /// The registered sources' specs, in registration order.
+    /// Every source's spec: the registered ones in registration order, then
+    /// the external ones emitted under so far, in first-emit order.
     pub fn sources(&self) -> impl Iterator<Item = &EventSourceSpec> {
-        self.sources.iter().map(|source| &source.spec)
+        self.sources
+            .iter()
+            .map(|source| &source.spec)
+            .chain(&self.external)
+    }
+
+    /// Whether the source named `name` is an external one emitted under
+    /// here, rather than one an app registered.
+    pub fn is_external(&self, name: &str) -> bool {
+        self.external.iter().any(|spec| spec.name == name)
     }
 
     /// The spec of the source named `name`, if one is registered.
@@ -320,10 +405,78 @@ impl EventBus {
         self.running.as_ref().map(|running| &running.account)
     }
 
-    /// A sink for events from outside the registered sources (the nd socket):
-    /// they belong to no account run, so they survive an account switch.
+    /// A sink for events from outside the registered sources: they belong
+    /// to no account run, so they survive an account switch. It checks
+    /// nothing; the nd socket goes through
+    /// [`emit_external`](Self::emit_external), which does.
     pub fn external_sink(&self) -> EventSink {
         self.sink(Origin::External)
+    }
+
+    /// Put `event`, from outside notedeck (the nd socket), on the bus, and
+    /// answer with the key it went out under. Its source must be
+    /// `ext/<name>`; it is remembered as a host-local source, whose cause
+    /// becomes [`Cause::Anyone`] the first time an emit says so and never
+    /// goes back. Like an [`external_sink`](Self::external_sink)'s, the event
+    /// survives an account switch.
+    pub fn emit_external(&mut self, event: ExternalEvent) -> Result<String, EmitError> {
+        let ExternalEvent {
+            source,
+            key,
+            content,
+            meta,
+            cause,
+        } = event;
+        if !is_external_source(&source) {
+            return Err(EmitError::NotExternal(source));
+        }
+        let key = match key {
+            Some(key) if key.is_empty() => return Err(EmitError::EmptyKey),
+            Some(key) => key,
+            None => uuid::Uuid::new_v4().simple().to_string(),
+        };
+        self.note_external(&source, cause);
+        // What sources already sent goes first, so events keep their order.
+        self.pump();
+        self.push(Emitted {
+            origin: Origin::External,
+            event: Event {
+                source,
+                key: key.clone(),
+                content,
+                meta,
+            },
+        });
+        Ok(key)
+    }
+
+    /// Follow every event that passes the bus from now on, whether or not
+    /// the consumer drains it: each is sent on the returned receiver as it
+    /// is [`pump`](Self::pump)ed. A follower more than `capacity` events
+    /// behind is dropped (its receiver disconnects), so a stuck one never
+    /// holds the bus up.
+    pub fn tap(&mut self, capacity: usize) -> Receiver<Event> {
+        let (tx, rx) = crossbeam_channel::bounded(capacity.max(1));
+        self.taps.push(tx);
+        rx
+    }
+
+    /// Remember `source`, an external one, with `cause`: a new name is a
+    /// host-local source, and an emit caused by anyone marks it so for good.
+    fn note_external(&mut self, source: &str, cause: Cause) {
+        if let Some(spec) = self.external.iter_mut().find(|spec| spec.name == source) {
+            if cause == Cause::Anyone {
+                spec.cause = Cause::Anyone;
+            }
+            return;
+        }
+        self.external.push(EventSourceSpec {
+            name: source.to_owned(),
+            description: EXTERNAL_DESCRIPTION.to_owned(),
+            meta: Vec::new(),
+            shared: false,
+            cause,
+        });
     }
 
     /// Run the sources for `account`, or for none. The host calls this every
@@ -384,18 +537,36 @@ impl EventBus {
                 );
                 continue;
             }
-            if self.pending.len() >= self.capacity {
-                if let Some(oldest) = self.pending.pop_front() {
-                    tracing::warn!(
-                        "event bus full ({} undrained): dropping {} event {:?}",
-                        self.capacity,
-                        oldest.event.source,
-                        oldest.event.key
-                    );
-                }
-            }
-            self.pending.push_back(emitted);
+            self.push(emitted);
         }
+    }
+
+    /// Hand `emitted` to every tap and queue it for the consumer, dropping
+    /// the oldest undrained event past the capacity, and any tap that is
+    /// full or gone.
+    fn push(&mut self, emitted: Emitted) {
+        if !self.taps.is_empty() {
+            self.taps
+                .retain(|tap| match tap.try_send(emitted.event.clone()) {
+                    Ok(()) => true,
+                    Err(crossbeam_channel::TrySendError::Full(_)) => {
+                        tracing::warn!("event tap fell behind: dropping it");
+                        false
+                    }
+                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
+                });
+        }
+        if self.pending.len() >= self.capacity {
+            if let Some(oldest) = self.pending.pop_front() {
+                tracing::warn!(
+                    "event bus full ({} undrained): dropping {} event {:?}",
+                    self.capacity,
+                    oldest.event.source,
+                    oldest.event.key
+                );
+            }
+        }
+        self.pending.push_back(emitted);
     }
 
     /// Take every event emitted so far, oldest first.
@@ -625,6 +796,129 @@ mod tests {
         }
         let keys: Vec<String> = bus.drain().map(|event| event.key).collect();
         assert_eq!(keys, vec!["3", "4", "5"]);
+    }
+
+    /// An emit from outside the registered sources, as the nd socket sends
+    /// one.
+    fn external(source: &str, key: Option<&str>, cause: Cause) -> ExternalEvent {
+        ExternalEvent {
+            source: source.to_owned(),
+            key: key.map(str::to_owned),
+            content: "backup done".to_owned(),
+            meta: BTreeMap::from([("host".to_owned(), vec!["monad".to_owned()])]),
+            cause,
+        }
+    }
+
+    /// Only an `ext/<name>` source can be emitted from outside, so a script
+    /// can't pass for an app's source; what passes reaches the consumer, and
+    /// a left-out key is a fresh one each time.
+    #[test]
+    fn emit_external_takes_only_ext_sources() {
+        let mut bus = EventBus::new(Waker::noop());
+        for bad in [
+            "headway/card_due",
+            "ext/",
+            "ext/Backup",
+            "backup",
+            "ext/a/b",
+        ] {
+            assert_eq!(
+                bus.emit_external(external(bad, None, Cause::Owner)),
+                Err(EmitError::NotExternal(bad.to_owned())),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            bus.emit_external(external("ext/backup", Some(""), Cause::Owner)),
+            Err(EmitError::EmptyKey)
+        );
+        assert!(bus.drain().next().is_none(), "nothing refused got through");
+
+        let given = bus
+            .emit_external(external("ext/backup", Some("nightly-1"), Cause::Owner))
+            .expect("emit");
+        assert_eq!(given, "nightly-1");
+        let fresh = bus
+            .emit_external(external("ext/backup", None, Cause::Owner))
+            .expect("emit");
+        let again = bus
+            .emit_external(external("ext/backup", None, Cause::Owner))
+            .expect("emit");
+        assert_ne!(fresh, again, "each keyless emit is its own occurrence");
+
+        let drained: Vec<Event> = bus.drain().collect();
+        let keys: Vec<&str> = drained.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, vec!["nightly-1", fresh.as_str(), again.as_str()]);
+        assert_eq!(drained[0].source, "ext/backup");
+        assert_eq!(drained[0].content, "backup done");
+        assert_eq!(drained[0].meta["host"], vec!["monad".to_owned()]);
+    }
+
+    /// An `ext/` name emitted under is listed as a host-local source after
+    /// the registered ones; once an emit says anyone caused it, it stays
+    /// anyone's. No app can register an `ext/` name.
+    #[test]
+    fn external_sources_are_listed_and_anyone_sticks() {
+        let mut bus = EventBus::new(Waker::noop());
+        assert_eq!(
+            bus.register(EventSource::new(spec("ext/backup"), |_| {}))
+                .unwrap_err(),
+            RegisterError::Reserved("ext/backup".to_owned())
+        );
+        bus.register(EventSource::new(spec("test/tick"), |_| {}))
+            .expect("register");
+
+        bus.emit_external(external("ext/backup", None, Cause::Owner))
+            .expect("emit");
+        let backup = bus.spec("ext/backup").expect("listed");
+        assert_eq!((backup.shared, backup.cause), (false, Cause::Owner));
+        assert!(bus.is_external("ext/backup") && !bus.is_external("test/tick"));
+
+        bus.emit_external(external("ext/chat", None, Cause::Anyone))
+            .expect("emit");
+        bus.emit_external(external("ext/backup", None, Cause::Anyone))
+            .expect("emit");
+        bus.emit_external(external("ext/backup", None, Cause::Owner))
+            .expect("emit");
+        assert_eq!(bus.spec("ext/backup").unwrap().cause, Cause::Anyone);
+        assert_eq!(bus.spec("ext/chat").unwrap().cause, Cause::Anyone);
+        let names: Vec<&str> = bus.sources().map(|spec| spec.name.as_str()).collect();
+        assert_eq!(names, vec!["test/tick", "ext/backup", "ext/chat"]);
+    }
+
+    /// A tap sees every event that passes, drained or not, but never a
+    /// stopped run's; one that falls behind is dropped, and the bus goes on.
+    #[test]
+    fn a_tap_follows_what_passes_and_a_stuck_one_is_dropped() {
+        let TempNdb { ndb, dir: _dir } = TempNdb::new();
+        let mut bus = EventBus::new(Waker::noop());
+        let kept: Rc<RefCell<Option<EventSink>>> = Rc::default();
+        {
+            let kept = kept.clone();
+            bus.register(EventSource::new(spec("test/late"), move |ctx| {
+                *kept.borrow_mut() = Some(ctx.sink);
+            }))
+            .expect("register");
+        }
+        let tap = bus.tap(8);
+        let stuck = bus.tap(1);
+
+        bus.run_for(&ndb, Some(&Pubkey::new([1; 32])));
+        let alices = kept.borrow_mut().take().expect("started for alice");
+        alices.emit(event("test/late", "a1")).expect("open");
+        bus.pump();
+        bus.run_for(&ndb, Some(&Pubkey::new([2; 32])));
+        alices.emit(event("test/late", "stale")).expect("open");
+        bus.emit_external(external("ext/backup", Some("b1"), Cause::Owner))
+            .expect("emit");
+
+        let tapped: Vec<String> = tap.try_iter().map(|event| event.key).collect();
+        assert_eq!(tapped, vec!["a1", "b1"], "the stale event never passed");
+        assert_eq!(stuck.recv().expect("its first").key, "a1");
+        assert!(stuck.recv().is_err(), "the full tap was dropped");
+        let drained: Vec<String> = bus.drain().map(|event| event.key).collect();
+        assert_eq!(drained, vec!["b1"], "a1 was alice's, dropped on the switch");
     }
 
     /// A source needs an `<app>/<name>` name nobody else has; one registered

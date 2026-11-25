@@ -22,6 +22,14 @@
 //! instead ([`notedeck::Emitter::emit_waiting`]), so a long one isn't cut
 //! short. One that hangs up ends the task.
 //!
+//! Events (protocol v3) are the socket's own, not tools: a script emits one
+//! under an `ext/<name>` source onto the host's
+//! [`EventBus`](notedeck::EventBus), where an agent's trigger may bind to it,
+//! and `nd events tail` follows what passes the bus. Being outside the tool
+//! list, no model can emit the events that start agents. A tail is a
+//! [tap](notedeck::EventBus::tap) on the bus, moved into its connection's
+//! queue each tick ([`Chrome::forward_tails`]).
+//!
 //! An edit answers once its write reads back. A data tool that wrote notes
 //! names them (see [`Rendered::written`](notedeck::Rendered::written)), and
 //! since nostrdb ingests, and unwraps a sealed board's envelopes,
@@ -38,10 +46,14 @@ use super::actions::chrome_handle_app_action;
 use super::Chrome;
 use nostrdb_net::NoteId;
 use nostrdb_net::{FullKeypair, SecretKey};
+use notedeck::events::{Cause, EventSourceSpec, ExternalEvent};
 use notedeck::{
     AppAction, AppContext, Finished, PendingCall, Started, StreamJob, ToolOutcome, ToolSpec,
 };
-use notedeck_ipc::{IntentStatus, Reply, Request, Response, Signer, ToolInfo};
+use notedeck_ipc::{
+    EmittedInfo, EventCause, IntentStatus, MetaInfo, Reply, Request, Response, Signer, SourceInfo,
+    ToolInfo,
+};
 
 /// How long an edit's answer waits for its write to read back before it
 /// answers anyway, with a notice. Ingest takes milliseconds; this is for a
@@ -51,8 +63,8 @@ const SETTLE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How many events a stream holds for a client that hasn't read them yet
 /// before a live event drops the client: a burst of a session's messages,
-/// with room. An opening history waits on it instead of dropping.
-#[cfg(unix)]
+/// with room. An opening history waits on it instead of dropping. A tail's
+/// tap on the bus holds as many.
 const STREAM_QUEUE: usize = 256;
 
 /// The socket and the requests waiting on the window. Empty until
@@ -73,6 +85,17 @@ pub(super) struct IpcServer {
     /// back. Empty but for the few milliseconds an ingest takes.
     #[cfg(unix)]
     settling: Vec<SettlingCall>,
+    /// `nd events tail` clients, each with its tap on the bus. Empty but
+    /// while one follows.
+    #[cfg(unix)]
+    tailing: Vec<Tail>,
+}
+
+/// One `nd events tail` client: its tap on the bus and its stream.
+#[cfg(unix)]
+struct Tail {
+    tap: crossbeam_channel::Receiver<notedeck::events::Event>,
+    queue: notedeck_ipc::EventQueue,
 }
 
 /// An edit's answer, held until the notes it wrote read back.
@@ -118,6 +141,8 @@ pub(super) enum Served {
     Apply(AppAction),
     Run(PendingCall),
     Stream(StreamJob),
+    /// `nd events tail`: follow the bus through this tap.
+    Tail(crossbeam_channel::Receiver<notedeck::events::Event>),
 }
 
 impl Chrome {
@@ -195,14 +220,51 @@ impl Chrome {
                     start_stream(job, connection);
                     continue;
                 }
+                Served::Tail(tap) => {
+                    match connection.into_stream(STREAM_QUEUE, || {}, || {}) {
+                        Ok(queue) => self.ipc.tailing.push(Tail { tap, queue }),
+                        Err(err) => tracing::warn!("ipc: no writer thread for a tail: {err}"),
+                    }
+                    continue;
+                }
             };
             if let Err(err) = connection.reply(&response) {
                 tracing::debug!("ipc: the client left before its answer: {err}");
             }
         }
         // After the requests, so an edit whose write already landed is
-        // answered on the tick it arrived.
+        // answered on the tick it arrived, and an event emitted this tick
+        // reaches a tail now.
         self.answer_settled_calls(ctx);
+        self.forward_tails();
+    }
+
+    /// Move what each tail's tap caught into its stream, and let go of the
+    /// tails whose client hung up, fell behind, or whose tap the bus dropped.
+    /// Allocates nothing when no event passed.
+    #[cfg(unix)]
+    fn forward_tails(&mut self) {
+        if self.ipc.tailing.is_empty() {
+            return;
+        }
+        self.ipc.tailing.retain(|tail| {
+            loop {
+                match tail.tap.try_recv() {
+                    Ok(event) => {
+                        if !tail.queue.push(&tail_line(&event)) {
+                            return false;
+                        }
+                    }
+                    Err(crossbeam_channel::TryRecvError::Empty) => return tail.queue.is_open(),
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        // The bus dropped a tap that fell behind.
+                        tail.queue
+                            .push(&Response::error(notedeck_ipc::DROPPED.to_owned()));
+                        return false;
+                    }
+                }
+            }
+        });
     }
 
     /// Answer each held edit whose writes have read back, or whose deadline
@@ -305,7 +367,83 @@ pub(super) fn serve(chrome: &mut Chrome, ctx: &mut AppContext, request: Request)
                 Err(err) => Served::Reply(Response::error(err)),
             }
         }
+        Request::EmitEvent {
+            source,
+            key,
+            content,
+            meta,
+            cause,
+        } => {
+            let event = ExternalEvent {
+                source,
+                key,
+                content,
+                meta,
+                cause: match cause {
+                    EventCause::Owner => Cause::Owner,
+                    EventCause::Anyone => Cause::Anyone,
+                },
+            };
+            let source = event.source.clone();
+            Served::Reply(match ctx.events.emit_external(event) {
+                Ok(key) => Response::ok(Reply::Emitted {
+                    emitted: EmittedInfo { source, key },
+                }),
+                Err(err) => Response::error(err.to_string()),
+            })
+        }
+        Request::ListSources => Served::Reply(Response::ok(Reply::Sources {
+            sources: ctx
+                .events
+                .sources()
+                .map(|spec| source_info(spec, ctx.events.is_external(&spec.name)))
+                .collect(),
+        })),
+        Request::TailEvents => Served::Tail(ctx.events.tap(STREAM_QUEUE)),
     }
+}
+
+/// `spec` as `nd events sources` lists it; `external` when a client emitted
+/// under it rather than an app registering it.
+fn source_info(spec: &EventSourceSpec, external: bool) -> SourceInfo {
+    SourceInfo {
+        name: spec.name.clone(),
+        description: spec.description.clone(),
+        meta: spec
+            .meta
+            .iter()
+            .map(|field| MetaInfo {
+                name: field.name.clone(),
+                description: field.description.clone(),
+            })
+            .collect(),
+        shared: spec.shared,
+        cause: match spec.cause {
+            Cause::Owner => EventCause::Owner,
+            Cause::Anyone => EventCause::Anyone,
+        },
+        external,
+    }
+}
+
+/// One event as a tail's line: its value, and one line of text for a
+/// person, `source  key  content  meta=…`, the content's newlines folded.
+#[cfg(unix)]
+fn tail_line(event: &notedeck::events::Event) -> Response {
+    use std::fmt::Write;
+
+    let mut text = format!("{}  {}", event.source, event.key);
+    if !event.content.is_empty() {
+        let _ = write!(text, "  {}", event.content.replace('\n', " "));
+    }
+    for (key, values) in &event.meta {
+        let _ = write!(text, "  {key}={}", values.join(","));
+    }
+    text.push('\n');
+    Response::ok(Reply::Event {
+        event: serde_json::to_value(event).unwrap_or_default(),
+        text: Some(text),
+    })
 }
 
 /// Run a stream's `job` as a tokio task, emitting into `connection` until
@@ -889,8 +1027,122 @@ pub(super) mod tests {
             Served::Reply(response) | Served::Settle { response, .. } => response.outcome,
             Served::Apply(_) => panic!("expected a reply, got an intent"),
             Served::Run(pending) => finished_response(pending.run()).outcome,
-            Served::Stream(_) => panic!("expected a reply, got a stream"),
+            Served::Stream(_) | Served::Tail(_) => panic!("expected a reply, got a stream"),
         }
+    }
+
+    /// An emit request for `source`, with a key, some text and a meta pair.
+    fn emit(source: &str, key: Option<&str>, cause: EventCause) -> Request {
+        Request::EmitEvent {
+            source: source.to_owned(),
+            key: key.map(str::to_owned),
+            content: "backup done".to_owned(),
+            meta: [("host".to_owned(), vec!["monad".to_owned()])].into(),
+            cause,
+        }
+    }
+
+    /// An `ext/` emit lands on the bus as sent, ready for Dave to drain, and
+    /// its source is then listed as an external, host-local one; an app's
+    /// source can't be emitted from outside.
+    #[tokio::test]
+    async fn emit_event_reaches_the_bus_and_only_under_ext() {
+        let mut f = fixture();
+        let mut ctx = f.notedeck.app_context();
+
+        let refused = serve(
+            &mut f.chrome,
+            &mut ctx,
+            emit("headway/card_due", None, EventCause::Owner),
+        );
+        let Outcome::Error { message } = reply(refused) else {
+            panic!("an app's source is refused");
+        };
+        assert!(message.contains("ext/<name>"), "{message}");
+        assert!(ctx.events.drain().next().is_none(), "nothing went out");
+
+        let sent = serve(
+            &mut f.chrome,
+            &mut ctx,
+            emit("ext/backup", Some("nightly-1"), EventCause::Anyone),
+        );
+        assert_eq!(
+            reply(sent),
+            Outcome::Ok(Reply::Emitted {
+                emitted: EmittedInfo {
+                    source: "ext/backup".to_owned(),
+                    key: "nightly-1".to_owned(),
+                }
+            })
+        );
+        let drained: Vec<notedeck::events::Event> = ctx.events.drain().collect();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].source, "ext/backup");
+        assert_eq!(drained[0].key, "nightly-1");
+        assert_eq!(drained[0].content, "backup done");
+        assert_eq!(drained[0].meta["host"], vec!["monad".to_owned()]);
+
+        let Outcome::Ok(Reply::Sources { sources }) =
+            reply(serve(&mut f.chrome, &mut ctx, Request::ListSources))
+        else {
+            panic!("a source list");
+        };
+        let backup = sources.iter().find(|s| s.name == "ext/backup").unwrap();
+        assert!(backup.external && !backup.shared);
+        assert_eq!(backup.cause, EventCause::Anyone, "the emit said anyone");
+    }
+
+    /// The whole trip for a tail: a client follows the bus over a temp
+    /// socket, and an event emitted after it reaches it, in v3, with a line
+    /// of text.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_socket_client_tails_an_emitted_event() {
+        let mut f = fixture();
+        let sock = f._dir.path().join("notedeck.sock");
+        f.chrome.ipc.listener = Some(notedeck_ipc::Listener::bind(&sock, || {}).unwrap());
+        let tail_sock = sock.clone();
+        let tail = std::thread::spawn(move || {
+            let mut client = notedeck_ipc::Client::connect(&tail_sock).unwrap();
+            client.send(&Request::TailEvents).unwrap();
+            client.next_response().unwrap().expect("an event")
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while f.chrome.ipc.tailing.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "no tail arrived");
+            f.chrome.poll_ipc(&mut f.notedeck.app_context());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let emitter = std::thread::spawn(move || {
+            notedeck_ipc::Client::connect(&sock)
+                .unwrap()
+                .request(&emit("ext/backup", Some("k1"), EventCause::Owner))
+                .unwrap()
+        });
+        while !tail.is_finished() || !emitter.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "the tail saw nothing");
+            f.chrome.poll_ipc(&mut f.notedeck.app_context());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let emitted = emitter.join().unwrap();
+        assert!(matches!(
+            emitted.outcome,
+            Outcome::Ok(Reply::Emitted { .. })
+        ));
+        let response = tail.join().unwrap();
+        assert_eq!(response.v, notedeck_ipc::EVENTS_VERSION);
+        let Outcome::Ok(Reply::Event { event, text }) = response.outcome else {
+            panic!("an event, got {:?}", response.outcome);
+        };
+        assert_eq!(event["source"], json!("ext/backup"));
+        assert_eq!(event["key"], json!("k1"));
+        assert_eq!(
+            text.as_deref(),
+            Some("ext/backup  k1  backup done  host=monad\n")
+        );
     }
 
     #[tokio::test]

@@ -7684,6 +7684,7 @@ dependencies = [
  "android-keyring",
  "bin_testing",
  "bitflags 2.13.2",
+ "crossbeam-channel",
  "eframe",
  "egui",
  "egui-winit",

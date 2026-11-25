@@ -246,6 +246,9 @@ fn tools_call(
         Ok(Reply::Intent { .. }) => text(format!("done: {name} acted on the window"), false),
         Ok(Reply::Tools { .. }) => tool_error("notedeck answered a call with a tool list"),
         Ok(Reply::Event { .. }) => tool_error("notedeck answered a call with a stream event"),
+        Ok(Reply::Sources { .. } | Reply::Emitted { .. }) => {
+            tool_error("notedeck answered a call with an event reply")
+        }
         Err(failure) => tool_error(failure.message),
     })
 }

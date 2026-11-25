@@ -7,3 +7,4 @@ this generation (2025-04-21)
 
 - [Developer Guide](./developer-guide.md)
 - [In-Depth Tools Guide](./tools.md)
+- [Triggers: starting an agent from an event](./triggers.md)

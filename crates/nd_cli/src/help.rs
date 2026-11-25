@@ -10,12 +10,13 @@ use cli_term::help::{Cli, CommandHelp, GlobalOption};
 const TOOLS: &str = "TOOLS";
 const SERVE: &str = "SERVE";
 const AGENTS: &str = "AGENTS";
+const EVENTS: &str = "EVENTS";
 
 /// The whole help surface.
 pub const CLI: Cli = Cli {
     bin: "nd",
     about: "list and call the running notedeck's tools over its local socket",
-    groups: &[TOOLS, AGENTS, SERVE],
+    groups: &[TOOLS, AGENTS, EVENTS, SERVE],
     commands: COMMANDS,
     global_hint: "--version",
 };
@@ -139,6 +140,64 @@ before anything is sent. This calls Dave's dave_spawn_session tool; `agentium
 spawn` is the one that reaches another host over the relay.",
         options: &[("--json", "Print the bare session id")],
         examples: &["nd spawn", "nd spawn ~/dev/notedeck", "nd spawn --json ."],
+    },
+    CommandHelp {
+        name: "events",
+        group: EVENTS,
+        summary: "Emit an event an agent's trigger can bind to, list sources, or tail the bus",
+        usage: &[
+            "events emit --source ext/<name> [--key <key>] [--meta <k=v>]... [--anyone] [--json] [<content>... | -]",
+            "events sources [--json]",
+            "events tail [--json]",
+        ],
+        details: "\
+emit puts one event on the running notedeck's event bus, where a spec's
+trigger with that source starts an agent session (see notedeck_dave's
+docs/triggers.md). Anything that can run nd is a trigger: a cron job, a git
+hook, a script watching a chat. The source must be ext/<name>: an app's own
+sources can't be emitted from outside. The words after the flags are the
+event's text (`-` reads it from stdin), which a trigger's prompt reads as
+{content}; each --meta k=v is matched by the trigger and read as {k}. It
+prints the key the event went out under.
+
+An event whose key already fired a trigger never fires it again, so give
+--key when a repeat should be one occurrence (a hook re-run on one commit:
+--key $sha); left out, every emit is a new one. An emit is the owner's: pass
+--anyone when someone else may have written it (a forwarded message), which
+marks the source so from then on. An emit never starts a notedeck, since the
+one nd starts runs no agents: with none running it exits 2.
+
+sources lists the sources a trigger can name: the apps' own, and the ext/
+ones emitted under so far. tail follows the events passing the bus as they
+arrive, so you can see what would trigger.",
+        options: &[
+            (
+                "--source <ext/name>",
+                "The event's source, ext/<name> (emit)",
+            ),
+            (
+                "--key <key>",
+                "Name the occurrence; left out, each emit is a new one (emit)",
+            ),
+            (
+                "--meta <k=v>",
+                "A meta value; repeat for more, or for a list under one key (emit)",
+            ),
+            (
+                "--anyone",
+                "Someone other than you may have caused it (emit)",
+            ),
+            (
+                "--json",
+                "Print JSON: the emitted event, the sources, or one event per line",
+            ),
+        ],
+        examples: &[
+            "nd events emit --source ext/backup --meta host=monad backup finished",
+            "git log -1 --format=%B | nd events emit --source ext/commit --key \"$(git rev-parse HEAD)\" -",
+            "nd events sources",
+            "nd events tail",
+        ],
     },
     CommandHelp {
         name: "mcp",
