@@ -4896,6 +4896,7 @@ dependencies = [
 name = "headway"
 version = "0.11.0-beta.1"
 dependencies = [
+ "chrono",
  "cli_term",
  "gethostname",
  "hex",

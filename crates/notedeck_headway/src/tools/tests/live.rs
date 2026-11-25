@@ -7,14 +7,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A notedeck signed in as a fresh account, with the demo board seeded and
 /// settled. Bind it for the whole test: the database lives in `_dir`.
-pub(super) struct Live {
+pub(crate) struct Live {
     _dir: TempDir,
-    pub(super) notedeck: notedeck::Notedeck,
-    pub(super) account: FullKeypair,
+    pub(crate) notedeck: notedeck::Notedeck,
+    pub(crate) account: FullKeypair,
 }
 
 /// [`Live`], ready to edit.
-pub(super) fn live() -> Live {
+pub(crate) fn live() -> Live {
     let mut live = bare();
     let ndb = live.notedeck.app_context().ndb.clone();
     store::seed_demo_board(
@@ -38,7 +38,7 @@ pub(super) fn live() -> Live {
 /// A notedeck signed in as a fresh account with no boards at all, for the
 /// tests that read every board and count what comes back (see
 /// [`Live::seed`]).
-pub(super) fn bare() -> Live {
+pub(crate) fn bare() -> Live {
     let dir = TempDir::new().expect("tmp dir");
     let account = FullKeypair::generate();
     let args: Vec<String> = [
@@ -61,7 +61,7 @@ pub(super) fn bare() -> Live {
 impl Live {
     /// Seed an empty board `board_id`, with the default columns and no
     /// cards, and wait for it to settle.
-    pub(super) fn seed(&mut self, board_id: &str) {
+    pub(crate) fn seed(&mut self, board_id: &str) {
         let ndb = self.notedeck.app_context().ndb.clone();
         store::seed_board(
             &ndb,
@@ -76,8 +76,33 @@ impl Live {
         });
     }
 
+    /// A board `slug` that `owner` seals and shares with this account, as a
+    /// co-member's board arrives: through a gift-wrapped key-share.
+    pub(crate) fn shared_with_me(&mut self, owner: &FullKeypair, slug: &str) {
+        let ndb = self.notedeck.app_context().ndb.clone();
+        let secret = owner.secret_key.secret_bytes();
+        let root = nostrdb_net::sns::derive_board_root(&secret, slug);
+        assert!(store::create_shared_board(
+            &ndb,
+            &owner.pubkey,
+            &secret,
+            slug,
+            "Theirs",
+            &root,
+            &mut store::NoPublish,
+        ));
+        assert!(store::share_board(
+            &ndb,
+            &secret,
+            &self.account.pubkey,
+            &event::board_address(&owner.pubkey, slug),
+            &root,
+            &mut store::NoPublish,
+        ));
+    }
+
     /// Add a card with the add tool and wait for it to read back: its ref.
-    pub(super) fn add(&mut self, args: serde_json::Value) -> String {
+    pub(crate) fn add(&mut self, args: serde_json::Value) -> String {
         let added = self.edit("headway_add_card", args);
         let card_ref = added.json["ref"].as_str().unwrap().to_owned();
         self.card_until(&card_ref, "the added card", |_| true);
@@ -85,7 +110,7 @@ impl Live {
     }
 
     /// Call the registered tool `name`, as `nd` would.
-    pub(super) fn call(
+    pub(crate) fn call(
         &mut self,
         name: &str,
         args: serde_json::Value,
@@ -97,7 +122,7 @@ impl Live {
 
     /// Call the edit tool `name` and hand back its ack and the text `nd`
     /// prints for it, failing the test on an error.
-    pub(super) fn edit(&mut self, name: &str, args: serde_json::Value) -> Ack {
+    pub(crate) fn edit(&mut self, name: &str, args: serde_json::Value) -> Ack {
         let tool = tools()
             .into_iter()
             .find(|tool| tool.name() == name)
@@ -118,7 +143,7 @@ impl Live {
 
     /// The card `card` as `show <card> --json` prints it, once `ready`
     /// holds of it. Panics after a bounded wait: ingest is async.
-    pub(super) fn card_until(
+    pub(crate) fn card_until(
         &mut self,
         card: &str,
         what: &str,
@@ -137,7 +162,7 @@ impl Live {
     }
 
     /// The primary board as `show --json` prints it, once `ready` holds.
-    pub(super) fn board_until(
+    pub(crate) fn board_until(
         &mut self,
         what: &str,
         ready: impl Fn(&serde_json::Value) -> bool,
@@ -156,7 +181,7 @@ impl Live {
     }
 
     /// Every live card on the primary board, in column order.
-    pub(super) fn cards(&mut self) -> Vec<serde_json::Value> {
+    pub(crate) fn cards(&mut self) -> Vec<serde_json::Value> {
         let board = self
             .call("headway_show_board", json!({}))
             .expect("the board");
@@ -170,16 +195,16 @@ impl Live {
 }
 
 /// What an edit tool answered: its JSON and the text `nd` prints.
-pub(super) struct Ack {
-    pub(super) json: serde_json::Value,
-    pub(super) text: String,
+pub(crate) struct Ack {
+    pub(crate) json: serde_json::Value,
+    pub(crate) text: String,
     /// How many notes it named as written (see
     /// [`notedeck::Rendered::written`]), which `nd`'s answer waits on.
-    pub(super) written: usize,
+    pub(crate) written: usize,
 }
 
 /// The keys of a JSON object, sorted.
-pub(super) fn keys(value: &serde_json::Value) -> Vec<&str> {
+pub(crate) fn keys(value: &serde_json::Value) -> Vec<&str> {
     let mut keys: Vec<&str> = value
         .as_object()
         .expect("an object")
@@ -191,7 +216,7 @@ pub(super) fn keys(value: &serde_json::Value) -> Vec<&str> {
 }
 
 /// A card's labels, sorted.
-pub(super) fn labels(card: &serde_json::Value) -> Vec<&str> {
+pub(crate) fn labels(card: &serde_json::Value) -> Vec<&str> {
     let mut labels: Vec<&str> = card["labels"]
         .as_array()
         .unwrap()
@@ -206,7 +231,7 @@ pub(super) fn labels(card: &serde_json::Value) -> Vec<&str> {
 /// is a latest-wins event stamped in whole seconds, so a second edit of the
 /// same field in the same second ties with the first and may lose. A person
 /// never edits that fast; a test does.
-pub(super) fn next_second() {
+pub(crate) fn next_second() {
     let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let second = now().as_secs();
     while now().as_secs() == second {

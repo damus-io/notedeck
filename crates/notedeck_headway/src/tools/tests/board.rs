@@ -63,31 +63,6 @@ fn sealed(live: &mut Live, board: &str) -> bool {
     resolve_target(&ndb, &me, board, &teams).is_ok_and(|target| target.channel.is_some())
 }
 
-/// A board `slug` that `owner` seals and shares with the live account, as a
-/// co-member's board arrives: through a gift-wrapped key-share.
-fn shared_with_me(live: &mut Live, owner: &FullKeypair, slug: &str) {
-    let ndb = live.notedeck.app_context().ndb.clone();
-    let secret = owner.secret_key.secret_bytes();
-    let root = nostrdb_net::sns::derive_board_root(&secret, slug);
-    assert!(store::create_shared_board(
-        &ndb,
-        &owner.pubkey,
-        &secret,
-        slug,
-        "Theirs",
-        &root,
-        &mut store::NoPublish,
-    ));
-    assert!(store::share_board(
-        &ndb,
-        &secret,
-        &live.account.pubkey,
-        &event::board_address(&owner.pubkey, slug),
-        &root,
-        &mut store::NoPublish,
-    ));
-}
-
 /// A seeded board is born sealed and titled by its slug unless given a
 /// title; with only a title it seeds the slug derived from it; with neither
 /// it is refused, as is seeding a board that exists.
@@ -145,7 +120,7 @@ fn board_lists_own_shared_and_deleted_boards() {
     live.seed("work");
     live.seed("scratch");
     let owner = FullKeypair::generate();
-    shared_with_me(&mut live, &owner, "theirs");
+    live.shared_with_me(&owner, "theirs");
     live.edit("headway_delete_board", json!({ "board": "scratch" }));
 
     let list = boards_until(&mut live, "every kind of board", |list| {
@@ -227,7 +202,7 @@ fn delete_board_hides_it_until_restored() {
 fn owner_only_commands_refuse_a_shared_board() {
     let mut live = bare();
     let owner = FullKeypair::generate();
-    shared_with_me(&mut live, &owner, "theirs");
+    live.shared_with_me(&owner, "theirs");
     boards_until(&mut live, "the shared board", |list| {
         listed(list, "theirs").is_some()
     });

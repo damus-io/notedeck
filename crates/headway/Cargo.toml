@@ -4,6 +4,7 @@ edition = "2024"
 version.workspace = true
 
 [dependencies]
+chrono = { workspace = true }
 cli_term = { workspace = true }
 regex = "1"
 nostrdb = { workspace = true }

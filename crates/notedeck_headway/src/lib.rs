@@ -10,6 +10,7 @@ pub use headway::{event, store, teams, views};
 
 mod cache;
 mod cursor;
+pub mod events;
 mod explain_diagram;
 mod explain_flow;
 mod explain_palette;
@@ -628,6 +629,12 @@ impl App for Headway {
 
     fn tools(&self) -> Vec<notedeck::RegisteredTool> {
         tools::tools()
+    }
+
+    /// A card on one of the account's own boards coming due
+    /// ([`events::CARD_DUE_SOURCE`]).
+    fn event_sources(&self) -> Vec<notedeck::EventSource> {
+        events::event_sources()
     }
 
     fn ui_tools(&self) -> Vec<notedeck::ToolSpec> {

@@ -127,6 +127,19 @@ impl Date {
         }
         Some(Date { year, month, day })
     }
+
+    /// The calendar day it is now where this host is: the day a due date is
+    /// compared against, since a card is due "on the 30th" wherever its
+    /// reader stands.
+    pub fn today_local() -> Date {
+        use chrono::Datelike;
+        let now = chrono::Local::now().date_naive();
+        Date {
+            year: now.year(),
+            month: now.month() as u8,
+            day: now.day() as u8,
+        }
+    }
 }
 
 impl std::fmt::Display for Date {
@@ -545,6 +558,20 @@ pub fn board_address(author: &Pubkey, board_id: &str) -> String {
 mod tests {
     use super::*;
     use nostrdb_net::FullKeypair;
+
+    /// Today is a real calendar day, the one this host's clock is on, and
+    /// prints as a due date does.
+    #[test]
+    fn today_local_is_the_hosts_calendar_day() {
+        let today = Date::today_local();
+        assert_eq!(Date::parse(&today.to_string()), Some(today));
+        let chrono_today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        // Midnight may pass between the two reads.
+        assert!(
+            today.to_string() <= chrono_today,
+            "{today} vs {chrono_today}"
+        );
+    }
 
     #[test]
     fn board_coord_round_trips_and_rejects_other_kinds() {

@@ -2761,12 +2761,12 @@ fn due_arg(description: &'static str) -> ToolArg {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     mod agent_toolset;
     mod attach;
     mod board;
     mod edits;
-    mod live;
+    pub(crate) mod live;
     mod review;
     mod search;
     mod structure;
