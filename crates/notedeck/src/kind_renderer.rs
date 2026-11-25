@@ -257,9 +257,9 @@ pub trait KindRenderer {
     }
 
     /// Where the entity `note` stands for sits in an outline, current as of
-    /// `txn`: the entity it is part of, and how far along its own parts are
-    /// (a card's parent card and its subissues). `None` when the kind has no
-    /// such structure; the default. Costs what [`title`](Self::title) costs,
+    /// `txn`: the entity it is part of, how far along its own parts are, and
+    /// the container it lives in (a card's parent card, its subissues, and its
+    /// board). `None` when the kind has no such structure; the default. Costs what [`title`](Self::title) costs,
     /// so a per-frame caller keeps the result the same way.
     fn outline(&self, ndb: &Ndb, txn: &Transaction, note: &Note) -> Option<Outline> {
         let _ = (ndb, txn, note);
@@ -292,6 +292,22 @@ pub struct Outline {
     pub parent: Option<String>,
     /// How many of the entity's own parts are done, or `None` when it has none.
     pub parts: Option<Progress>,
+    /// The container the entity lives in (a card's board), or `None` when it
+    /// is in none. A caller grouping entities groups by its
+    /// [`key`](OutlineGroup::key) without knowing what kind of container it is.
+    pub group: Option<OutlineGroup>,
+}
+
+/// The container an entity lives in (see [`Outline::group`]): for a headway
+/// card, the board it is on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutlineGroup {
+    /// Stable and opaque: what a caller groups, sorts ties and remembers a
+    /// collapsed group by. It holds while the container is renamed (a board's
+    /// id, not its title).
+    pub key: String,
+    /// What a header over the group shows (the board's title).
+    pub label: String,
 }
 
 /// `done` of `total` parts finished.

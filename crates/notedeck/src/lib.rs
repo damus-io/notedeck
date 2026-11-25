@@ -117,7 +117,7 @@ pub use jobs::{
 pub use jump::{JumpLocation, JumpTarget};
 pub use kind_renderer::{
     open_on_click, resolve_ref, InlineChrome, Interaction, KindRenderRequest, KindRenderResponse,
-    KindRenderer, KindRendererRegistry, Outline, Progress, RenderContext,
+    KindRenderer, KindRendererRegistry, Outline, OutlineGroup, Progress, RenderContext,
 };
 pub use media::{
     update_imeta_blurhashes, ImageMetadata, ImageType, MediaAction, ObfuscationType,

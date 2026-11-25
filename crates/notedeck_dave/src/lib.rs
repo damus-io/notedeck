@@ -703,10 +703,10 @@ You are an AI agent for the nostr protocol called Dave, created by Damus. nostr 
         }
     }
 
-    /// Toggle a board's collapse state in board grouping, persist it, and
-    /// re-arm auto-steal if needed.
-    fn toggle_board_collapse(&mut self, board: &str) {
-        self.collapse_state.toggle_board(board);
+    /// Toggle a card group's collapse state in group grouping, persist it,
+    /// and re-arm auto-steal if needed.
+    fn toggle_group_collapse(&mut self, group: &str) {
+        self.collapse_state.toggle_group(group);
         self.collapse_serializer
             .try_save(self.collapse_state.clone());
         if self.auto_steal.is_enabled() && !self.focus_queue.is_empty() {
@@ -714,10 +714,10 @@ You are an AI agent for the nostr protocol called Dave, created by Damus. nostr 
         }
     }
 
-    /// Toggle an epic's collapse state under `board` in board grouping,
-    /// persist it, and re-arm auto-steal if needed.
-    fn toggle_epic_collapse(&mut self, board: &str, epic: &str) {
-        self.collapse_state.toggle_epic(board, epic);
+    /// Toggle an epic's collapse state under the card group keyed `group` in
+    /// group grouping, persist it, and re-arm auto-steal if needed.
+    fn toggle_epic_collapse(&mut self, group: &str, epic: &str) {
+        self.collapse_state.toggle_epic(group, epic);
         self.collapse_serializer
             .try_save(self.collapse_state.clone());
         if self.auto_steal.is_enabled() && !self.focus_queue.is_empty() {

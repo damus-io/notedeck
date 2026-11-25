@@ -1652,10 +1652,11 @@ pub struct SessionManager {
     /// Cached agent grouping: host → project → cwd → sessions.
     /// Rebuilt via `rebuild_groups()` when sessions change.
     host_groups: Vec<HostGroup>,
-    /// Cached agent grouping by the headway board of each session's card,
-    /// for [`SessionGrouping::Board`](crate::collapse_state::SessionGrouping::Board).
+    /// Cached agent grouping by the group each session's card lives in (see
+    /// [`CardTitles::group`](crate::card_titles::CardTitles::group)), for
+    /// [`SessionGrouping::Group`](crate::collapse_state::SessionGrouping::Group).
     /// Rebuilt with `host_groups`.
-    board_groups: Vec<BoardGroup>,
+    outline_groups: Vec<OutlineGroupRows>,
     /// Whether host grouping cache must be rebuilt before reads.
     host_groups_dirty: bool,
     /// Cached chat session IDs in recency order.
@@ -1766,21 +1767,27 @@ impl CwdGroup {
     }
 }
 
-/// The sessions whose cards are on one headway board, for the list's
-/// [`SessionGrouping::Board`](crate::collapse_state::SessionGrouping::Board)
+/// The sessions whose cards live in one [`OutlineGroup`](notedeck::OutlineGroup)
+/// (a headway card's board), for the list's
+/// [`SessionGrouping::Group`](crate::collapse_state::SessionGrouping::Group)
 /// mode: first under the epics their cards are subissues of
 /// ([`epics`](Self::epics)), then the rest. Hosts and workspaces aren't
 /// levels here: a remote session names its host on its row
 /// ([`ListRow::elsewhere`]).
 #[derive(Clone)]
-pub struct BoardGroup {
-    /// The board's slug (`headway:<board>/…`), or empty for the sessions
-    /// with no card, which list last.
-    pub board: String,
-    /// The board's sessions whose cards are subissues of an epic, one group
+pub struct OutlineGroupRows {
+    /// The group's [`key`](notedeck::OutlineGroup::key), or empty for the
+    /// sessions whose card isn't looked up yet or lives in no group (or that
+    /// have no card), which list last. What a collapse is remembered by.
+    pub key: String,
+    /// The group's [`label`](notedeck::OutlineGroup::label) as of the last
+    /// regroup, empty for the ungrouped. A relabel regroups (see
+    /// [`SessionManager::lineage_changed`]), so this is never stale for long.
+    pub label: String,
+    /// The group's sessions whose cards are subissues of an epic, one group
     /// per epic, by its ref. Drawn before [`session_ids`](Self::session_ids).
     pub epics: Vec<EpicGroup>,
-    /// The board's sessions under no epic, in draw order, like
+    /// The group's sessions under no epic, in draw order, like
     /// [`CwdGroup::session_ids`].
     pub session_ids: Vec<SessionId>,
     /// Where each of [`session_ids`](Self::session_ids) is drawn, parallel to it.
@@ -1789,10 +1796,10 @@ pub struct BoardGroup {
     pub chains: Vec<ChainSpan>,
 }
 
-impl BoardGroup {
-    /// Whether this is the group of sessions with no card.
-    pub fn is_no_card(&self) -> bool {
-        self.board.is_empty()
+impl OutlineGroupRows {
+    /// Whether this is the group of sessions with no card or no group.
+    pub fn is_ungrouped(&self) -> bool {
+        self.key.is_empty()
     }
 
     /// Its rows under no epic, as the list draws them.
@@ -1804,7 +1811,7 @@ impl BoardGroup {
         }
     }
 
-    /// Every session listed under the board, in draw order: each epic's,
+    /// Every session listed under the group, in draw order: each epic's,
     /// then the rest.
     pub fn all_session_ids(&self) -> impl Iterator<Item = SessionId> + '_ {
         self.epics
@@ -1823,7 +1830,7 @@ impl BoardGroup {
     }
 }
 
-/// The sessions of a [`BoardGroup`] whose cards are subissues of one epic
+/// The sessions of a [`OutlineGroupRows`] whose cards are subissues of one epic
 /// card, and the sessions on the epic card itself.
 #[derive(Clone)]
 pub struct EpicGroup {
@@ -1869,7 +1876,7 @@ impl EpicGroup {
 }
 
 /// One group's rows, borrowed: what the list draws for a [`CwdGroup`] or a
-/// [`BoardGroup`], whichever grouping is on.
+/// [`OutlineGroupRows`], whichever grouping is on.
 #[derive(Clone, Copy)]
 pub struct RowRun<'a> {
     pub session_ids: &'a [SessionId],
@@ -1885,10 +1892,12 @@ impl<'a> RowRun<'a> {
     }
 }
 
-/// The board a session's card is on, as its slug.
-fn card_board<'a>(session: &'a ChatSession, titles: &CardTitles) -> Option<&'a str> {
-    let card = session.details.card_ref(titles)?;
-    Some(headway::wordid::parse_ref(card)?.board)
+/// The group a session's card lives in (its board), as last looked up.
+fn card_group<'a>(
+    session: &ChatSession,
+    titles: &'a CardTitles,
+) -> Option<&'a notedeck::OutlineGroup> {
+    titles.group(session.details.card_ref(titles)?)
 }
 
 /// Fallback project slug for a root that carries no persisted slug (old events /
@@ -2001,9 +2010,9 @@ fn expand_entry(
     });
 }
 
-/// Append `entry`'s sessions to a board's or an epic's rows. Workspaces
-/// aren't shown in board mode, so a row names only a remote session's host.
-fn expand_board_entry(
+/// Append `entry`'s sessions to a group's or an epic's rows. Workspaces
+/// aren't shown in group mode, so a row names only a remote session's host.
+fn expand_group_entry(
     into: RowsMut<'_>,
     entry: lineage::Entry,
     sessions: &HashMap<SessionId, ChatSession>,
@@ -2048,7 +2057,7 @@ fn anchor_sort_key<'a>(
     }
 }
 
-/// The epic an entry anchored at `anchor` lists under in board grouping: a
+/// The epic an entry anchored at `anchor` lists under in group grouping: a
 /// chain's epic, or the card its session's card is a subissue of.
 fn entry_epic<'a>(
     sessions: &'a HashMap<SessionId, ChatSession>,
@@ -2063,12 +2072,12 @@ fn entry_epic<'a>(
     titles.parent(card)
 }
 
-/// Split a board `group`'s sorted `anchors` into its epics' groups and the
+/// Split a `group`'s sorted `anchors` into its epics' groups and the
 /// rest. An entry goes under its epic (see [`entry_epic`]); one on the
 /// epic's own card, with no parent of its own, goes first under that epic
-/// when the board has it, so an epic's setup session sits with its work.
+/// when the group has it, so an epic's setup session sits with its work.
 fn split_by_epic(
-    group: &mut BoardGroup,
+    group: &mut OutlineGroupRows,
     anchors: &[SessionId],
     sessions: &HashMap<SessionId, ChatSession>,
     entries: &HashMap<SessionId, lineage::Entry>,
@@ -2112,7 +2121,7 @@ fn split_by_epic(
         let Some(epic) = group.epics.iter_mut().find(|g| g.epic == card) else {
             continue;
         };
-        expand_board_entry(epic.rows_mut(), entry.clone(), sessions);
+        expand_group_entry(epic.rows_mut(), entry.clone(), sessions);
     }
     for &anchor in anchors {
         let Some(entry) = entries.get(&anchor) else {
@@ -2120,29 +2129,31 @@ fn split_by_epic(
         };
         if let Some(epic) = epic_of(anchor) {
             if let Some(g) = group.epics.iter_mut().find(|g| g.epic == epic) {
-                expand_board_entry(g.rows_mut(), entry.clone(), sessions);
+                expand_group_entry(g.rows_mut(), entry.clone(), sessions);
             }
             continue;
         }
         let joined = on_epic(anchor).is_some_and(|card| group.epics.iter().any(|g| g.epic == card));
         if !joined {
-            expand_board_entry(group.rows_mut(), entry.clone(), sessions);
+            expand_group_entry(group.rows_mut(), entry.clone(), sessions);
         }
     }
 }
 
-/// Group the agent sessions anchoring `entries` by the board of the anchor's
-/// card: boards by slug, then the sessions with no card; inside a board,
+/// Group the agent sessions anchoring `entries` by the group the anchor's
+/// card lives in (see [`card_group`]): groups by label, then the sessions
+/// whose card has no group or isn't looked up yet, or that have no card;
+/// inside a group,
 /// under the epic their card is a subissue of (see [`split_by_epic`]), each
 /// level sorted like a workspace's sessions (see [`anchor_sort_key`]), each
 /// entry followed by what nests under it.
-fn board_groups(
+fn outline_groups(
     order: &[SessionId],
     sessions: &HashMap<SessionId, ChatSession>,
     entries: &HashMap<SessionId, lineage::Entry>,
     titles: &crate::card_titles::CardTitles,
-) -> Vec<BoardGroup> {
-    let mut groups: Vec<BoardGroup> = Vec::new();
+) -> Vec<OutlineGroupRows> {
+    let mut groups: Vec<OutlineGroupRows> = Vec::new();
     for &id in order {
         if !entries.contains_key(&id) {
             continue;
@@ -2150,11 +2161,13 @@ fn board_groups(
         let Some(session) = sessions.get(&id) else {
             continue;
         };
-        let board = card_board(session, titles).unwrap_or("");
-        match groups.iter_mut().find(|g| g.board == board) {
-            Some(group) => group.session_ids.push(id),
-            None => groups.push(BoardGroup {
-                board: board.to_owned(),
+        let group = card_group(session, titles);
+        let key = group.map_or("", |g| g.key.as_str());
+        match groups.iter_mut().find(|g| g.key == key) {
+            Some(rows) => rows.session_ids.push(id),
+            None => groups.push(OutlineGroupRows {
+                key: key.to_owned(),
+                label: group.map(|g| g.label.clone()).unwrap_or_default(),
                 epics: Vec::new(),
                 session_ids: vec![id],
                 rows: Vec::new(),
@@ -2162,11 +2175,12 @@ fn board_groups(
             }),
         }
     }
-    // Boards by slug, and the sessions with no card last.
+    // Groups by label (then key, for two of one name), and the ungrouped last.
     groups.sort_by(|a, b| {
-        a.is_no_card()
-            .cmp(&b.is_no_card())
-            .then_with(|| a.board.cmp(&b.board))
+        a.is_ungrouped()
+            .cmp(&b.is_ungrouped())
+            .then_with(|| a.label.cmp(&b.label))
+            .then_with(|| a.key.cmp(&b.key))
     });
     for group in &mut groups {
         let key = |anchor: &SessionId| anchor_sort_key(sessions, entries, titles, *anchor);
@@ -2194,7 +2208,7 @@ impl SessionManager {
             next_id: 1,
             pending_editor: None,
             host_groups: Vec::new(),
-            board_groups: Vec::new(),
+            outline_groups: Vec::new(),
             host_groups_dirty: false,
             chat_ids: Vec::new(),
             chat_ids_dirty: false,
@@ -2456,17 +2470,17 @@ impl SessionManager {
         &self.host_groups
     }
 
-    /// Get cached agent session groups by board: board → epic → sessions.
-    pub fn board_groups(&mut self) -> &[BoardGroup] {
+    /// Get cached agent session groups by card group: group → epic → sessions.
+    pub fn outline_groups(&mut self) -> &[OutlineGroupRows] {
         self.ensure_grouping_cache();
-        &self.board_groups
+        &self.outline_groups
     }
 
-    /// The board groups as of the last regroup, for a reader that can't
+    /// The card groups as of the last regroup, for a reader that can't
     /// borrow the manager mutably: call
     /// [`ensure_grouping_cache`](Self::ensure_grouping_cache) first.
-    pub fn board_groups_as_built(&self) -> &[BoardGroup] {
-        &self.board_groups
+    pub fn outline_groups_as_built(&self) -> &[OutlineGroupRows] {
+        &self.outline_groups
     }
 
     /// Collect unique remote hostnames from all sessions.
@@ -2490,7 +2504,7 @@ impl SessionManager {
     }
 
     /// Session IDs in visual/display order (host → project → cwd groups, or
-    /// boards in [`SessionGrouping::Board`](crate::collapse_state::SessionGrouping::Board),
+    /// card groups in [`SessionGrouping::Group`](crate::collapse_state::SessionGrouping::Group),
     /// then chats), filtered by collapse state. Sessions inside a collapsed host,
     /// project, or workspace folder are excluded — this must mirror what
     /// `session_list` renders so keyboard nav lands only on visible rows.
@@ -2500,17 +2514,17 @@ impl SessionManager {
     ) -> Vec<SessionId> {
         self.ensure_grouping_cache();
         let mut ids = Vec::new();
-        if collapse.grouping() == crate::collapse_state::SessionGrouping::Board {
-            for board in &self.board_groups {
-                if collapse.is_board_collapsed(&board.board) {
+        if collapse.grouping() == crate::collapse_state::SessionGrouping::Group {
+            for group in &self.outline_groups {
+                if collapse.is_group_collapsed(&group.key) {
                     continue;
                 }
-                for epic in &board.epics {
-                    if !collapse.is_epic_collapsed(&board.board, &epic.epic) {
+                for epic in &group.epics {
+                    if !collapse.is_epic_collapsed(&group.key, &epic.epic) {
                         ids.extend_from_slice(&epic.session_ids);
                     }
                 }
-                ids.extend_from_slice(&board.session_ids);
+                ids.extend_from_slice(&group.session_ids);
             }
             ids.extend_from_slice(&self.chat_ids);
             return ids;
@@ -2605,7 +2619,8 @@ impl SessionManager {
         self.lineage_edges = walked.edges;
         let mut entries: HashMap<SessionId, lineage::Entry> =
             walked.entries.into_iter().map(|e| (e.anchor, e)).collect();
-        self.board_groups = board_groups(&self.order, &self.sessions, &entries, &self.card_titles);
+        self.outline_groups =
+            outline_groups(&self.order, &self.sessions, &entries, &self.card_titles);
 
         for &id in &self.order {
             let Some(session) = self.sessions.get(&id) else {
@@ -2720,8 +2735,9 @@ impl SessionManager {
     }
 
     /// Regroup on the next read, because something lineage reads outside
-    /// the sessions changed: a card's parent, or a card or epic title or
-    /// progress a chain's header shows (see
+    /// the sessions changed: a card's parent or group (a card moved boards,
+    /// or its board was renamed), or a card or epic title or progress a
+    /// chain's or group's header shows (see
     /// [`CardTitles::store`](crate::card_titles::CardTitles::store)).
     pub fn lineage_changed(&mut self) {
         self.mark_grouping_cache_dirty();
@@ -5351,7 +5367,10 @@ mod tests {
             "headway:beta/crane-drift-oak",
             "headway:alpha/able-bench-coil",
         ] {
-            mgr.card_titles.store(card, CardLookup::card(card), 0.0);
+            let board = card["headway:".len()..].split('/').next().unwrap();
+            let label = if board == "alpha" { "Alpha" } else { "Beta" };
+            mgr.card_titles
+                .store(card, CardLookup::card(card).in_group(board, label), 0.0);
         }
         mgr.rebuild_groups();
         BoardFixture {
@@ -5363,15 +5382,17 @@ mod tests {
         }
     }
 
-    /// Board grouping lists boards by slug, then the sessions with no card;
-    /// a board's sessions sort by card, whatever host or cwd they run in,
-    /// and only a remote one names where it runs.
+    /// Group grouping lists the cards' groups by label, then the sessions
+    /// with no card; a group's sessions sort by card, whatever host or cwd
+    /// they run in, and only a remote one names where it runs.
     #[test]
-    fn board_groups_group_by_card_board_with_no_card_last() {
+    fn outline_groups_group_by_card_group_with_no_card_last() {
         let mut f = board_fixture();
-        let groups = f.mgr.board_groups();
-        let boards: Vec<&str> = groups.iter().map(|g| g.board.as_str()).collect();
-        assert_eq!(boards, ["alpha", "beta", ""]);
+        let groups = f.mgr.outline_groups();
+        let keys: Vec<&str> = groups.iter().map(|g| g.key.as_str()).collect();
+        assert_eq!(keys, ["alpha", "beta", ""]);
+        let labels: Vec<&str> = groups.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(labels, ["Alpha", "Beta", ""]);
         assert_eq!(groups[0].session_ids, f.alpha);
         assert_eq!(groups[1].session_ids, [f.beta]);
         assert_eq!(groups[2].session_ids, [f.no_card]);
@@ -5388,16 +5409,16 @@ mod tests {
         let mut collapse = CollapseState::new();
         let folder = f.mgr.visual_order(&collapse);
 
-        collapse.set_grouping(SessionGrouping::Board);
+        collapse.set_grouping(SessionGrouping::Group);
         let [early, late] = f.alpha;
         assert_eq!(
             f.mgr.visual_order(&collapse),
             [early, late, f.beta, f.no_card, f.chat]
         );
 
-        collapse.toggle_board("alpha");
+        collapse.toggle_group("alpha");
         assert_eq!(f.mgr.visual_order(&collapse), [f.beta, f.no_card, f.chat]);
-        collapse.toggle_board("");
+        collapse.toggle_group("");
         assert_eq!(f.mgr.visual_order(&collapse), [f.beta, f.chat]);
 
         collapse.set_grouping(SessionGrouping::Folder);
@@ -5407,7 +5428,7 @@ mod tests {
     /// A child session with no card of its own still nests under the session
     /// that spawned it, on that session's board, not under "No card".
     #[test]
-    fn board_groups_keep_a_child_under_its_parent() {
+    fn outline_groups_keep_a_child_under_its_parent() {
         use agentium_core::session_events::SessionRelation;
         use agentium_core::wordid::session_ref;
         let mut f = board_fixture();
@@ -5428,7 +5449,7 @@ mod tests {
         s.details.relation = SessionRelation::Child;
         f.mgr.rebuild_groups();
 
-        let groups = f.mgr.board_groups();
+        let groups = f.mgr.outline_groups();
         let alpha = &groups[0];
         let at = alpha.session_ids.iter().position(|&id| id == child);
         assert_eq!(at, Some(2), "the child follows its parent");
@@ -5439,15 +5460,17 @@ mod tests {
     /// The epic [`epic_fixture`]'s subissue cards are under.
     const ALPHA_EPIC: &str = "headway:alpha/epic-oval-tide";
 
-    /// Record that `card` is a subissue of `parent`, as a card lookup would.
+    /// Record that `card` is a subissue of `parent` on board `alpha`, as a
+    /// card lookup would.
     fn store_parent(mgr: &mut SessionManager, card: &str, parent: &str) {
         let lookup = crate::card_titles::CardLookup {
             outline: Some(notedeck::Outline {
                 parent: Some(parent.to_owned()),
-                parts: None,
+                ..Default::default()
             }),
             ..Default::default()
-        };
+        }
+        .in_group("alpha", "Alpha");
         mgr.card_titles.store(card, lookup, 0.0);
     }
 
@@ -5474,7 +5497,7 @@ mod tests {
         let sub_a = add(&mut mgr, "headway:alpha/sub-ant-card");
         mgr.card_titles.store(
             "headway:alpha/able-loose-card",
-            CardLookup::card("Loose"),
+            CardLookup::card("Loose").in_group("alpha", "Alpha"),
             0.0,
         );
         store_parent(&mut mgr, "headway:alpha/sub-ant-card", ALPHA_EPIC);
@@ -5482,11 +5505,12 @@ mod tests {
         let epic = crate::card_titles::CardLookup {
             title: Some("Alpha epic".to_owned()),
             outline: Some(notedeck::Outline {
-                parent: None,
                 parts: Some(notedeck::Progress { done: 1, total: 3 }),
+                ..Default::default()
             }),
             ..Default::default()
-        };
+        }
+        .in_group("alpha", "Alpha");
         mgr.card_titles.store(ALPHA_EPIC, epic, 0.0);
         mgr.rebuild_groups();
         EpicFixture {
@@ -5501,12 +5525,12 @@ mod tests {
     /// epic, headed by its title and progress, with the session on the epic
     /// card itself first; a card with no parent follows the epics.
     #[test]
-    fn board_groups_group_a_boards_sessions_by_epic() {
+    fn outline_groups_group_a_groups_sessions_by_epic() {
         let mut f = epic_fixture();
-        let groups = f.mgr.board_groups();
+        let groups = f.mgr.outline_groups();
         assert_eq!(groups.len(), 1);
         let alpha = &groups[0];
-        assert_eq!(alpha.board, "alpha");
+        assert_eq!(alpha.key, "alpha");
         assert_eq!(alpha.epics.len(), 1);
         let epic = &alpha.epics[0];
         assert_eq!(epic.epic, ALPHA_EPIC);
@@ -5528,7 +5552,7 @@ mod tests {
         let mut f = epic_fixture();
         let [sub_a, sub_b] = f.subs;
         let mut collapse = CollapseState::new();
-        collapse.set_grouping(SessionGrouping::Board);
+        collapse.set_grouping(SessionGrouping::Group);
         assert_eq!(
             f.mgr.visual_order(&collapse),
             [f.setup, sub_a, sub_b, f.loose]
@@ -5570,7 +5594,7 @@ mod tests {
         s.details.relation = SessionRelation::Successor;
         f.mgr.rebuild_groups();
 
-        let groups = f.mgr.board_groups();
+        let groups = f.mgr.outline_groups();
         let alpha = &groups[0];
         assert_eq!(alpha.epics.len(), 1, "the chain joins the epic's group");
         let epic = &alpha.epics[0];
@@ -5593,9 +5617,63 @@ mod tests {
         };
         assert!(f.mgr.card_titles.store(ALPHA_EPIC, renamed, 1.0));
         f.mgr.lineage_changed();
-        let epic = &f.mgr.board_groups()[0].epics[0];
+        let epic = &f.mgr.outline_groups()[0].epics[0];
         assert_eq!(epic.label(), "Alpha, renamed");
         assert_eq!(epic.progress, None);
+    }
+
+    /// A group renamed (a board's title edited) heads its sessions with the
+    /// new label, and a card that moved to another group (another board)
+    /// lists under that one, once the lookup that saw it regroups the list.
+    #[test]
+    fn a_group_relabel_or_move_regroups() {
+        let mut f = board_fixture();
+        let [early, late] = f.alpha;
+        let card = "headway:alpha/able-bench-coil";
+        for on_alpha in [card, "headway:alpha/jade-knot-lark"] {
+            let relabelled = CardLookup::card(on_alpha).in_group("alpha", "Alpha, renamed");
+            assert!(f.mgr.card_titles.store(on_alpha, relabelled, 1.0));
+        }
+        f.mgr.lineage_changed();
+        assert_eq!(f.mgr.outline_groups()[0].label, "Alpha, renamed");
+
+        let moved = CardLookup::card(card).in_group("beta", "Beta");
+        assert!(f.mgr.card_titles.store(card, moved, 2.0));
+        f.mgr.lineage_changed();
+        let groups = f.mgr.outline_groups();
+        assert_eq!(groups[0].key, "alpha");
+        assert_eq!(groups[0].session_ids, [late]);
+        assert_eq!(groups[1].key, "beta");
+        assert!(groups[1].session_ids.contains(&early));
+    }
+
+    /// Groups list by label, not key: a board titled to sort first lists
+    /// first whatever its slug.
+    #[test]
+    fn outline_groups_sort_by_label() {
+        let mut f = board_fixture();
+        for card in [
+            "headway:beta/crane-drift-oak",
+            "headway:alpha/jade-knot-lark",
+            "headway:alpha/able-bench-coil",
+        ] {
+            let (key, label) = if card.contains("beta") {
+                ("beta", "Aardvark")
+            } else {
+                ("alpha", "Zebra")
+            };
+            f.mgr
+                .card_titles
+                .store(card, CardLookup::card(card).in_group(key, label), 1.0);
+        }
+        f.mgr.lineage_changed();
+        let keys: Vec<&str> = f
+            .mgr
+            .outline_groups()
+            .iter()
+            .map(|g| g.key.as_str())
+            .collect();
+        assert_eq!(keys, ["beta", "alpha", ""]);
     }
 
     #[test]

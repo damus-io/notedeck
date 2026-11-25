@@ -395,11 +395,11 @@ impl Dave {
                 SessionListAction::ToggleCwdCollapse(hostname, cwd) => {
                     self.toggle_cwd_collapse(&hostname, &cwd);
                 }
-                SessionListAction::ToggleBoardCollapse(board) => {
-                    self.toggle_board_collapse(&board);
+                SessionListAction::ToggleGroupCollapse(group) => {
+                    self.toggle_group_collapse(&group);
                 }
-                SessionListAction::ToggleEpicCollapse { board, epic } => {
-                    self.toggle_epic_collapse(&board, &epic);
+                SessionListAction::ToggleEpicCollapse { group, epic } => {
+                    self.toggle_epic_collapse(&group, &epic);
                 }
                 SessionListAction::SetGrouping(grouping) => {
                     self.set_session_grouping(grouping);
@@ -507,11 +507,11 @@ impl Dave {
                 SessionListAction::ToggleCwdCollapse(hostname, cwd) => {
                     self.toggle_cwd_collapse(&hostname, &cwd);
                 }
-                SessionListAction::ToggleBoardCollapse(board) => {
-                    self.toggle_board_collapse(&board);
+                SessionListAction::ToggleGroupCollapse(group) => {
+                    self.toggle_group_collapse(&group);
                 }
-                SessionListAction::ToggleEpicCollapse { board, epic } => {
-                    self.toggle_epic_collapse(&board, &epic);
+                SessionListAction::ToggleEpicCollapse { group, epic } => {
+                    self.toggle_epic_collapse(&group, &epic);
                 }
                 SessionListAction::SetGrouping(grouping) => {
                     self.set_session_grouping(grouping);

@@ -8,13 +8,15 @@ pub enum SessionGrouping {
     /// Host → project → workspace (cwd): where each session runs.
     #[default]
     Folder,
-    /// The headway board each session's card is on, then the sessions with
-    /// no card.
-    Board,
+    /// The group each session's card lives in (a headway card's board, see
+    /// [`notedeck::Outline::group`]), then the sessions with no card or no
+    /// group. Saved as `Board` before it was generic, which still loads.
+    #[serde(alias = "Board")]
+    Group,
 }
 
 /// The session list's per-device view state: how it groups sessions, and
-/// which host, project, cwd and board groups are collapsed.
+/// which host, project, cwd, card group and epic sections are collapsed.
 ///
 /// Used by navigation (Ctrl+J/K, Ctrl+1-9, Ctrl+N/P) to skip sessions
 /// hidden inside collapsed folders.
@@ -29,13 +31,15 @@ pub struct CollapseState {
     projects: HashSet<String>,
     /// Collapsed workspaces, stored as "hostname\0raw_cwd" (see [`scoped_key`]).
     cwds: HashSet<String>,
-    /// Collapsed boards in [`SessionGrouping::Board`], by slug; the empty
-    /// slug is the "No card" group.
-    #[serde(default)]
-    boards: HashSet<String>,
-    /// Collapsed epics in [`SessionGrouping::Board`]: epic card refs, by
-    /// the slug of the board they're listed under, so one epic listed under
-    /// two boards folds in each separately. Nested rather than a joined key
+    /// Collapsed groups in [`SessionGrouping::Group`], by
+    /// [`OutlineGroup::key`](notedeck::OutlineGroup::key); the empty key is
+    /// the "No card" group. Saved as `boards` (keyed by board slug, which is
+    /// a board's group key) before it was generic, which still loads.
+    #[serde(default, alias = "boards")]
+    groups: HashSet<String>,
+    /// Collapsed epics in [`SessionGrouping::Group`]: epic card refs, by
+    /// the key of the group they're listed under, so one epic listed under
+    /// two groups folds in each separately. Nested rather than a joined key
     /// so a lookup allocates nothing.
     #[serde(default)]
     epics: HashMap<String, HashSet<String>>,
@@ -83,31 +87,33 @@ impl CollapseState {
         self.grouping = grouping;
     }
 
-    /// Collapse or expand the board `board` (a slug, or empty for "No card").
-    pub fn toggle_board(&mut self, board: &str) {
-        if !self.boards.remove(board) {
-            self.boards.insert(board.to_string());
+    /// Collapse or expand the group keyed `group` (an
+    /// [`OutlineGroup::key`](notedeck::OutlineGroup::key), or empty for
+    /// "No card").
+    pub fn toggle_group(&mut self, group: &str) {
+        if !self.groups.remove(group) {
+            self.groups.insert(group.to_string());
         }
     }
 
-    pub fn is_board_collapsed(&self, board: &str) -> bool {
-        self.boards.contains(board)
+    pub fn is_group_collapsed(&self, group: &str) -> bool {
+        self.groups.contains(group)
     }
 
     /// Collapse or expand the epic `epic` (a card ref) listed under the
-    /// board `board`.
-    pub fn toggle_epic(&mut self, board: &str, epic: &str) {
-        let epics = self.epics.entry(board.to_string()).or_default();
+    /// group keyed `group`.
+    pub fn toggle_epic(&mut self, group: &str, epic: &str) {
+        let epics = self.epics.entry(group.to_string()).or_default();
         if !epics.remove(epic) {
             epics.insert(epic.to_string());
         }
         if epics.is_empty() {
-            self.epics.remove(board);
+            self.epics.remove(group);
         }
     }
 
-    pub fn is_epic_collapsed(&self, board: &str, epic: &str) -> bool {
-        self.epics.get(board).is_some_and(|e| e.contains(epic))
+    pub fn is_epic_collapsed(&self, group: &str, epic: &str) -> bool {
+        self.epics.get(group).is_some_and(|e| e.contains(epic))
     }
 
     pub fn is_host_collapsed(&self, hostname: &str) -> bool {
@@ -190,29 +196,47 @@ mod tests {
     }
 
     #[test]
-    fn grouping_and_boards_roundtrip_and_default_for_old_state() {
+    fn grouping_and_groups_roundtrip_and_default_for_old_state() {
         let mut collapse = CollapseState::new();
         assert_eq!(collapse.grouping(), SessionGrouping::Folder);
-        collapse.set_grouping(SessionGrouping::Board);
-        collapse.toggle_board("dave");
+        collapse.set_grouping(SessionGrouping::Group);
+        collapse.toggle_group("dave");
 
         let json = serde_json::to_string(&collapse).expect("serialize");
         let restored: CollapseState = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(restored.grouping(), SessionGrouping::Board);
-        assert!(restored.is_board_collapsed("dave"));
-        assert!(!restored.is_board_collapsed(""));
+        assert_eq!(restored.grouping(), SessionGrouping::Group);
+        assert!(restored.is_group_collapsed("dave"));
+        assert!(!restored.is_group_collapsed(""));
 
         // State saved before board grouping has neither field.
         let mut value = serde_json::to_value(&collapse).expect("serialize to value");
         let fields = value.as_object_mut().expect("state is an object");
         fields.remove("grouping");
-        fields.remove("boards");
+        fields.remove("groups");
         let legacy: CollapseState = serde_json::from_value(value).expect("legacy state loads");
         assert_eq!(legacy.grouping(), SessionGrouping::Folder);
-        assert!(!legacy.is_board_collapsed("dave"));
+        assert!(!legacy.is_group_collapsed("dave"));
     }
 
-    /// An epic folds under one board only, survives a save, and state saved
+    /// State saved while the grouping was called `Board`, with its collapsed
+    /// boards under `boards`, loads as group grouping with those groups
+    /// collapsed: a board's slug is its group key.
+    #[test]
+    fn state_saved_as_board_grouping_loads_as_group_grouping() {
+        let saved = r#"{"grouping":"Board","hosts":[],"cwds":[],"boards":["dave",""],"epics":{"dave":["headway:dave/subway-unusual-any"]}}"#;
+        let restored: CollapseState = serde_json::from_str(saved).expect("board-era state loads");
+        assert_eq!(restored.grouping(), SessionGrouping::Group);
+        assert!(restored.is_group_collapsed("dave"));
+        assert!(restored.is_group_collapsed(""));
+        assert!(!restored.is_group_collapsed("ux"));
+        assert!(restored.is_epic_collapsed("dave", "headway:dave/subway-unusual-any"));
+
+        let json = serde_json::to_string(&restored).expect("serialize");
+        assert!(json.contains(r#""grouping":"Group""#), "{json}");
+        assert!(json.contains(r#""groups":"#), "{json}");
+    }
+
+    /// An epic folds under one group only, survives a save, and state saved
     /// before epics loads with none folded.
     #[test]
     fn epics_fold_per_board_and_roundtrip() {

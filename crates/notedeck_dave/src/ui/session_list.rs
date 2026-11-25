@@ -30,12 +30,14 @@ pub enum SessionListAction {
     ToggleHostCollapse(String),
     ToggleProjectCollapse(String, PathBuf),
     ToggleCwdCollapse(String, PathBuf),
-    /// Collapse or expand a board's group (its slug; empty for "No card").
-    ToggleBoardCollapse(String),
-    /// Collapse or expand an epic's group under a board in board grouping.
+    /// Collapse or expand a card group (its
+    /// [`key`](notedeck::OutlineGroup::key); empty for "No card").
+    ToggleGroupCollapse(String),
+    /// Collapse or expand an epic's section under a card group in group
+    /// grouping.
     ToggleEpicCollapse {
-        /// The slug of the board it's listed under.
-        board: String,
+        /// The key of the group it's listed under.
+        group: String,
         /// The epic card's ref.
         epic: String,
     },
@@ -231,7 +233,7 @@ impl<'a, 'n> SessionListUi<'a, 'n> {
                     }
                 }
             }
-            SessionGrouping::Board => {
+            SessionGrouping::Group => {
                 self.session_manager.ensure_grouping_cache();
                 let list_ui = &*self;
                 let mut walk = RowWalk {
@@ -239,8 +241,8 @@ impl<'a, 'n> SessionListUi<'a, 'n> {
                     active_id,
                     cycle,
                 };
-                for board in list_ui.session_manager.board_groups_as_built() {
-                    if let Some(a) = board_section_ui(ui, list_ui, board, &mut walk) {
+                for group in list_ui.session_manager.outline_groups_as_built() {
+                    if let Some(a) = group_section_ui(ui, list_ui, group, &mut walk) {
                         action = Some(a);
                     }
                 }
@@ -731,7 +733,7 @@ fn grouping_toggle(ui: &mut egui::Ui, current: SessionGrouping) -> Option<Sessio
         ui,
         HeaderIcon::Board,
         GROUP_BY_BOARD_LABEL,
-        current == SessionGrouping::Board,
+        current == SessionGrouping::Group,
     );
     let folder = grouping_button(
         ui,
@@ -741,7 +743,7 @@ fn grouping_toggle(ui: &mut egui::Ui, current: SessionGrouping) -> Option<Sessio
     );
     ui.spacing_mut().item_spacing.x = spacing;
     let picked = if board.clicked() {
-        SessionGrouping::Board
+        SessionGrouping::Group
     } else if folder.clicked() {
         SessionGrouping::Folder
     } else {
@@ -1657,31 +1659,32 @@ fn project_section_ui(
     action
 }
 
-/// The header text of the board group for sessions with no card.
+/// The header text of the group for sessions with no card, or whose card
+/// lives in no group.
 const NO_CARD_LABEL: &str = "No card";
 
-/// Render one board's collapsible section in board grouping: the board's
-/// slug (or [`NO_CARD_LABEL`]) as its header, then its sessions' rows as a
-/// workspace draws them (see [`workspace_rows_ui`]). Open/closed comes from
+/// Render one card group's collapsible section in group grouping: the
+/// group's label, such as a headway board's title (or [`NO_CARD_LABEL`]), as
+/// its header, then its sessions' rows as a workspace draws them (see [`workspace_rows_ui`]). Open/closed comes from
 /// the external `CollapseState`, as for the host and project sections.
-fn board_section_ui(
+fn group_section_ui(
     ui: &mut egui::Ui,
     list_ui: &SessionListUi<'_, '_>,
-    board: &crate::session::BoardGroup,
+    group: &crate::session::OutlineGroupRows,
     walk: &mut RowWalk<'_>,
 ) -> Option<SessionListAction> {
     let mut action = None;
-    let collapsed = list_ui.collapse_state.is_board_collapsed(&board.board);
-    let board_id = ui.make_persistent_id(("dave_board_collapse", board.board.as_str()));
-    let mut board_state =
-        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), board_id, true);
-    board_state.set_open(!collapsed);
-    let openness = board_state.openness(ui.ctx());
+    let collapsed = list_ui.collapse_state.is_group_collapsed(&group.key);
+    let group_id = ui.make_persistent_id(("dave_group_collapse", group.key.as_str()));
+    let mut group_state =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), group_id, true);
+    group_state.set_open(!collapsed);
+    let openness = group_state.openness(ui.ctx());
 
-    let text = if board.is_no_card() {
+    let text = if group.is_ungrouped() {
         NO_CARD_LABEL
     } else {
-        board.board.as_str()
+        group.label.as_str()
     };
     let header = collapsible_header_ui(
         ui,
@@ -1698,44 +1701,44 @@ fn board_section_ui(
         openness,
     );
 
-    board_state.show_body_unindented(ui, |ui| {
+    group_state.show_body_unindented(ui, |ui| {
         ui.add_space(2.0);
-        for epic in &board.epics {
-            if let Some(a) = epic_section_ui(ui, list_ui, &board.board, epic, walk) {
+        for epic in &group.epics {
+            if let Some(a) = epic_section_ui(ui, list_ui, &group.key, epic, walk) {
                 action = Some(a);
             }
         }
-        if let Some(a) = workspace_rows_ui(ui, list_ui, board.row_run(), walk) {
+        if let Some(a) = workspace_rows_ui(ui, list_ui, group.row_run(), walk) {
             action = Some(a);
         }
     });
-    board_state.store(ui.ctx());
+    group_state.store(ui.ctx());
 
     // The whole row toggles collapse; the label sits on top and captures clicks
     // over its own rect, so check both.
     if header.clicked() {
-        action = Some(SessionListAction::ToggleBoardCollapse(board.board.clone()));
+        action = Some(SessionListAction::ToggleGroupCollapse(group.key.clone()));
     }
 
     ui.add_space(4.0);
     action
 }
 
-/// Render one epic's collapsible section inside a board's: the epic's
+/// Render one epic's collapsible section inside a card group's: the epic's
 /// title (its ref until that's looked up) and subissue progress as its
 /// header, then its sessions' rows indented under it (see
 /// [`workspace_rows_ui`]). Open/closed comes from the external
-/// `CollapseState`, scoped by `board`.
+/// `CollapseState`, scoped by `group` (the group's key).
 fn epic_section_ui(
     ui: &mut egui::Ui,
     list_ui: &SessionListUi<'_, '_>,
-    board: &str,
+    group: &str,
     epic: &crate::session::EpicGroup,
     walk: &mut RowWalk<'_>,
 ) -> Option<SessionListAction> {
     let mut action = None;
-    let collapsed = list_ui.collapse_state.is_epic_collapsed(board, &epic.epic);
-    let epic_id = ui.make_persistent_id(("dave_epic_collapse", board, epic.epic.as_str()));
+    let collapsed = list_ui.collapse_state.is_epic_collapsed(group, &epic.epic);
+    let epic_id = ui.make_persistent_id(("dave_epic_collapse", group, epic.epic.as_str()));
     let mut epic_state =
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), epic_id, true);
     epic_state.set_open(!collapsed);
@@ -1778,7 +1781,7 @@ fn epic_section_ui(
 
     if header.clicked() {
         action = Some(SessionListAction::ToggleEpicCollapse {
-            board: board.to_owned(),
+            group: group.to_owned(),
             epic: epic.epic.clone(),
         });
     }
@@ -1787,7 +1790,7 @@ fn epic_section_ui(
     action
 }
 
-/// How far an epic's header and rows sit in from its board's.
+/// How far an epic's header and rows sit in from its group's.
 const EPIC_INDENT: i8 = 8;
 
 /// Which glyph a collapsible section header paints at its left edge.
@@ -2269,7 +2272,7 @@ struct RowWalk<'v> {
 /// Left indent of each lineage level of a nested child row.
 const NEST_INDENT: f32 = 14.0;
 
-/// Draw a group's rows (a workspace's, or a board's in board grouping) in
+/// Draw a group's rows (a workspace's, or a card group's in group grouping) in
 /// [`RowRun::session_ids`] order, which `visual_order` and Ctrl+J / K walk,
 /// so the drawn order and the keyboard's cannot disagree: a successor chain
 /// as its block (see [`chain_ui`]), any other session as its own row,
@@ -2720,34 +2723,41 @@ mod tests {
             AgentStatus::Done,
             30,
         );
-        // The two notedeck cards are top-level cards.
+        // The two notedeck cards are top-level cards on the dave board.
         for card in ["headway:dave/gale-hush-iris", "headway:dave/dune-ember-fig"] {
-            sm.card_titles
-                .store(card, crate::card_titles::CardLookup::card(card), 0.0);
+            let lookup = crate::card_titles::CardLookup::card(card).in_group("dave", DAVE_BOARD);
+            sm.card_titles.store(card, lookup, 0.0);
         }
-        // The two crownfolk cards are subissues of one epic.
+        // The two crownfolk cards are subissues of one epic on the game board.
         for card in [CARDS[0].0, CARDS[1].0] {
             let lookup = crate::card_titles::CardLookup {
                 outline: Some(notedeck::Outline {
                     parent: Some(BOARD_EPIC.to_owned()),
-                    parts: None,
+                    ..Default::default()
                 }),
                 ..Default::default()
-            };
+            }
+            .in_group("game", GAME_BOARD);
             sm.card_titles.store(card, lookup, 0.0);
         }
         let epic = crate::card_titles::CardLookup {
             title: Some(BOARD_EPIC_TITLE.to_owned()),
             outline: Some(notedeck::Outline {
-                parent: None,
                 parts: Some(notedeck::Progress { done: 1, total: 4 }),
+                ..Default::default()
             }),
             ..Default::default()
-        };
+        }
+        .in_group("game", GAME_BOARD);
         sm.card_titles.store(BOARD_EPIC, epic, 0.0);
         sm.rebuild_groups();
         sm
     }
+
+    /// The title of the board [`board_sessions`]' notedeck cards are on, slug `dave`.
+    const DAVE_BOARD: &str = "Dave agent";
+    /// The title of the board its crownfolk cards are on, slug `game`.
+    const GAME_BOARD: &str = "Crownfolk";
 
     /// The epic [`board_sessions`]' crownfolk cards are subissues of.
     const BOARD_EPIC: &str = "headway:game/sable-crown-town";
@@ -2781,22 +2791,22 @@ mod tests {
             .state_mut()
             .ui
             .collapse_state
-            .set_grouping(SessionGrouping::Board);
+            .set_grouping(SessionGrouping::Group);
         harness.run();
         harness.get_by_label(BOARD_EPIC_TITLE).click();
         harness.run();
-        let Some(SessionListAction::ToggleEpicCollapse { board, epic }) =
+        let Some(SessionListAction::ToggleEpicCollapse { group, epic }) =
             harness.state_mut().action.take()
         else {
             panic!("the epic header asks to fold the epic");
         };
-        assert_eq!(board, "game");
+        assert_eq!(group, "game", "scoped by the group's key, not its label");
         assert_eq!(epic, BOARD_EPIC);
     }
 
-    /// Clicking the header's board button asks for board grouping, and with
-    /// it on, the list draws a header per board and one for no card; the
-    /// folder button asks to go back.
+    /// Clicking the header's board button asks for group grouping, and with
+    /// it on, the list draws a header per board, by its title, and one for no
+    /// card; the folder button asks to go back.
     #[test]
     fn the_grouping_toggle_switches_to_board_headers() {
         let mut harness = Harness::new_ui_state(
@@ -2821,19 +2831,22 @@ mod tests {
         );
 
         harness.run();
-        assert!(harness.query_by_label("game").is_none(), "folder grouping");
+        assert!(
+            harness.query_by_label(GAME_BOARD).is_none(),
+            "folder grouping"
+        );
         harness.get_by_label(GROUP_BY_BOARD_LABEL).click();
         harness.run();
         let Some(SessionListAction::SetGrouping(grouping)) = harness.state_mut().action.take()
         else {
             panic!("the board button sets the grouping");
         };
-        assert_eq!(grouping, SessionGrouping::Board);
+        assert_eq!(grouping, SessionGrouping::Group);
 
         // The app applies the action to its collapse state.
         harness.state_mut().ui.collapse_state.set_grouping(grouping);
         harness.run();
-        for header in ["dave", "game", NO_CARD_LABEL] {
+        for header in [DAVE_BOARD, GAME_BOARD, NO_CARD_LABEL] {
             assert!(
                 harness.query_by_label(header).is_some(),
                 "{header} header drawn"
@@ -2848,7 +2861,7 @@ mod tests {
         ));
     }
 
-    /// The list in board grouping: a header per board by slug, an epic's
+    /// The list in group grouping: a header per board by title, an epic's
     /// header with its progress over its subissues' sessions, then the
     /// sessions with no card.
     #[test]
@@ -2862,7 +2875,7 @@ mod tests {
                     |ui, sm: &mut SessionManager| {
                         let focus_queue = FocusQueue::new();
                         let mut collapse_state = CollapseState::new();
-                        collapse_state.set_grouping(SessionGrouping::Board);
+                        collapse_state.set_grouping(SessionGrouping::Group);
                         SessionListUi::new(sm, &focus_queue, &collapse_state, false).ui(ui);
                     },
                     board_sessions(),
@@ -3593,7 +3606,7 @@ mod tests {
                 title: Some(title.to_owned()),
                 outline: Some(notedeck::Outline {
                     parent: Some(EPIC.to_owned()),
-                    parts: None,
+                    ..Default::default()
                 }),
                 ..Default::default()
             };

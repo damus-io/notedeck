@@ -13,8 +13,9 @@
 //! is looked up again every [`UNVERSIONED_REFRESH_SECS`] instead.
 //!
 //! Each lookup also keeps the card's [`Outline`]: its parent card, which
-//! groups a successor chain under its epic. Having an outline is also what
-//! makes a ref a card at all (see [`CardTitles::is_card`]): Dave knows no
+//! groups a successor chain under its epic, and the group it lives in (its
+//! board), which the list's group grouping lists it under. Having an outline
+//! is also what makes a ref a card at all (see [`CardTitles::is_card`]): Dave knows no
 //! card scheme, so a session titled by any reference is looked up here, and
 //! only one whose kind renderer places it in an outline is treated as a card.
 //!
@@ -24,7 +25,9 @@
 use std::collections::HashMap;
 
 use nostrdb::NoteKey;
-use notedeck::{AppRegistries, Outline, ReferenceLookup, ReferenceResolveCtx, ReferenceRevision};
+use notedeck::{
+    AppRegistries, Outline, OutlineGroup, ReferenceLookup, ReferenceResolveCtx, ReferenceRevision,
+};
 
 /// How long a lookup of a ref nothing versions is kept before it is looked
 /// up again. Such a ref's parser or renderer can't say when its answer
@@ -139,6 +142,11 @@ impl CardTitles {
             .as_deref()
     }
 
+    /// The group `card_ref`'s card lives in (its board), as last looked up.
+    pub fn group(&self, card_ref: &str) -> Option<&OutlineGroup> {
+        self.by_ref.get(card_ref)?.outline.as_ref()?.group.as_ref()
+    }
+
     /// How many of `card_ref`'s card's own subissues are done, as last
     /// looked up, when it has any.
     pub fn parts(&self, card_ref: &str) -> Option<notedeck::Progress> {
@@ -147,7 +155,8 @@ impl CardTitles {
 
     /// Record a lookup of `card_ref` made at `now`. Returns whether it found
     /// a title or outline other than what was kept, so the caller regroups: a
-    /// card's parent links successor chains (see
+    /// card's parent links successor chains, and its group (a card moved
+    /// boards, or its board was renamed) is what it is listed under (see
     /// [`SessionManager::lineage_changed`](crate::session::SessionManager::lineage_changed)).
     /// A lookup that only moved the revision changed nothing shown.
     pub fn store(&mut self, card_ref: &str, lookup: CardLookup, now: f64) -> bool {
@@ -228,6 +237,19 @@ impl CardLookup {
             outline: Some(Outline::default()),
             ..CardLookup::titled(title)
         }
+    }
+
+    /// This lookup with its card placed in the group keyed `key`, labelled
+    /// `label` (a headway card on a board), as a renderer's outline would
+    /// place it; gives it a top-level outline if it had none.
+    #[cfg(test)]
+    pub fn in_group(mut self, key: &str, label: &str) -> Self {
+        let outline = self.outline.get_or_insert_with(Outline::default);
+        outline.group = Some(OutlineGroup {
+            key: key.to_owned(),
+            label: label.to_owned(),
+        });
+        self
     }
 
     /// A lookup that found `title` and nothing else, and that nothing
@@ -360,7 +382,7 @@ mod tests {
             title: Some("UT5".into()),
             outline: Some(Outline {
                 parent: parent.map(str::to_owned),
-                parts: None,
+                ..Outline::default()
             }),
             ..CardLookup::default()
         };
@@ -385,5 +407,31 @@ mod tests {
             "lost its outline"
         );
         assert_eq!(titles.parent(r), None);
+    }
+
+    /// A card moved to another group, or its group renamed, is a change the
+    /// caller regroups for; the group reads back as last stored.
+    #[test]
+    fn a_store_says_when_a_cards_group_changed() {
+        let mut titles = CardTitles::default();
+        let r = "headway:dave/tone-grief-hour";
+        let on = |key: &str, label: &str| CardLookup {
+            outline: Some(Outline {
+                group: Some(OutlineGroup {
+                    key: key.to_owned(),
+                    label: label.to_owned(),
+                }),
+                ..Outline::default()
+            }),
+            ..CardLookup::card("UT5")
+        };
+        titles.store(r, on("dave", "Dave"), 0.0);
+        assert_eq!(titles.group(r).map(|g| g.label.as_str()), Some("Dave"));
+        assert!(!titles.store(r, on("dave", "Dave"), 1.0), "same group");
+        assert!(titles.store(r, on("dave", "Agent"), 2.0), "renamed");
+        assert!(titles.store(r, on("ux", "UX"), 3.0), "moved boards");
+        assert_eq!(titles.group(r).map(|g| g.key.as_str()), Some("ux"));
+        titles.store(r, CardLookup::card("UT5"), 4.0);
+        assert_eq!(titles.group(r), None, "a card in no group");
     }
 }

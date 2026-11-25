@@ -120,8 +120,10 @@ impl notedeck::KindRenderer for HeadwayIssueRenderer {
     }
 
     /// The card's parent card, as a `headway:<board>/<word-id>` ref on the
-    /// board the card was found on, and how many of its live subissues are
-    /// done. `None` when the card is on no folded board.
+    /// board the card was found on, how many of its live subissues are done,
+    /// and that board as its group: keyed by the board's id, labelled with its
+    /// title (its id while it has none). `None` when the card is on no folded
+    /// board.
     fn outline(&self, ndb: &Ndb, txn: &Transaction, note: &Note) -> Option<notedeck::Outline> {
         let Some(event::HeadwayEvent::Issue(issue)) = event::parse(note) else {
             return None;
@@ -137,7 +139,21 @@ impl notedeck::KindRenderer for HeadwayIssueRenderer {
             done: live().filter(|s| s.done).count(),
             total,
         });
-        Some(notedeck::Outline { parent, parts })
+        let board = located.board();
+        let label = if board.title.is_empty() {
+            &board.id
+        } else {
+            &board.title
+        };
+        let group = Some(notedeck::OutlineGroup {
+            key: board.id.clone(),
+            label: label.clone(),
+        });
+        Some(notedeck::Outline {
+            parent,
+            parts,
+            group,
+        })
     }
 
     /// The folds [`title`](Self::title) and [`outline`](Self::outline) read
@@ -730,6 +746,40 @@ mod tests {
             .expect("a joined board's card resolves");
         assert_eq!(found.id, card);
         assert_eq!(found.title.as_deref(), Some("Owner's card"));
+    }
+
+    /// A card's outline names the board it is on as its group: keyed by the
+    /// board's id, which a rename keeps, and labelled with its title, which is
+    /// what Dave's sidebar shows over the board's sessions.
+    #[tokio::test]
+    async fn a_cards_outline_groups_it_under_its_board() {
+        let t = TestSync::new();
+        let owner = nostrdb_net::FullKeypair::generate();
+        let board = SharedBoard::new(&t, owner, "team").await;
+        let card = board.add_card(&t, &board.owner, "Owner's card").await;
+
+        let card_ref = headway::wordid::card_ref(board.slug, card.bytes());
+        let registries = board.registries();
+        let txn = Transaction::new(&t.ndb).unwrap();
+        let ctx = notedeck::ReferenceResolveCtx {
+            ndb: &t.ndb,
+            txn: &txn,
+            selected_account: Some(t.kp.pubkey),
+        };
+        let outline = registries
+            .lookup_reference(&card_ref, &ctx, |note| {
+                registries.kind_renderers.outline(&t.ndb, &txn, note, None)
+            })
+            .value
+            .flatten()
+            .expect("a card on a folded board has an outline");
+        assert_eq!(
+            outline.group,
+            Some(notedeck::OutlineGroup {
+                key: "team".to_owned(),
+                label: "Shared".to_owned(),
+            })
+        );
     }
 
     /// A ref to a card a member added to our own sealed board resolves: the
