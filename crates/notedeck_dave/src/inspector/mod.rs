@@ -30,9 +30,9 @@ pub use files::{
 #[cfg(test)]
 pub(crate) use outputs::test_git;
 pub use outputs::{
-    find_page, list_commits, mentions, Commit, CommitList, CommitsState, Mention, MentionGroup,
-    Mentions, MentionsKey, MentionsMemo, OutputLabels, OutputsKey, OutputsState, COMMITS_CAP,
-    MENTIONS_CAP,
+    find_page, list_commits, mentions, CardFinder, Commit, CommitList, CommitsState, Mention,
+    MentionGroup, Mentions, MentionsKey, MentionsMemo, OutputLabels, OutputsKey, OutputsState,
+    COMMITS_CAP, MENTIONS_CAP,
 };
 pub use permissions::{PermissionCounts, PermissionLabels, PermissionMemo};
 pub use snapshot::{

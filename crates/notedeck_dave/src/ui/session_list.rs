@@ -797,17 +797,23 @@ pub fn refresh_card_titles(
     };
     let mut titles = std::mem::take(&mut session_manager.card_titles);
     let mut changed = false;
+    let parsers = &registries.reference_parsers;
     for session in session_manager.iter() {
-        let Some(card_ref) = session.details.card_ref() else {
-            continue;
-        };
-        changed |= titles.refresh(registries, &ctx, card_ref, now);
-        let Some(parent) = titles.parent(card_ref) else {
-            continue;
-        };
-        if !titles.is_current_in(registries, &ctx, parent, now) {
-            let parent = parent.to_owned();
-            changed |= titles.store(&parent, CardLookup::of(registries, &ctx, &parent), now);
+        // Dave knows no card scheme: any title or issue url that is one whole
+        // reference is looked up, and only one whose lookup finds an outline
+        // is a card (see `CardTitles::is_card`).
+        for card_ref in session.details.card_candidates() {
+            if !parsers.is_reference(card_ref) {
+                continue;
+            }
+            changed |= titles.refresh(registries, &ctx, card_ref, now);
+            let Some(parent) = titles.parent(card_ref) else {
+                continue;
+            };
+            if !titles.is_current_in(registries, &ctx, parent, now) {
+                let parent = parent.to_owned();
+                changed |= titles.store(&parent, CardLookup::of(registries, &ctx, &parent), now);
+            }
         }
     }
     session_manager.card_titles = titles;
@@ -2714,6 +2720,11 @@ mod tests {
             AgentStatus::Done,
             30,
         );
+        // The two notedeck cards are top-level cards.
+        for card in ["headway:dave/gale-hush-iris", "headway:dave/dune-ember-fig"] {
+            sm.card_titles
+                .store(card, crate::card_titles::CardLookup::card(card), 0.0);
+        }
         // The two crownfolk cards are subissues of one epic.
         for card in [CARDS[0].0, CARDS[1].0] {
             let lookup = crate::card_titles::CardLookup {
@@ -3366,7 +3377,7 @@ mod tests {
         add(CARDS[4].0, AgentStatus::Idle, 180);
         for (card_ref, title) in CARDS {
             sm.card_titles
-                .store(card_ref, crate::card_titles::CardLookup::titled(title), 0.0);
+                .store(card_ref, crate::card_titles::CardLookup::card(title), 0.0);
         }
         sm.rebuild_groups();
         sm
@@ -3404,7 +3415,7 @@ mod tests {
         let order = sm.visual_order(&collapse_state);
         let cards: Vec<Option<&str>> = order
             .iter()
-            .map(|&id| sm.get(id).unwrap().details.card_ref())
+            .map(|&id| sm.get(id).unwrap().details.card_ref(&sm.card_titles))
             .collect();
         assert_eq!(
             cards,

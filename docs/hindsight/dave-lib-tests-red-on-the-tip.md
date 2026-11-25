@@ -13,3 +13,4 @@ status-line tests, a flaky fan-out), so each card reruns them on a stash.
 - headway:ux-feedback/search-slam-another — ~2 min: a stash and a rerun to show the_chat_heads_and_foots_its_turns and a_running_turn_shows_its_time_on_the_status_line were red before the change; didn't search this directory first
 - headway:ux-feedback/elite-zero-woman — read this file and skipped the rerun: the same two ui status-line tests were the only red ones
 - headway:ux-feedback/space-chair-between — read this file and skipped the rerun: the same two ui status-line tests were the only red ones
+- headway:dave/demand-vocal-spin — read this file and skipped the rerun: the same two ui status-line tests were the only red ones

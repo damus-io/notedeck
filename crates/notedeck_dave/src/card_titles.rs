@@ -13,7 +13,10 @@
 //! is looked up again every [`UNVERSIONED_REFRESH_SECS`] instead.
 //!
 //! Each lookup also keeps the card's [`Outline`]: its parent card, which
-//! groups a successor chain under its epic.
+//! groups a successor chain under its epic. Having an outline is also what
+//! makes a ref a card at all (see [`CardTitles::is_card`]): Dave knows no
+//! card scheme, so a session titled by any reference is looked up here, and
+//! only one whose kind renderer places it in an outline is treated as a card.
 //!
 //! The Cmd-K search reads the same titles, so a session is found by its
 //! card's title (see [`search`](crate::search)).
@@ -110,6 +113,22 @@ impl CardTitles {
         self.store(card_ref, CardLookup::of(registries, ctx, card_ref), now)
     }
 
+    /// Whether `reference` has been looked up, whatever the lookup found.
+    pub fn looked_up(&self, reference: &str) -> bool {
+        self.by_ref.contains_key(reference)
+    }
+
+    /// Whether `reference` names a card, as last looked up: it resolved to a
+    /// note whose kind renderer placed it in an outline (see
+    /// [`KindRendererRegistry::outline`](notedeck::KindRendererRegistry::outline)).
+    /// A reference to something with no outline — a session, a profile, a
+    /// note — isn't one, nor is one not looked up yet or that didn't resolve.
+    pub fn is_card(&self, reference: &str) -> bool {
+        self.by_ref
+            .get(reference)
+            .is_some_and(|kept| kept.outline.is_some())
+    }
+
     /// The ref of the card `card_ref`'s card is a subissue of, as last looked up.
     pub fn parent(&self, card_ref: &str) -> Option<&str> {
         self.by_ref
@@ -202,6 +221,15 @@ impl CardLookup {
         }
     }
 
+    /// A lookup that found `title` and a top-level outline: a card with no
+    /// parent and no subissues, which nothing versions.
+    pub fn card(title: &str) -> Self {
+        CardLookup {
+            outline: Some(Outline::default()),
+            ..CardLookup::titled(title)
+        }
+    }
+
     /// A lookup that found `title` and nothing else, and that nothing
     /// versions.
     pub fn titled(title: &str) -> Self {
@@ -210,6 +238,20 @@ impl CardLookup {
             ..CardLookup::default()
         }
     }
+}
+
+/// Whether `reference` resolves, through `registries`, to a note whose kind
+/// renderer places it in an outline: what makes a reference a card (see
+/// [`CardTitles::is_card`]), asked once, without keeping the lookup. For a
+/// caller that sifts a run of text rather than a session list.
+pub fn has_outline(registries: &AppRegistries, ctx: &ReferenceResolveCtx, reference: &str) -> bool {
+    let renderers = &registries.kind_renderers;
+    registries
+        .lookup_reference(reference, ctx, |note| {
+            renderers.outline(ctx.ndb, ctx.txn, note, None).is_some()
+        })
+        .value
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::agent_status::AgentStatus;
 use crate::backend::{BackendChoice, BackendType};
+use crate::card_titles::CardTitles;
 use crate::config::AiMode;
 use crate::focus_queue::FocusPriority;
 use crate::git_status::GitStatusCache;
@@ -191,11 +192,6 @@ pub enum SessionSource {
     Remote,
 }
 
-/// Whether the whole of `s` is one headway card ref.
-fn is_card_ref(s: &str) -> bool {
-    headway::wordid::find_ref(s) == Some(0..s.len())
-}
-
 /// Session metadata for display in chat headers
 pub struct SessionDetails {
     pub title: String,
@@ -267,21 +263,34 @@ impl SessionDetails {
         self.custom_title.as_deref().unwrap_or(&self.title)
     }
 
-    /// The session's title when the whole of it is a headway card ref
-    /// (`headway:<board>/<word-id>`, as autowork titles a session), trimmed.
-    pub fn title_ref(&self) -> Option<&str> {
-        let title = self.display_title().trim();
-        is_card_ref(title).then_some(title)
+    /// The strings that may name the card this session works, trimmed: its
+    /// title, then its [`issue_url`](Self::issue_url). Each is a card only
+    /// once a lookup of it found an outline (see
+    /// [`CardTitles::is_card`](crate::card_titles::CardTitles::is_card)), so
+    /// these are what the lookups are made for.
+    pub fn card_candidates(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.display_title())
+            .chain(self.issue_url.as_deref())
+            .map(str::trim)
     }
 
-    /// The headway card this session works, as its ref: its
+    /// The session's title, trimmed, when the whole of it is a reference to
+    /// a card, as `titles` last looked it up (a session autowork spawned is
+    /// titled `headway:<board>/<word-id>`). A title that is some other
+    /// reference, such as an `agentium:` session, isn't a card.
+    pub fn title_ref(&self, titles: &CardTitles) -> Option<&str> {
+        let title = self.display_title().trim();
+        titles.is_card(title).then_some(title)
+    }
+
+    /// The card this session works, as its ref: its
     /// [`title_ref`](Self::title_ref), else its [`issue_url`](Self::issue_url)
-    /// when that is a card ref. The session list sorts the sessions sharing
-    /// one next to each other, each on its own row.
-    pub fn card_ref(&self) -> Option<&str> {
-        self.title_ref().or_else(|| {
+    /// when `titles` holds that as a card. The session list sorts the
+    /// sessions sharing one next to each other, each on its own row.
+    pub fn card_ref(&self, titles: &CardTitles) -> Option<&str> {
+        self.title_ref(titles).or_else(|| {
             let url = self.issue_url.as_deref()?.trim();
-            is_card_ref(url).then_some(url)
+            titles.is_card(url).then_some(url)
         })
     }
 
@@ -1877,8 +1886,8 @@ impl<'a> RowRun<'a> {
 }
 
 /// The board a session's card is on, as its slug.
-fn card_board(session: &ChatSession) -> Option<&str> {
-    let card = session.details.card_ref()?;
+fn card_board<'a>(session: &'a ChatSession, titles: &CardTitles) -> Option<&'a str> {
+    let card = session.details.card_ref(titles)?;
     Some(headway::wordid::parse_ref(card)?.board)
 }
 
@@ -2014,12 +2023,17 @@ fn expand_board_entry(
 fn anchor_sort_key<'a>(
     sessions: &'a HashMap<SessionId, ChatSession>,
     entries: &'a HashMap<SessionId, lineage::Entry>,
+    titles: &CardTitles,
     anchor: SessionId,
 ) -> &'a str {
     let session_key = |id: SessionId| {
         sessions
             .get(&id)
-            .map(|s| s.details.card_ref().unwrap_or(s.details.display_title()))
+            .map(|s| {
+                s.details
+                    .card_ref(titles)
+                    .unwrap_or(s.details.display_title())
+            })
             .unwrap_or("")
     };
     let Some(entry) = entries.get(&anchor) else {
@@ -2045,7 +2059,7 @@ fn entry_epic<'a>(
     if let Some(chain) = entries.get(&anchor).and_then(|e| e.chain.as_ref()) {
         return chain.epic.as_deref();
     }
-    let card = sessions.get(&anchor)?.details.card_ref()?;
+    let card = sessions.get(&anchor)?.details.card_ref(titles)?;
     titles.parent(card)
 }
 
@@ -2086,7 +2100,7 @@ fn split_by_epic(
         if epic_of(anchor).is_some() {
             return None;
         }
-        sessions.get(&anchor)?.details.card_ref()
+        sessions.get(&anchor)?.details.card_ref(titles)
     };
     for &anchor in anchors {
         let Some(card) = on_epic(anchor) else {
@@ -2136,7 +2150,7 @@ fn board_groups(
         let Some(session) = sessions.get(&id) else {
             continue;
         };
-        let board = card_board(session).unwrap_or("");
+        let board = card_board(session, titles).unwrap_or("");
         match groups.iter_mut().find(|g| g.board == board) {
             Some(group) => group.session_ids.push(id),
             None => groups.push(BoardGroup {
@@ -2155,7 +2169,7 @@ fn board_groups(
             .then_with(|| a.board.cmp(&b.board))
     });
     for group in &mut groups {
-        let key = |anchor: &SessionId| anchor_sort_key(sessions, entries, *anchor);
+        let key = |anchor: &SessionId| anchor_sort_key(sessions, entries, titles, *anchor);
         group
             .session_ids
             .sort_by(|a, b| key(a).cmp(key(b)).then(a.cmp(b)));
@@ -2569,7 +2583,7 @@ impl SessionManager {
             .filter(agentic)
             .filter(listed)
             .map(|s| {
-                let card = s.details.card_ref();
+                let card = s.details.card_ref(titles);
                 lineage::Node {
                     id: s.id,
                     spawner: s
@@ -2683,8 +2697,9 @@ impl SessionManager {
                     .sort_by(|a, b| a.display_cwd.cmp(&b.display_cwd));
 
                 for cwd_group in &mut project.cwd_groups {
-                    let key =
-                        |anchor: &SessionId| anchor_sort_key(&self.sessions, &entries, *anchor);
+                    let key = |anchor: &SessionId| {
+                        anchor_sort_key(&self.sessions, &entries, &self.card_titles, *anchor)
+                    };
                     cwd_group
                         .session_ids
                         .sort_by(|a, b| key(a).cmp(key(b)).then(a.cmp(b)));
@@ -3182,6 +3197,7 @@ mod tests {
         assert_ne!(membership(&mgr), m1);
     }
     use crate::backend::BackendType;
+    use crate::card_titles::CardLookup;
     use crate::collapse_state::CollapseState;
     use crate::config::AiMode;
     use crate::messages::AssistantMessage;
@@ -3493,20 +3509,56 @@ mod tests {
         mgr.get_mut(by_issue).unwrap().details.issue_url = Some(card.to_string());
         let loose = create_grouped_session(&mut mgr, "", "/w", "aa notes", AiMode::Agentic);
         mgr.get_mut(loose).unwrap().details.issue_url = Some("https://x/1".to_string());
+        mgr.card_titles.store(card, CardLookup::card("Tone"), 0.0);
         mgr.rebuild_groups();
 
+        let titles = &mgr.card_titles;
         let details = |id| &mgr.get(id).unwrap().details;
-        assert_eq!(details(by_title).card_ref(), Some(card));
-        assert_eq!(details(by_issue).card_ref(), Some(card));
-        assert_eq!(details(by_issue).title_ref(), None);
+        assert_eq!(details(by_title).card_ref(titles), Some(card));
+        assert_eq!(details(by_issue).card_ref(titles), Some(card));
+        assert_eq!(details(by_issue).title_ref(titles), None);
         assert_eq!(
-            details(loose).card_ref(),
+            details(loose).card_ref(titles),
             None,
             "an issue url that isn't a card"
         );
 
         let ids = &mgr.host_groups()[0].project_groups[0].cwd_groups[0].session_ids;
         assert_eq!(ids, &[loose, by_title, by_issue, other]);
+    }
+
+    /// Dave knows no card scheme: a title is a card only once its lookup
+    /// found an outline. An `agentium:` title resolves to a session, which
+    /// has none, so it isn't a card, and neither is a card ref not looked
+    /// up yet or one whose card isn't in the db.
+    #[test]
+    fn only_a_reference_with_an_outline_is_a_card() {
+        let card = "headway:a/x-y-z";
+        let session_ref = "agentium:tone-grief-hour";
+        let missing = "headway:a/not-here-yet";
+        let mut mgr = SessionManager::new();
+        let on_card = create_grouped_session(&mut mgr, "", "/w", card, AiMode::Agentic);
+        let on_session = create_grouped_session(&mut mgr, "", "/w", session_ref, AiMode::Agentic);
+        let on_missing = create_grouped_session(&mut mgr, "", "/w", missing, AiMode::Agentic);
+        let plain = create_grouped_session(&mut mgr, "", "/w", "investigate", AiMode::Agentic);
+
+        let details = |mgr: &SessionManager, id| {
+            mgr.get(id)
+                .unwrap()
+                .details
+                .card_ref(&mgr.card_titles)
+                .map(str::to_owned)
+        };
+        assert_eq!(details(&mgr, on_card), None, "not looked up yet");
+
+        mgr.card_titles.store(card, CardLookup::card("XYZ"), 0.0);
+        mgr.card_titles
+            .store(session_ref, CardLookup::titled("a session"), 0.0);
+        mgr.card_titles.store(missing, CardLookup::default(), 0.0);
+        assert_eq!(details(&mgr, on_card).as_deref(), Some(card));
+        assert_eq!(details(&mgr, on_session), None, "a session has no outline");
+        assert_eq!(details(&mgr, on_missing), None, "didn't resolve");
+        assert_eq!(details(&mgr, plain), None);
     }
 
     #[test]
@@ -5294,6 +5346,13 @@ mod tests {
         );
         mgr.get_mut(alpha_early).unwrap().source = SessionSource::Remote;
         let chat = create_grouped_session(&mut mgr, "", "/chat", "Chat", AiMode::Chat);
+        for card in [
+            "headway:alpha/jade-knot-lark",
+            "headway:beta/crane-drift-oak",
+            "headway:alpha/able-bench-coil",
+        ] {
+            mgr.card_titles.store(card, CardLookup::card(card), 0.0);
+        }
         mgr.rebuild_groups();
         BoardFixture {
             mgr,
@@ -5413,6 +5472,11 @@ mod tests {
         let sub_b = add(&mut mgr, "headway:alpha/sub-bee-card");
         let setup = add(&mut mgr, ALPHA_EPIC);
         let sub_a = add(&mut mgr, "headway:alpha/sub-ant-card");
+        mgr.card_titles.store(
+            "headway:alpha/able-loose-card",
+            CardLookup::card("Loose"),
+            0.0,
+        );
         store_parent(&mut mgr, "headway:alpha/sub-ant-card", ALPHA_EPIC);
         store_parent(&mut mgr, "headway:alpha/sub-bee-card", ALPHA_EPIC);
         let epic = crate::card_titles::CardLookup {

@@ -1160,16 +1160,24 @@ fn dashed_circle(
     }
 }
 
-/// The title a session's node and hover card show: its card's current title
-/// when it is titled by a card ref that has been looked up, the ref's word id
-/// when it hasn't been yet, else its own title.
+/// The title a session's node and hover card show. A session titled by a
+/// reference (one the list has looked up, see [`CardTitles::looked_up`])
+/// shows what it names: its current title once that resolved, else the
+/// reference's last segment (a card ref's word id) rather than its scheme.
+/// Any other session shows its own title.
 pub(super) fn shown_title<'a>(session: &'a ChatSession, titles: &'a CardTitles) -> &'a str {
-    match session.details.title_ref() {
-        Some(card_ref) => titles
-            .get(card_ref)
-            .unwrap_or_else(|| card_ref.rsplit('/').next().unwrap_or(card_ref)),
-        None => session.details.display_title(),
+    let own = session.details.display_title();
+    let reference = own.trim();
+    if !titles.looked_up(reference) {
+        return own;
     }
+    titles.get(reference).unwrap_or_else(|| {
+        reference
+            .rsplit(['/', ':'])
+            .next()
+            .filter(|tail| !tail.is_empty())
+            .unwrap_or(reference)
+    })
 }
 
 /// The short code a node shows for `title`: the code before its colon (see

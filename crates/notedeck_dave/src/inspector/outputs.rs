@@ -7,12 +7,13 @@
 //!   `git log --all --grep='^Agentium: agentium:<word-id>$'` in the session's
 //!   cwd, off the UI thread ([`CommitsState`]), again whenever the chat has
 //!   grown since the last read, at most every few seconds.
-//! - **Cards and pages** mentioned in the transcript: `headway:<board>/<word-id>`
-//!   refs (by the headway crate's own inline grammar,
-//!   [`headway::wordid::find_ref`]) and published pages — a `…/share/*.html`
-//!   explainer or a claude.ai artifact. Scanned from the chat itself
-//!   ([`mentions`]), so a restored or remote session lists them too, and only
-//!   when the chat's text has grown ([`MentionsKey`]), at most once a second.
+//! - **Cards and pages** mentioned in the transcript: references the
+//!   registered parsers find that name a card ([`CardFinder`], such as
+//!   `headway:<board>/<word-id>`; Dave knows no card scheme of its own) and
+//!   published pages — a `…/share/*.html` explainer or a claude.ai artifact.
+//!   Scanned from the chat itself ([`mentions`]), so a restored or remote
+//!   session lists them too, and only when the chat's text has grown
+//!   ([`MentionsKey`]), at most once a second.
 
 use super::LabelMemo;
 use crate::messages::ExecutedTool;
@@ -299,13 +300,26 @@ pub struct Mentions {
     pub pages: MentionGroup,
 }
 
-/// Scan `chat` for card refs and page URLs. See [`Mentions`].
-pub fn mentions(chat: &[Message]) -> Mentions {
+/// How a scan tells the card refs in a transcript: `parsers` find every
+/// reference, and `is_card` keeps the ones that name a card (in the app,
+/// [`has_outline`](crate::card_titles::has_outline): a reference that resolves
+/// to something with a place in an outline). A reference to a session, a
+/// profile or a note isn't listed, nor is a card not in the local db when the
+/// scan runs.
+pub struct CardFinder<'a> {
+    pub parsers: &'a notedeck::ReferenceParserRegistry,
+    pub is_card: &'a dyn Fn(&str) -> bool,
+}
+
+/// Scan `chat` for card refs (see [`CardFinder`]) and page URLs. See
+/// [`Mentions`].
+pub fn mentions(chat: &[Message], cards_by: &CardFinder<'_>) -> Mentions {
+    let find_ref = |text: &str| cards_by.parsers.find_next(text).map(|m| m.range);
     let mut cards: HashMap<&str, usize> = HashMap::new();
     let mut pages: HashMap<&str, usize> = HashMap::new();
     for (row, message) in chat.iter().enumerate() {
         for text in message_texts(message) {
-            for found in matches(text, headway::wordid::find_ref) {
+            for found in matches(text, find_ref) {
                 cards.insert(found, row);
             }
             for found in matches(text, find_page) {
@@ -313,6 +327,8 @@ pub fn mentions(chat: &[Message]) -> Mentions {
             }
         }
     }
+    // Each distinct reference is asked once, after the scan.
+    cards.retain(|reference, _| (cards_by.is_card)(reference));
     Mentions {
         cards: newest_first(cards),
         pages: newest_first(pages),
@@ -320,7 +336,7 @@ pub fn mentions(chat: &[Message]) -> Mentions {
 }
 
 /// Each match `find` makes in `text`, left to right.
-fn matches(text: &str, find: fn(&str) -> Option<Range<usize>>) -> impl Iterator<Item = &str> {
+fn matches(text: &str, find: impl Fn(&str) -> Option<Range<usize>>) -> impl Iterator<Item = &str> {
     let mut rest = text;
     std::iter::from_fn(move || {
         let range = find(rest)?;
@@ -407,15 +423,15 @@ pub struct MentionsMemo {
 }
 
 impl MentionsMemo {
-    /// Rescan `chat` if it has changed and the last scan is old enough.
-    /// [`Self::mentions`] has the result.
-    pub fn refresh(&mut self, chat: &[Message], now: Instant) {
+    /// Rescan `chat` if it has changed and the last scan is old enough,
+    /// telling its card refs by `cards_by`. [`Self::mentions`] has the result.
+    pub fn refresh(&mut self, chat: &[Message], cards_by: &CardFinder<'_>, now: Instant) {
         let key = MentionsKey::of(chat);
         let due = self
             .scanned_at
             .is_none_or(|at| now.duration_since(at) >= MENTIONS_RESCAN);
         if self.scanned != Some(key) && due {
-            self.mentions = mentions(chat);
+            self.mentions = mentions(chat, cards_by);
             self.scanned = Some(key);
             self.scanned_at = Some(now);
             self.generation += 1;
@@ -505,6 +521,55 @@ mod tests {
     use crate::messages::{AssistantMessage, RunningTool, SubagentInfo, SubagentStatus};
     use crate::tools::ToolResponse;
 
+    /// A stand-in parser that finds `<scheme>…` references in prose and
+    /// resolves none: the scan only needs them found.
+    struct FindsScheme(&'static str);
+
+    impl notedeck::ReferenceParser for FindsScheme {
+        fn id(&self) -> &'static str {
+            self.0
+        }
+
+        fn find(&self, text: &str) -> Option<Range<usize>> {
+            crate::test_refs::find_scheme(text, self.0)
+        }
+
+        fn resolve(
+            &self,
+            _matched: &str,
+            _ctx: &notedeck::ReferenceResolveCtx,
+        ) -> Option<notedeck::ResolvedRef> {
+            None
+        }
+    }
+
+    /// Parsers for `headway:` cards and `agentium:` sessions, the two kinds
+    /// of reference a transcript mentions most.
+    fn parsers() -> notedeck::ReferenceParserRegistry {
+        let mut parsers = notedeck::ReferenceParserRegistry::default();
+        parsers.register(Box::new(FindsScheme("headway:")));
+        parsers.register(Box::new(FindsScheme("agentium:")));
+        parsers
+    }
+
+    /// Only `headway:` refs are cards, as only headway's renderer gives
+    /// what they name an outline.
+    fn headway_is_card(reference: &str) -> bool {
+        reference.starts_with("headway:")
+    }
+
+    /// Scan `chat` with [`parsers`], keeping [`headway_is_card`] refs.
+    fn scan(chat: &[Message]) -> Mentions {
+        let parsers = parsers();
+        mentions(
+            chat,
+            &CardFinder {
+                parsers: &parsers,
+                is_card: &headway_is_card,
+            },
+        )
+    }
+
     fn tool(summary: &str, output: Option<&str>) -> ExecutedTool {
         ExecutedTool {
             output: output.map(Into::into),
@@ -547,11 +612,12 @@ mod tests {
             assistant(
                 "Done: headway:dave/shrimp-guide-poet, see \
                  (https://claude.ai/code/artifact/3f0e-uuid). Not a page: \
-                 https://example.com/share/x.png or https://example.com/index.html.",
+                 https://example.com/share/x.png or https://example.com/index.html. \
+                 Not a card: agentium:tone-grief-hour, a session.",
             ),
         ];
 
-        let found = mentions(&chat);
+        let found = scan(&chat);
         let cards: Vec<_> = found
             .cards
             .list
@@ -600,15 +666,20 @@ mod tests {
     fn the_memo_rescans_on_new_text_at_most_once_a_second() {
         let mut chat = vec![user("headway:dave/one-two-three")];
         let mut memo = MentionsMemo::default();
+        let parsers = parsers();
+        let cards_by = CardFinder {
+            parsers: &parsers,
+            is_card: &headway_is_card,
+        };
         let t0 = Instant::now();
-        memo.refresh(&chat, t0);
+        memo.refresh(&chat, &cards_by, t0);
         assert_eq!(memo.mentions().cards.list.len(), 1);
 
         chat.push(assistant("and headway:dave/four-five-six"));
-        memo.refresh(&chat, t0);
+        memo.refresh(&chat, &cards_by, t0);
         assert_eq!(memo.mentions().cards.list.len(), 1, "too soon");
         assert!(memo.stale(&chat));
-        memo.refresh(&chat, t0 + MENTIONS_RESCAN);
+        memo.refresh(&chat, &cards_by, t0 + MENTIONS_RESCAN);
         assert_eq!(memo.mentions().cards.list.len(), 2);
         assert!(!memo.stale(&chat));
 

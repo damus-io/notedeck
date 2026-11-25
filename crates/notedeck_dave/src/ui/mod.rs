@@ -3779,6 +3779,7 @@ mod tests {
     fn seed_outputs(state: &mut SessionViewState, repo: &std::path::Path) {
         use crate::inspector::test_git;
         use crate::messages::{AssistantMessage, ExecutedTool, UserMessage};
+        seed_output_card(state);
         let session = state.session_manager.get_active_mut().unwrap();
         let mine = agentium_core::wordid::session_ref(
             session.agentic.as_ref().unwrap().event_session_id(),
@@ -3808,12 +3809,50 @@ mod tests {
         ]);
     }
 
+    /// The card [`seed_outputs`]'s transcript mentions that resolves.
+    const OUTPUT_CARD: &str = "headway:dave/shrimp-guide-poet";
+    /// Its title, which its chip shows.
+    const OUTPUT_CARD_TITLE: &str = "Fill the Outputs card";
+
+    /// Register stand-ins for headway's parser and renderer on the host, and
+    /// put [`OUTPUT_CARD`]'s note in its db, waiting until it is ingested so
+    /// the Outputs card's first scan finds it a card.
+    fn seed_output_card(state: &mut SessionViewState) {
+        use crate::test_refs::{ingest_card, StubCardParser, StubCardRenderer};
+        let card = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let notedeck = state.host.notedeck();
+        notedeck.register_reference_parser(Box::new(StubCardParser { card: card.clone() }));
+        notedeck.register_kind_renderer(Box::new(StubCardRenderer));
+        let ctx = state.host.app_context();
+        let sub = ctx
+            .ndb
+            .subscribe(&[nostrdb::Filter::new().kinds([1621]).build()])
+            .expect("subscribe");
+        let author = nostrdb_net::FullKeypair::generate();
+        *card.borrow_mut() = Some(ingest_card(
+            ctx.ndb,
+            &author.secret_key.secret_bytes(),
+            OUTPUT_CARD,
+            OUTPUT_CARD_TITLE,
+        ));
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+            .block_on(
+                ctx.ndb
+                    .wait_for_all_notes_within(sub, 1, std::time::Duration::from_secs(5)),
+            )
+            .expect("the card's note is ingested");
+    }
+
     /// The Outputs card lists the session's own commit and not another's,
-    /// both mentioned cards (as their refs, with no headway app here to
-    /// resolve them) and the page; a card's ref opens it on a click.
+    /// the mentioned card that resolves to one (as its chip) but not a ref
+    /// nothing here resolves, and the page; the card's chip opens it on a
+    /// click.
     #[test]
     fn outputs_card_lists_commits_cards_and_pages() {
-        use egui_kittest::kittest::Queryable;
+        use egui_kittest::kittest::{NodeT, Queryable};
 
         let repo = tempfile::tempdir().unwrap();
         let mut harness = session_view_harness(egui::vec2(1100.0, 1600.0));
@@ -3831,28 +3870,47 @@ mod tests {
         assert_eq!(count_labels(&harness, "dave: another session's work"), 0);
         // Fluent may isolate the numbers, so match the words.
         assert_eq!(count_labels_containing(&harness, "Commits"), 1);
-        assert_eq!(count_labels(&harness, "headway:dave/shrimp-guide-poet"), 1);
+        assert_eq!(count_labels(&harness, OUTPUT_CARD_TITLE), 1);
         assert_eq!(
             count_labels(&harness, "headway:dave/remember-company-setup"),
-            1
+            0,
+            "a ref that resolves to no card isn't listed as one"
         );
         assert_eq!(
             count_labels(&harness, "media.example.com/misc/share/outputs-card.html"),
             1
         );
 
+        // The chip's title is a plain label inside it, so the click goes to
+        // its middle by position, where the chip catches it.
+        let bounds = harness
+            .get_by_label(OUTPUT_CARD_TITLE)
+            .accesskit_node()
+            .raw_bounds()
+            .expect("chip title bounds");
+        let pos = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
         harness
-            .get_by_label("headway:dave/remember-company-setup")
-            .click_accesskit();
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            harness.input_mut().events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
         harness.run_ok();
         let actions = harness.state_mut().host.app_context().app_actions.take();
         assert!(
-            actions.iter().any(|action| matches!(
-                action,
-                notedeck::AppAction::Open(open)
-                    if open.reference == "headway:dave/remember-company-setup"
-            )),
-            "the ref click should open the card ({} actions)",
+            actions
+                .iter()
+                .any(|action| matches!(action, notedeck::AppAction::Note(_))),
+            "the chip's click should open the card ({} actions)",
             actions.len()
         );
     }
@@ -3933,7 +3991,7 @@ mod tests {
         harness.snapshot("session_permissions");
     }
 
-    /// The Outputs card: one commit, two cards and a page.
+    /// The Outputs card: one commit, the one card that resolves, and a page.
     #[test]
     #[ignore] // requires lavapipe — run via scripts/snapshot-test
     fn snapshot_session_outputs() {

@@ -1,6 +1,6 @@
 //! Stand-ins for headway's card reference parser and renderer, which Dave
-//! doesn't load, for tests that need a session's `headway:` ref to resolve to
-//! a card with a title.
+//! doesn't load (or depend on), for tests that need a session's `headway:`
+//! ref to resolve to a card with a title and an outline.
 
 /// Stands in for headway's `headway:` parser, which Dave doesn't load:
 /// the one card ref it knows resolves to its seeded kind-1621 note.
@@ -20,7 +20,7 @@ impl notedeck::ReferenceParser for StubCardParser {
     }
 
     fn find(&self, text: &str) -> Option<std::ops::Range<usize>> {
-        headway::wordid::find_ref(text)
+        find_scheme(text, "headway:")
     }
 
     fn resolve(
@@ -34,8 +34,22 @@ impl notedeck::ReferenceParser for StubCardParser {
     }
 }
 
+/// The leftmost `scheme` in `text` and the run of `[a-z0-9/-]` after it, as
+/// a stand-in parser's whole grammar: enough to find `headway:<board>/<word-id>`
+/// in prose without the headway crate, which Dave doesn't depend on. A scheme
+/// with nothing after it isn't a match.
+pub(crate) fn find_scheme(text: &str, scheme: &str) -> Option<std::ops::Range<usize>> {
+    let start = text.find(scheme)?;
+    let body = &text[start + scheme.len()..];
+    let len = body
+        .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '/' || c == '-'))
+        .unwrap_or(body.len());
+    (len > 0).then(|| start..start + scheme.len() + len)
+}
+
 /// Stands in for headway's card renderer: the note's content is the
-/// card's title, which its chip shows beside a status glyph.
+/// card's title, which its chip shows beside a status glyph, and every note
+/// it draws is a card with a place in an outline, at the top.
 pub(crate) struct StubCardRenderer;
 
 impl notedeck::KindRenderer for StubCardRenderer {
@@ -72,6 +86,15 @@ impl notedeck::KindRenderer for StubCardRenderer {
         note: &nostrdb::Note,
     ) -> Option<String> {
         Some(note.content().to_owned())
+    }
+
+    fn outline(
+        &self,
+        _ndb: &nostrdb::Ndb,
+        _txn: &nostrdb::Transaction,
+        _note: &nostrdb::Note,
+    ) -> Option<notedeck::Outline> {
+        Some(notedeck::Outline::default())
     }
 }
 

@@ -1,6 +1,7 @@
 //! The Outputs card: what this session produced. Its commits (those whose
 //! `Agentium:` trailer names it), each a click away from its hash on the
-//! clipboard; the headway cards its transcript mentions, drawn as the same
+//! clipboard; the cards its transcript mentions (references that resolve to
+//! something with an outline, such as headway's), drawn as the same
 //! chips the chat draws so they show each card's live title and column and
 //! open it on a click; and the pages it published.
 //!
@@ -8,7 +9,10 @@
 //! transcript is rescanned only when its text has grown. A remote session's
 //! repo is on its host, so only its cards and pages are listed.
 
-use crate::inspector::{CommitList, Mention, MentionGroup, OutputLabels, OutputsKey, OutputsState};
+use crate::card_titles::has_outline;
+use crate::inspector::{
+    CardFinder, CommitList, Mention, MentionGroup, OutputLabels, OutputsKey, OutputsState,
+};
 use nostrdb::Transaction;
 use notedeck::{tr, Localization, NoteContext};
 use std::time::Instant;
@@ -38,7 +42,22 @@ pub fn outputs_ui(
                 .request_repaint_after(crate::inspector::CommitsState::refresh_after());
         }
     }
-    state.mentions.refresh(facts.chat, now);
+    // Telling a card ref needs the db; without a transaction the scan waits
+    // for a frame that has one.
+    if let Some(txn) = txn {
+        let registries = note.registries;
+        let ctx = notedeck::ReferenceResolveCtx {
+            ndb: note.ndb,
+            txn,
+            selected_account: Some(*note.accounts.selected_account_pubkey()),
+        };
+        let is_card = |reference: &str| has_outline(registries, &ctx, reference);
+        let cards_by = CardFinder {
+            parsers: &registries.reference_parsers,
+            is_card: &is_card,
+        };
+        state.mentions.refresh(facts.chat, &cards_by, now);
+    }
     if state.mentions.stale(facts.chat) {
         ui.ctx()
             .request_repaint_after(crate::inspector::MentionsMemo::rescan_after());
