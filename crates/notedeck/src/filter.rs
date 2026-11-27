@@ -157,12 +157,16 @@ impl FilteredTags {
     }
 
     // TODO: make this more general
+    /// Remote filters for these tags: `shared_kinds` from both the followed
+    /// authors and the followed hashtags, plus reposts (6) and highlights
+    /// (9802) from the authors alone, since neither carries hashtags of its
+    /// own worth following.
     pub fn into_filter(self, shared_kinds: Vec<u64>, limit: u64) -> Vec<Filter> {
         let mut filters: Vec<Filter> = Vec::with_capacity(2);
 
         if let Some(authors) = self.authors {
             let mut author_kinds = shared_kinds.clone();
-            author_kinds.insert(0, 6);
+            author_kinds.splice(0..0, [6, crate::HIGHLIGHT_KIND as u64]);
 
             filters.push(authors.kinds(author_kinds).limit(limit).build())
         }
@@ -218,6 +222,8 @@ pub enum ValidKind {
     Zero,
     One,
     Six,
+    /// NIP-84 highlights (kind 9802).
+    Highlight,
 }
 
 impl ValidKind {
@@ -226,6 +232,7 @@ impl ValidKind {
             ValidKind::Zero => 0,
             ValidKind::One => 1,
             ValidKind::Six => 6,
+            ValidKind::Highlight => crate::HIGHLIGHT_KIND as u64,
         }
     }
 }

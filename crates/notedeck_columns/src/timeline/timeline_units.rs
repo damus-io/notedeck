@@ -1,6 +1,6 @@
 use nostrdb::{Ndb, Note, NoteKey, Transaction};
 use nostrdb_net::Pubkey;
-use notedeck::NoteRef;
+use notedeck::{NoteRef, HIGHLIGHT_KIND};
 use notedeck_ui::note::get_reposted_note;
 
 use crate::timeline::{
@@ -97,7 +97,7 @@ impl<'a> NotePayload<'a> {
 
 fn to_fragment(payload: &NotePayload, ndb: &Ndb, txn: &Transaction) -> Option<NoteUnitFragment> {
     match payload.note.kind() {
-        1 => Some(NoteUnitFragment::Single(NoteRef {
+        1 | HIGHLIGHT_KIND => Some(NoteUnitFragment::Single(NoteRef {
             key: payload.key,
             created_at: payload.note.created_at(),
         })),

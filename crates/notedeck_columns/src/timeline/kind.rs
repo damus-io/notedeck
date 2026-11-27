@@ -9,6 +9,7 @@ use notedeck::{
     contacts::{contacts_filter, hybrid_contacts_filter, hybrid_last_per_pubkey_filter},
     filter::{self, default_limit, default_remote_limit, HybridFilter},
     tr, FilterError, FilterState, Localization, NoteCache, RootIdError, RootNoteIdBuf,
+    HIGHLIGHT_KIND,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -863,11 +864,19 @@ fn profile_filter(pk: &[u8; 32]) -> HybridFilter {
                 .build()],
             kind: ValidKind::Six,
         },
+        NdbQueryPackage {
+            filters: vec![Filter::new()
+                .authors([pk])
+                .kinds([HIGHLIGHT_KIND as u64])
+                .limit(default_limit())
+                .build()],
+            kind: ValidKind::Highlight,
+        },
     ];
 
     let remote = vec![Filter::new()
         .authors([pk])
-        .kinds([1, 6, 0, 3])
+        .kinds([1, 6, HIGHLIGHT_KIND as u64, 0, 3])
         .limit(default_remote_limit())
         .build()];
 

@@ -38,6 +38,8 @@ pub fn hybrid_contacts_filter(
         filter::filter_from_tags(note, add_pk, with_hashtags)?
             .into_query_package(ValidKind::Six, filter::default_limit()),
         filter::filter_from_tags(note, add_pk, with_hashtags)?
+            .into_query_package(ValidKind::Highlight, filter::default_limit()),
+        filter::filter_from_tags(note, add_pk, with_hashtags)?
             .into_query_package(ValidKind::Zero, filter::default_limit()),
     ];
     let remote = filter::filter_from_tags(note, add_pk, with_hashtags)?
