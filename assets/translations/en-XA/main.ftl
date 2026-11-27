@@ -520,6 +520,12 @@ Headway_b5c8 = {"["}Héàdwày{"]"}
 # Dave session inspector files: hide an output log's last lines
 Hide_f1d5 = {"["}Hídé{"]"}
 
+# Source line under a highlight whose source is a nostr note
+Highlighted_from_a_note_7ab6 = {"["}Híghlíghtéd fróm à ñóté{"]"}
+
+# Source line under a highlight whose source article hasn't loaded
+Highlighted_from_an_article_3d60 = {"["}Híghlíghtéd fróm àñ àrtíçlé{"]"}
+
 # Title for Home column
 Home_8c19 = {"["}Hómé{"]"}
 
