@@ -18,6 +18,7 @@ pub mod keybind_hint;
 pub mod markdown;
 pub mod media;
 pub mod mention;
+pub mod native_url;
 pub mod nip51_set;
 pub mod note;
 pub mod profile;

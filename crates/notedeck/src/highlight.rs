@@ -15,8 +15,11 @@
 //! - `["r", "<url>"]` — a web source. An `r` (or `e`/`a`) marked `mention`
 //!   is something the comment mentions, not the highlight's source.
 //!
-//! [Boris](https://read.withboris.com), a NIP-84 reader, opens a highlight's
-//! source with the highlights on it; [`Highlight::boris_url`] links there.
+//! Boris, a NIP-84 reader, opens a highlight's source with the highlights on
+//! it. [`Highlight::boris_native_url`] links into the native macOS app (its
+//! `boris://` scheme) and [`Highlight::boris_url`] into the web app
+//! ([read.withboris.com](https://read.withboris.com)); both use the web app's
+//! routes, so one source has the same path in either.
 
 use nostrdb::{Note, Tag};
 
@@ -26,8 +29,11 @@ pub const HIGHLIGHT_KIND: u32 = 9802;
 /// The event kind of a NIP-23 long-form article, the nostr source Boris reads.
 const ARTICLE_KIND: u64 = 30023;
 
-/// Where the Boris reader is served.
+/// Where the Boris web reader is served.
 const BORIS_ORIGIN: &str = "https://read.withboris.com";
+
+/// The URL scheme the native Boris app claims.
+const BORIS_SCHEME: &str = "boris";
 
 /// Whether `note` is a NIP-84 highlight.
 pub fn is_highlight(note: &Note) -> bool {
@@ -176,18 +182,33 @@ impl<'a> Highlight<'a> {
         }
     }
 
-    /// The Boris page for this highlight's source, using Boris's own routes:
-    /// `/r/<url-encoded url>` for a web page and `/a/<naddr>` for a
-    /// long-form article. `None` when Boris can't open the source (see
-    /// [`opens_in_boris`](Self::opens_in_boris)). Allocates, so build it
-    /// when the link is followed rather than every frame.
+    /// The web Boris page for the source, `https://read.withboris.com/<route>`
+    /// (see [`boris_route`](Self::boris_route)); `None` when Boris can't open
+    /// it. Allocates: build it on the click, not per frame.
     pub fn boris_url(&self) -> Option<String> {
+        Some(format!("{BORIS_ORIGIN}/{}", self.boris_route()?))
+    }
+
+    /// The native Boris app's link for the source,
+    /// `boris://<route>?highlight=<hex id>`: the web route plus this
+    /// highlight's id, so the app can scroll to it. `None` when Boris can't
+    /// open it. Allocates, like [`boris_url`](Self::boris_url).
+    pub fn boris_native_url(&self, highlight_id: &[u8; 32]) -> Option<String> {
+        Some(format!(
+            "{BORIS_SCHEME}://{}?highlight={}",
+            self.boris_route()?,
+            hex::encode(highlight_id)
+        ))
+    }
+
+    /// The source's route in Boris, shared by the web and native links:
+    /// `r/<encodeURIComponent(url)>` for a web page, `a/<naddr>` for a
+    /// long-form article.
+    fn boris_route(&self) -> Option<String> {
         match self.source? {
-            HighlightSource::Url(url) => {
-                Some(format!("{BORIS_ORIGIN}/r/{}", urlencoding::encode(url)))
-            }
+            HighlightSource::Url(url) => Some(format!("r/{}", urlencoding::encode(url))),
             HighlightSource::Address(address) if address.kind == ARTICLE_KIND => {
-                Some(format!("{BORIS_ORIGIN}/a/{}", address.naddr()?))
+                Some(format!("a/{}", address.naddr()?))
             }
             HighlightSource::Address(_) | HighlightSource::Event(_) => None,
         }
@@ -379,6 +400,31 @@ mod tests {
             h.boris_url().as_deref(),
             Some("https://read.withboris.com/r/https%3A%2F%2Fexample.com%2Fa%20b%3Fc%3Dd%26e")
         );
+    }
+
+    /// The native link uses the web route under `boris://`, with the
+    /// highlight's id so the app can scroll to it.
+    #[test]
+    fn boris_native_link_mirrors_the_web_route() {
+        let h = Highlight {
+            text: "x",
+            context: None,
+            comment: None,
+            source: Some(HighlightSource::Url("https://example.com/a b")),
+        };
+        let id = [0xcd; 32];
+        assert_eq!(
+            h.boris_native_url(&id).as_deref(),
+            Some(
+                "boris://r/https%3A%2F%2Fexample.com%2Fa%20b?highlight=\
+                 cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+            )
+        );
+        let note = Highlight {
+            source: Some(HighlightSource::Event(&SOURCE_ID)),
+            ..h
+        };
+        assert_eq!(note.boris_native_url(&id), None);
     }
 
     /// An article opens on Boris's `/a/` route by its naddr, which decodes

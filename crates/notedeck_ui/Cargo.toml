@@ -25,7 +25,8 @@ md-stream = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.1"
-objc2-app-kit = { version = "0.3.1", features = ["NSApplication", "NSResponder", "NSRunningApplication", "NSWindow"] }
+objc2-app-kit = { version = "0.3.1", features = ["NSApplication", "NSResponder", "NSRunningApplication", "NSWindow", "NSWorkspace"] }
+objc2-foundation = { version = "0.3.1", features = ["NSString", "NSURL"] }
 
 [dev-dependencies]
 # egui no longer bundles fonts by default; harnesses that don't install

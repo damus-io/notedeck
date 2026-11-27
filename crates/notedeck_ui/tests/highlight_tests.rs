@@ -273,10 +273,17 @@ fn opened_url(harness: &mut Harness<'static, HighlightState>) -> Option<String> 
     None
 }
 
-/// Clicking a web highlight's quote opens its page in Boris, on Boris's own
-/// `/r/<encoded url>` route.
+/// Clicking a web highlight's quote opens its page in web Boris, on Boris's
+/// own `/r/<encoded url>` route, when no native app claims `boris://`.
+///
+/// Skipped on a machine where the native Boris app is registered: the click
+/// would launch it, and the web fallback this checks wouldn't be taken.
 #[test]
-fn clicking_a_web_highlight_opens_it_in_boris() {
+fn clicking_a_web_highlight_opens_it_in_web_boris_without_the_app() {
+    if notedeck_ui::native_url::has_native_handler("boris://r/x") {
+        eprintln!("skipped: the native Boris app is registered for boris://");
+        return;
+    }
     let mut host = TestHost::new();
     let kp = FullKeypair::generate();
     let notes = {

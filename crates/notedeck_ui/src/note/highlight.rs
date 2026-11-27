@@ -108,12 +108,17 @@ fn open_in_boris_on_click(
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(open_in_boris_label(note_context));
     if response.clicked() {
-        open_in_boris(ui, highlight);
+        open_in_boris(ui, note, highlight);
     }
 }
 
-/// Open the highlight's source in Boris in a new browser tab.
-fn open_in_boris(ui: &egui::Ui, highlight: &Highlight) {
+/// Open the highlight's source in Boris: the native app when one is
+/// installed and claims `boris://`, otherwise web Boris in a new browser tab.
+fn open_in_boris(ui: &egui::Ui, note: &Note, highlight: &Highlight) {
+    let native = highlight.boris_native_url(note.id());
+    if native.is_some_and(|url| crate::native_url::open_in_native_app(&url)) {
+        return;
+    }
     if let Some(url) = highlight.boris_url() {
         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
     }
@@ -217,7 +222,7 @@ fn source_ui(
 ) -> Option<NoteAction> {
     match source {
         HighlightSource::Url(url) => {
-            url_source_ui(ui, note_context, highlight, url);
+            url_source_ui(ui, note_context, note, highlight, url);
             None
         }
         HighlightSource::Event(id) => event_source_ui(ui, note_context, txn, note, id, options),
@@ -233,6 +238,7 @@ fn source_ui(
 fn url_source_ui(
     ui: &mut egui::Ui,
     note_context: &mut NoteContext,
+    note: &Note,
     highlight: &Highlight,
     url: &str,
 ) {
@@ -247,7 +253,7 @@ fn url_source_ui(
             ui.weak(url);
         });
     if response.clicked() {
-        open_in_boris(ui, highlight);
+        open_in_boris(ui, note, highlight);
     }
 }
 
@@ -371,7 +377,7 @@ fn article_label(
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(open_in_boris_label(note_context));
     if response.clicked() {
-        open_in_boris(ui, highlight);
+        open_in_boris(ui, note, highlight);
     }
 }
 
