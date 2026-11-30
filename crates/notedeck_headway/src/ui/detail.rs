@@ -14,8 +14,9 @@ use super::attach::{self, AttachTarget};
 use super::card_actions::{DetailScroll, detail_scroll_ui};
 use super::review::{QueueScope, epic_review_count, review_section_ui, review_sidebar_ui};
 use super::widgets::{
-    StatusIcon, count_badge, detail_heading, label_color, priority_icon_ui, priority_label,
-    secondary_action_button, section_label, status_icon_ui,
+    DueUrgency, StatusIcon, calendar_icon_ui, count_badge, detail_heading, due_distance,
+    label_color, priority_icon_ui, priority_label, secondary_action_button, section_label,
+    short_date, status_icon_ui,
 };
 use super::{BoardUiState, EditMode, find_card, find_detail_card, notice_ui, seed_edit_mode};
 use crate::event::{
@@ -97,6 +98,7 @@ pub(super) fn card_detail_pane_ui(
         state.detail_title_mode = seed_edit_mode(&card.title);
         state.detail_desc_mode = EditMode::Rendered;
         state.new_label.clear();
+        state.due_draft.clear();
         state.label_composer = false;
         state.new_subissue.clear();
         state.subissue_composer = false;
@@ -154,6 +156,10 @@ pub(super) fn card_detail_pane_ui(
         desc_attachments: &card.description_attachments,
         labels: &card.labels,
         priority: card.priority,
+        due: card.due,
+        today: headway::fmt::today(),
+        done: current_col.is_some_and(|col| view.column_is_terminal(&view.columns[col].id))
+            || card.subissues_done(),
         columns: &view.columns,
         created_at: card.created_at,
         updated_at: card.updated_at,
@@ -380,6 +386,15 @@ struct DetailCtx<'a> {
     labels: &'a [String],
     /// The card's resolved priority, shown as an editable row in the sidebar.
     priority: Priority,
+    /// The card's due date, shown as an editable row under the priority.
+    due: Option<event::Date>,
+    /// The day the due row measures against ([`headway::fmt::today`]).
+    today: event::Date,
+    /// The card is done, as [`BoardView::card_is_done`] decides (a terminal
+    /// column, or every subissue done), so a past due date isn't overdue.
+    /// Unlike [`terminal`](Self::terminal) this honours a board that marks no
+    /// column terminal, whose last column then counts.
+    done: bool,
     /// The board's live columns, for the status pill and column chips.
     columns: &'a [ColumnView],
     /// When the card was created / last amended (see [`CardView`](crate::event::CardView)), rendered
@@ -489,6 +504,8 @@ enum DetailOutcome {
     MoveTo(usize),
     /// Set the card's priority to this level.
     SetPriority(Priority),
+    /// Set the card's due date, or clear it with `None`.
+    SetDue(Option<event::Date>),
     /// Commit the "add label" field.
     AddLabel,
     /// Remove this label from the card's set.
@@ -652,6 +669,8 @@ fn detail_properties_ui(
         ui.add_space(SPACING_SM);
     }
     detail_priority_row_ui(ui, theme, ctx, outcome);
+    ui.add_space(SPACING_SM);
+    detail_due_row_ui(ui, theme, ctx, &mut state.due_draft, outcome);
     ui.add_space(SPACING_SM);
 
     // Same `rel_time` as the comment thread, so the two read alike. The
@@ -1629,6 +1648,76 @@ fn detail_priority_row_ui(
     });
 }
 
+/// The card's due date as a flat dropdown row under the priority, the same
+/// shape as [`detail_priority_row_ui`]: a calendar glyph and `Due Dec 6 · in 6
+/// days`, red once overdue and amber while due soon ([`DueUrgency`]), or a
+/// muted "No due date". The menu offers Today, Tomorrow and Next week, a
+/// `YYYY-MM-DD` field (Enter sets it) and, when one is set, Clear. A pick
+/// raises [`DetailOutcome::SetDue`].
+fn detail_due_row_ui(
+    ui: &mut egui::Ui,
+    theme: &ColorTheme,
+    ctx: &DetailCtx,
+    draft: &mut String,
+    outcome: &mut DetailOutcome,
+) {
+    let today = ctx.today;
+    let (color, label) = match ctx.due {
+        Some(due) => (
+            DueUrgency::of(due, today, ctx.done).color(theme),
+            format!(
+                "Due {} · {}",
+                short_date(due, today),
+                due_distance(due, today)
+            ),
+        ),
+        None => (theme.text_muted, "No due date".to_owned()),
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = SPACING_XS;
+        calendar_icon_ui(ui, color, 14.0);
+        // Flatten the idle background so the row reads as plain text; hover
+        // still highlights it as clickable.
+        ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+        ui.menu_button(egui::RichText::new(label).color(color), |ui| {
+            let picks = [
+                ("Today", today),
+                ("Tomorrow", today.plus_days(1)),
+                ("Next week", today.plus_days(7)),
+            ];
+            for (name, day) in picks {
+                let selected = ctx.due == Some(day);
+                if ui.selectable_label(selected, name).clicked() {
+                    if !selected {
+                        *outcome = DetailOutcome::SetDue(Some(day));
+                    }
+                    ui.close();
+                }
+            }
+            ui.separator();
+            let field = ui.add(
+                egui::TextEdit::singleline(draft)
+                    .hint_text("YYYY-MM-DD")
+                    .desired_width(110.0),
+            );
+            let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if entered && let Some(day) = event::Date::parse(draft) {
+                *outcome = DetailOutcome::SetDue(Some(day));
+                draft.clear();
+                ui.close();
+            }
+            if ctx.due.is_some() {
+                ui.separator();
+                let clear = egui::RichText::new("Clear due date").color(theme.text_muted);
+                if ui.selectable_label(false, clear).clicked() {
+                    *outcome = DetailOutcome::SetDue(None);
+                    ui.close();
+                }
+            }
+        });
+    });
+}
+
 /// The open card's activity feed, Linear-style: a section heading with a
 /// comment count, then the derived activity timeline (created / moved /
 /// renamed / …) interleaved chronologically with the comment thread, and a
@@ -2069,6 +2158,12 @@ fn resolve_detail_outcome(
             *action = Some(BoardAction::SetPriority {
                 card: ctx.card_id,
                 priority,
+            });
+        }
+        DetailOutcome::SetDue(due) => {
+            *action = Some(BoardAction::SetDue {
+                card: ctx.card_id,
+                due,
             });
         }
         DetailOutcome::RemoveLabel(target) => {

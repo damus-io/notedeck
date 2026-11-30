@@ -132,12 +132,53 @@ impl Date {
     /// compared against, since a card is due "on the 30th" wherever its
     /// reader stands.
     pub fn today_local() -> Date {
+        Date::of_naive(chrono::Local::now().date_naive())
+    }
+
+    /// The UTC calendar day `unix` (seconds) falls on. A frozen test clock
+    /// reads through this, so a snapshot's "today" is the same on every host
+    /// whatever its timezone (see [`crate::fmt::today`]).
+    pub fn of_unix_utc(unix: u64) -> Date {
+        let at = chrono::DateTime::from_timestamp(i64::try_from(unix).unwrap_or(i64::MAX), 0)
+            .unwrap_or_default();
+        Date::of_naive(at.date_naive())
+    }
+
+    /// How many days from `self` to `later`: `0` on the same day, negative
+    /// when `later` comes first. What a due date's urgency is measured in.
+    pub fn days_until(self, later: Date) -> i64 {
+        match (self.naive(), later.naive()) {
+            (Some(from), Some(to)) => (to - from).num_days(),
+            // Only a hand-built out-of-range Date lands here; order it anyway.
+            _ => match self.cmp(&later) {
+                std::cmp::Ordering::Less => 1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => -1,
+            },
+        }
+    }
+
+    /// The day `days` after this one (before it, when negative): the detail
+    /// pane's "Tomorrow" and "Next week" picks. A hand-built out-of-range
+    /// date, or a sum past chrono's range, comes back unchanged.
+    pub fn plus_days(self, days: i64) -> Date {
+        self.naive()
+            .and_then(|day| day.checked_add_signed(chrono::TimeDelta::try_days(days)?))
+            .map_or(self, Date::of_naive)
+    }
+
+    /// The chrono day this is, `None` for a hand-built out-of-range one.
+    fn naive(self) -> Option<chrono::NaiveDate> {
+        chrono::NaiveDate::from_ymd_opt(self.year, self.month.into(), self.day.into())
+    }
+
+    /// The `Date` of a chrono day.
+    fn of_naive(day: chrono::NaiveDate) -> Date {
         use chrono::Datelike;
-        let now = chrono::Local::now().date_naive();
         Date {
-            year: now.year(),
-            month: now.month() as u8,
-            day: now.day() as u8,
+            year: day.year(),
+            month: day.month() as u8,
+            day: day.day() as u8,
         }
     }
 }
@@ -571,6 +612,38 @@ mod tests {
             today.to_string() <= chrono_today,
             "{today} vs {chrono_today}"
         );
+    }
+
+    /// Day counts cross month and year ends, and run negative backwards.
+    #[test]
+    fn days_until_counts_calendar_days() {
+        let day = |s| Date::parse(s).unwrap();
+        assert_eq!(day("2026-11-30").days_until(day("2026-11-30")), 0);
+        assert_eq!(day("2026-11-30").days_until(day("2026-12-06")), 6);
+        assert_eq!(day("2026-12-31").days_until(day("2027-01-01")), 1);
+        assert_eq!(day("2026-12-06").days_until(day("2026-11-30")), -6);
+        assert_eq!(day("2024-02-28").days_until(day("2024-03-01")), 2);
+    }
+
+    /// Adding days rolls months and years, and undoes itself.
+    #[test]
+    fn plus_days_rolls_over() {
+        let day = |s| Date::parse(s).unwrap();
+        assert_eq!(day("2026-11-30").plus_days(1), day("2026-12-01"));
+        assert_eq!(day("2026-12-31").plus_days(7), day("2027-01-07"));
+        assert_eq!(day("2026-03-01").plus_days(-1), day("2026-02-28"));
+        assert_eq!(day("2026-11-30").plus_days(0), day("2026-11-30"));
+    }
+
+    /// A unix instant reads as its UTC day: 1_700_000_000 is
+    /// 2023-11-14T22:13:20Z.
+    #[test]
+    fn of_unix_utc_is_the_utc_day() {
+        assert_eq!(
+            Date::of_unix_utc(1_700_000_000),
+            Date::parse("2023-11-14").unwrap()
+        );
+        assert_eq!(Date::of_unix_utc(0), Date::parse("1970-01-01").unwrap());
     }
 
     #[test]

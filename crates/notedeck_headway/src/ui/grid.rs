@@ -10,8 +10,8 @@ use notedeck::tokens::{
 
 use super::filter::ViewFilter;
 use super::widgets::{
-    StatusIcon, board_nostr_uri, count_badge, issue_nostr_uri, label_chip, priority_icon_ui,
-    priority_label, progress_pill, status_icon_ui,
+    StatusIcon, board_nostr_uri, count_badge, due_chip_ui, issue_nostr_uri, label_chip,
+    priority_icon_ui, priority_label, progress_pill, status_icon_ui,
 };
 use super::{BoardEffect, BoardUiState, CardBoardMove, CardBoardOp, CardPos, InlineEdit};
 use crate::BoardSummary;
@@ -79,6 +79,7 @@ fn draw_moving_card(
     ui: &egui::Ui,
     theme: &ColorTheme,
     card: &CardView,
+    due: CardDue,
     from: egui::Rect,
     dest: egui::Rect,
     t: f32,
@@ -89,7 +90,7 @@ fn draw_moving_card(
         .fixed_pos(pos)
         .show(ui.ctx(), |ui| {
             ui.set_width(dest.width());
-            card_ui(ui, theme, card);
+            card_ui(ui, theme, card, due);
         });
 }
 
@@ -192,6 +193,12 @@ fn cards_drop_zone(
     clicked: &mut Option<NoteId>,
 ) {
     let frame = egui::Frame::new().inner_margin(egui::Margin::same(SPACING_XS as i8));
+    // Read once for the lane, not per card: every card's due chip measures
+    // against the same day.
+    let due = CardDue {
+        today: headway::fmt::today(),
+        terminal: view.column_is_terminal(&column.id),
+    };
 
     // Tracks where a release would land (also used to paint the insertion line).
     let mut hover_target: Option<usize> = None;
@@ -246,14 +253,14 @@ fn cards_drop_zone(
                         1.0,
                         MOVE_ANIM_SECS,
                     );
-                    draw_moving_card(ui, theme, card, from, dest, t);
+                    draw_moving_card(ui, theme, card, due, from, dest, t);
                     continue;
                 }
 
                 let card_id = egui::Id::unique(("headway-card", card.id));
                 let response = ui
                     .dnd_drag_source(card_id, DragCard(card.id), |ui| {
-                        card_ui(ui, theme, card);
+                        card_ui(ui, theme, card, due);
                     })
                     .response;
 
@@ -547,8 +554,19 @@ fn menu_title(title: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// What a card's due chip needs from the lane it's drawn in.
+#[derive(Clone, Copy)]
+struct CardDue {
+    /// The day the chip measures against ([`headway::fmt::today`]).
+    today: event::Date,
+    /// The lane is a terminal ("done") column, so a past date there isn't
+    /// overdue. A card whose subissues are all done is done anywhere, as
+    /// [`BoardView::card_is_done`] decides.
+    terminal: bool,
+}
+
 /// Render a single card as a styled, draggable surface.
-fn card_ui(ui: &mut egui::Ui, theme: &ColorTheme, card: &CardView) {
+fn card_ui(ui: &mut egui::Ui, theme: &ColorTheme, card: &CardView, due: CardDue) {
     egui::Frame::new()
         .fill(theme.surface_elevated)
         .corner_radius(egui::CornerRadius::same(RADIUS_MD as u8))
@@ -615,11 +633,26 @@ fn card_ui(ui: &mut egui::Ui, theme: &ColorTheme, card: &CardView) {
                 );
             }
 
-            // Subissue rollup: how many of the card's children are done.
-            if !card.subissues.is_empty() {
-                ui.add_space(2.0);
-                subissue_progress_pill(ui, theme, &card.subissues);
+            // The footer: the subissue rollup (how many of the card's
+            // children are done) and the due date, side by side.
+            if card.subissues.is_empty() && card.due.is_none() {
+                return;
             }
+            ui.add_space(2.0);
+            let Some(date) = card.due else {
+                // An undated card's rollup sits alone, outside a row, so it
+                // lays out exactly as it did before cards had a due chip.
+                subissue_progress_pill(ui, theme, &card.subissues);
+                return;
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = SPACING_XS;
+                if !card.subissues.is_empty() {
+                    subissue_progress_pill(ui, theme, &card.subissues);
+                }
+                let done = due.terminal || card.subissues_done();
+                due_chip_ui(ui, theme, date, due.today, done);
+            });
         });
 }
 

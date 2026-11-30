@@ -165,6 +165,9 @@ pub struct BoardUiState {
     detail_desc_mode: EditMode,
     /// Buffer backing the "add label" field in the detail sheet.
     new_label: String,
+    /// Buffer backing the detail sidebar's due-date field (`YYYY-MM-DD`),
+    /// cleared whenever another card opens.
+    due_draft: String,
     /// Whether the detail sheet's "add label" composer is open (it collapses to
     /// a "+ Add label" affordance, Linear-style).
     label_composer: bool,

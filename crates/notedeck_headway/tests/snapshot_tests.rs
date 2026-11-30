@@ -1146,6 +1146,110 @@ fn detail_pane_live_updates_open_card() {
     wait_for_label(&mut harness, new_desc);
 }
 
+/// Give each demo card named in `dues` its due date, through the store the way
+/// `nd headway due` would. The frozen clock makes "today" SEED_AT's UTC day,
+/// 2023-11-14.
+fn set_demo_dues(harness: &mut Harness<'static, HeadwayTestState>, dues: &[(&str, &str)]) {
+    let state = harness.state_mut();
+    let author = state.account.pubkey;
+    let secret = state.account.secret_key.secret_bytes();
+    let app_ctx = &mut state.notedeck.app_context();
+    let signer = store::Signer::new(&secret, None);
+    for &(title, due) in dues {
+        let card = demo_card_id(app_ctx.ndb, &author, title);
+        let txn = Transaction::new(app_ctx.ndb).expect("txn");
+        let reducer = headway::event::fold_board(app_ctx.ndb, &txn, &author).expect("folded");
+        let boards = reducer.finalize();
+        let view =
+            headway::event::find_board(&boards, &author, store::BOARD_ID).expect("demo board");
+        store::apply(
+            app_ctx.ndb,
+            store::BOARD_ID,
+            view,
+            &author,
+            &signer,
+            store::BoardAction::SetDue {
+                card,
+                due: event::Date::parse(due),
+            },
+            &mut store::NoPublish,
+        );
+    }
+}
+
+/// Due dates on the board and in a card's detail. With "today" frozen at
+/// 2023-11-14, the demo cards carry one of each tone: an overdue date (red), one
+/// due tomorrow (amber), one weeks out (muted), one next year (muted, with its
+/// year), and a past date on a card in Done (muted: a finished card isn't
+/// overdue). The overdue card's detail then shows its sidebar Due row in red.
+#[test]
+#[ignore] // requires lavapipe — run via scripts/snapshot-test
+fn snapshot_headway_due_dates() {
+    let mut harness = headway_harness(egui::Vec2::new(1200.0, 800.0));
+    set_demo_dues(
+        &mut harness,
+        &[
+            ("Card detail / comments view", "2023-11-10"),
+            ("Inline card creation", "2023-11-15"),
+            ("Column reordering", "2023-12-06"),
+            ("Define nostr event model for boards", "2024-01-15"),
+            ("Scaffold the Headway app crate", "2023-11-01"),
+        ],
+    );
+    wait_for_label(&mut harness, "Due Nov 10");
+    wait_for_label(&mut harness, "Due Jan 15, 2024");
+    harness.run_steps(3);
+    harness.snapshot("headway_due_dates");
+
+    harness.get_by_label("Card detail / comments view").click();
+    harness.run_ok();
+    wait_for_label(&mut harness, "Due Nov 10 · 4 days overdue");
+    harness.run_steps(3);
+    harness.snapshot("headway_detail_due");
+}
+
+/// The detail sidebar's Due row sets and clears a card's due date: an undated
+/// card reads "No due date", its menu's Tomorrow sets the day after the frozen
+/// today, and Clear due date takes it off again.
+///
+/// Field edits are stamped in whole seconds and one author's same-second tie
+/// keeps whichever folded first, so the clear waits for the next wall-clock
+/// second (see `docs/hindsight/edits-order-within-a-second.md`).
+#[test]
+fn detail_due_row_sets_and_clears_the_due_date() {
+    let mut harness = behavioral_harness(egui::Vec2::new(1200.0, 800.0));
+
+    harness.get_by_label("Column reordering").click();
+    harness.run_ok();
+    wait_for_label(&mut harness, "No due date");
+
+    harness.get_by_label("No due date").click();
+    harness.run_ok();
+    harness.get_by_label("Tomorrow").click();
+    wait_for_label(&mut harness, "Due Nov 15 · due tomorrow");
+
+    next_wall_second();
+    harness.get_by_label("Due Nov 15 · due tomorrow").click();
+    harness.run_ok();
+    harness.get_by_label("Clear due date").click();
+    wait_for_label(&mut harness, "No due date");
+}
+
+/// Wait until the wall clock's unix second turns over, so the next field edit
+/// is stamped after the last one rather than tying with it.
+fn next_wall_second() {
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after 1970")
+            .as_secs()
+    };
+    let second = now();
+    while now() == second {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A plain kind-1 nostr note that mentions a card by its `headway:board/word-word-word`
 /// id renders that reference as the card's live status chip in NoteView — the
 /// note-renderer counterpart to the detail-pane test above. Proves the browser's

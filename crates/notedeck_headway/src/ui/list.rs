@@ -44,8 +44,8 @@ use notedeck::tokens::{
 };
 
 use super::widgets::{
-    KeyedText, StatusIcon, label_color, pill_height, priority_icon_ui, priority_label,
-    status_icon_ui, text_pill, tinted_pill,
+    DueUrgency, KeyedText, StatusIcon, label_color, pill_height, priority_icon_ui, priority_label,
+    short_date, status_icon_ui, text_pill, tinted_pill,
 };
 use super::{Arrival, BoardEffect, BoardNav, BoardUiState, ViewEdit};
 use crate::cache::{BoardRef, BoardRevision};
@@ -486,13 +486,20 @@ struct LineText {
     estimate: Option<String>,
     /// `⊘ 2`: how many cards block it.
     blockers: Option<String>,
-    /// `Oct 20`.
-    due: Option<String>,
+    /// `Oct 20`, and how pressing it was when the rows were computed.
+    due: Option<DueText>,
     /// When it was created, relative (`3d ago`). Relative to when the rows
     /// were computed: a steady list doesn't re-age.
     created: String,
     /// When its content last changed, relative, likewise.
     updated: String,
+}
+
+/// A row's due date: its text and the [`DueUrgency`] it's drawn in, both
+/// decided as the rows are computed.
+struct DueText {
+    text: String,
+    urgency: DueUrgency,
 }
 
 impl ListLine {
@@ -505,8 +512,10 @@ impl ListLine {
 }
 
 impl LineText {
-    /// The property text for `card` on `board`.
-    fn of(board: &BoardView, card: &CardView) -> LineText {
+    /// The property text for `row`'s card, its due date measured against
+    /// `today`.
+    fn of(row: &ListRow, today: event::Date) -> LineText {
+        let ListRow { board, card, .. } = *row;
         let parent = card
             .parent
             .and_then(|id| board.card(id))
@@ -522,7 +531,10 @@ impl LineText {
             subissues,
             estimate: card.estimate.map(|points| format!("{points} pt")),
             blockers,
-            due: card.due.map(short_date),
+            due: card.due.map(|due| DueText {
+                text: short_date(due, today),
+                urgency: DueUrgency::of(due, today, row.is_done()),
+            }),
             created: headway::fmt::rel_time(card.created_at),
             updated: headway::fmt::rel_time(card.updated_at),
         }
@@ -538,15 +550,6 @@ fn clip(text: &str, max: usize) -> std::borrow::Cow<'_, str> {
         None => std::borrow::Cow::Borrowed(text),
         Some((at, _)) => std::borrow::Cow::Owned(format!("{}…", text[..at].trim_end())),
     }
-}
-
-/// A due date the way Linear's row shows one: `Oct 20`.
-fn short_date(date: event::Date) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let month = MONTHS[usize::from(date.month.clamp(1, 12)) - 1];
-    format!("{month} {}", date.day)
 }
 
 /// The status icon for where `slot` sits on `board`: by column position,
@@ -731,6 +734,10 @@ impl ListState {
         } else {
             Default::default()
         };
+        // One day for every row: the rows aren't recomputed as midnight
+        // passes, only as their inputs change, so a date turns overdue on
+        // the next reseed.
+        let today = headway::fmt::today();
         self.rows.clear();
         self.rows
             .extend(positions.iter().zip(&kept).map(|(pos, row)| ListLine {
@@ -740,7 +747,7 @@ impl ListState {
                 card_ref: headway::wordid::card_ref(&row.board.id, row.card.id.bytes()),
                 icon: slot_icon(pos.slot, row.board),
                 ready: ready.contains(row.card.id.bytes()),
-                text: LineText::of(row.board, row.card),
+                text: LineText::of(row, today),
             }));
         let boards: Vec<&BoardView> = sources.iter().map(|b| &**b).collect();
         self.groups = headway::query::group(&boards, &kept, self.grouping);
@@ -2532,7 +2539,11 @@ fn row_trail_ui(
     if display.contains(DisplayProp::Due)
         && let Some(due) = &text.due
     {
-        muted(ui, due).on_hover_text("Due date");
+        let label = egui::RichText::new(&due.text)
+            .small()
+            .color(due.urgency.color(theme));
+        ui.add(egui::Label::new(label).selectable(false))
+            .on_hover_text("Due date");
     }
     if display.contains(DisplayProp::Blockers)
         && let Some(blockers) = &text.blockers

@@ -568,6 +568,133 @@ pub(super) fn status_icon_ui(
     resp
 }
 
+/// How pressing a card's due date is on a given day, which decides the tone
+/// its chip is drawn in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DueUrgency {
+    /// The day has passed: drawn [`ColorTheme::destructive`].
+    Overdue,
+    /// Due today or within [`DUE_SOON_DAYS`]: drawn [`ColorTheme::warning`].
+    Soon,
+    /// Further out, or the card is already done: drawn muted, like any other
+    /// property.
+    Calm,
+}
+
+/// How many days ahead a due date still counts as [`DueUrgency::Soon`]:
+/// today and the three after it.
+pub(super) const DUE_SOON_DAYS: i64 = 3;
+
+impl DueUrgency {
+    /// How pressing `due` is on `today`. A `done` card (in a terminal column)
+    /// is never pressing: its date stays visible but calm.
+    pub(super) fn of(due: event::Date, today: event::Date, done: bool) -> DueUrgency {
+        if done {
+            return DueUrgency::Calm;
+        }
+        match today.days_until(due) {
+            ..0 => DueUrgency::Overdue,
+            0..=DUE_SOON_DAYS => DueUrgency::Soon,
+            _ => DueUrgency::Calm,
+        }
+    }
+
+    /// The text colour a due date of this urgency is drawn in.
+    pub(super) fn color(self, theme: &ColorTheme) -> egui::Color32 {
+        match self {
+            DueUrgency::Overdue => theme.destructive,
+            DueUrgency::Soon => theme.warning,
+            DueUrgency::Calm => theme.text_muted,
+        }
+    }
+}
+
+/// A due date as a chip reads it, `Dec 6`, with the year added (`Dec 6,
+/// 2027`) when it isn't `today`'s, so a date a year out isn't mistaken for
+/// one next week.
+pub(super) fn short_date(date: event::Date, today: event::Date) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = MONTHS[usize::from(date.month.clamp(1, 12)) - 1];
+    if date.year == today.year {
+        format!("{month} {}", date.day)
+    } else {
+        format!("{month} {}, {}", date.day, date.year)
+    }
+}
+
+/// How far `due` is from `today`, in words, for a due chip's hover:
+/// `due today`, `due tomorrow`, `due in 6 days`, `1 day overdue`.
+pub(super) fn due_distance(due: event::Date, today: event::Date) -> String {
+    match today.days_until(due) {
+        0 => "due today".to_owned(),
+        1 => "due tomorrow".to_owned(),
+        -1 => "1 day overdue".to_owned(),
+        n if n < 0 => format!("{} days overdue", -n),
+        n => format!("due in {n} days"),
+    }
+}
+
+/// A card's due date as a compact chip, `Due Dec 6`, tinted by its
+/// [`DueUrgency`] on `today`: red once overdue, amber while due soon, muted
+/// otherwise (and always, on a `done` card). Hovering it gives the full date
+/// and how far off it is. The board's card footer draws it.
+pub(super) fn due_chip_ui(
+    ui: &mut egui::Ui,
+    theme: &ColorTheme,
+    due: event::Date,
+    today: event::Date,
+    done: bool,
+) -> egui::Response {
+    let color = DueUrgency::of(due, today, done).color(theme);
+    let text = format!("Due {}", short_date(due, today));
+    tinted_pill(ui, &text, color).on_hover_ui(|ui| {
+        ui.label(format!("Due {due} · {}", due_distance(due, today)));
+    })
+}
+
+/// Paint a small calendar glyph, `size` px square, in `color`: a rounded
+/// outline with a heading bar and two binding rings, so no font needs to
+/// carry one. The detail sidebar's due-date row leads with it, as its status
+/// and priority rows lead with theirs.
+pub(super) fn calendar_icon_ui(
+    ui: &mut egui::Ui,
+    color: egui::Color32,
+    size: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let painter = ui.painter();
+    let body = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + size * 0.08, rect.top() + size * 0.18),
+        egui::pos2(rect.right() - size * 0.08, rect.bottom() - size * 0.06),
+    );
+    let stroke = egui::Stroke::new((size * 0.09).max(1.0), color);
+    painter.rect_stroke(
+        body,
+        egui::CornerRadius::same((size * 0.15) as u8),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let header =
+        egui::Rect::from_min_max(body.min, egui::pos2(body.right(), body.top() + size * 0.24));
+    painter.rect_filled(header, egui::CornerRadius::same((size * 0.15) as u8), color);
+    for x in [0.32, 0.68] {
+        let ring_x = rect.left() + size * x;
+        painter.line_segment(
+            [
+                egui::pos2(ring_x, rect.top() + size * 0.06),
+                egui::pos2(ring_x, rect.top() + size * 0.28),
+            ],
+            stroke,
+        );
+    }
+    resp
+}
+
 /// The human label for a priority, matching Linear's menu wording
 /// ("No priority" for the unset default).
 pub(super) fn priority_label(priority: Priority) -> &'static str {
@@ -833,5 +960,46 @@ mod tests {
             "count row centre {row_center} vs pill centre {}",
             count.fill.center().y
         );
+    }
+}
+
+#[cfg(test)]
+mod due_tests {
+    use super::*;
+
+    fn day(s: &str) -> event::Date {
+        event::Date::parse(s).expect("valid date")
+    }
+
+    /// Past is overdue, today through [`DUE_SOON_DAYS`] out is soon, later is
+    /// calm, and a done card is calm whatever its date.
+    #[test]
+    fn urgency_by_days_left_and_done() {
+        let today = day("2026-11-30");
+        let of = |due, done| DueUrgency::of(day(due), today, done);
+        assert_eq!(of("2026-11-29", false), DueUrgency::Overdue);
+        assert_eq!(of("2026-11-30", false), DueUrgency::Soon);
+        assert_eq!(of("2026-12-03", false), DueUrgency::Soon);
+        assert_eq!(of("2026-12-04", false), DueUrgency::Calm);
+        assert_eq!(of("2026-11-01", true), DueUrgency::Calm);
+    }
+
+    /// The year shows only when it isn't this one's.
+    #[test]
+    fn short_date_adds_another_years_year() {
+        let today = day("2026-11-30");
+        assert_eq!(short_date(day("2026-12-06"), today), "Dec 6");
+        assert_eq!(short_date(day("2027-01-02"), today), "Jan 2, 2027");
+    }
+
+    #[test]
+    fn due_distance_reads_in_words() {
+        let today = day("2026-11-30");
+        let words = |due| due_distance(day(due), today);
+        assert_eq!(words("2026-11-30"), "due today");
+        assert_eq!(words("2026-12-01"), "due tomorrow");
+        assert_eq!(words("2026-12-06"), "due in 6 days");
+        assert_eq!(words("2026-11-29"), "1 day overdue");
+        assert_eq!(words("2026-11-20"), "10 days overdue");
     }
 }
