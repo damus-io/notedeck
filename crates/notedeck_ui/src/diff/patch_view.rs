@@ -3680,7 +3680,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore] // requires lavapipe — run via scripts/snapshot-test
     fn diff_row_tints_rasterize_across_the_row() {
         let mut harness = chrome_harness(GitPatch::parse(ONE_CHANGE), true);
         harness.run();
