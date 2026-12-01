@@ -21,6 +21,8 @@ Options:
     --all           Run all jobs viable on current platform
     --workflow FILE  Path to workflow YAML (default: .github/workflows/rust.yml)
     -j / --jobs N   Max parallel jobs (default: half of CPU cores)
+    --job-timeout MIN  Minutes a job naming no timeout-minutes may run
+                       (default: 360, GitHub's)
 """
 
 import argparse
@@ -32,6 +34,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import NamedTuple, Optional
 
 try:
     import yaml
@@ -58,6 +61,20 @@ def dim(t):    return color("2", t)
 
 
 # --- Helpers ---
+
+# GitHub's limit on a job that names no `timeout-minutes`. A step gets no
+# limit of its own unless it names one, so a cold build that GitHub would
+# wait out is waited out here too, rather than cut off at an arbitrary step
+# timeout before any test ran.
+GITHUB_JOB_TIMEOUT_MINUTES = 360
+
+
+class Step(NamedTuple):
+    """One `run:` step of a job, ready to execute."""
+    name: str
+    script: str
+    # The step's own `timeout-minutes`, or None when it names none.
+    timeout_minutes: Optional[float]
 
 def repo_root():
     res = subprocess.run(
@@ -234,7 +251,7 @@ def resolve_reusable_workflow(job_def, root):
 
 
 def extract_run_steps(job_def, context):
-    """Extract executable (name, script) pairs from a job definition."""
+    """Extract the executable `Step`s from a job definition."""
     steps = []
     matrix_values = context.get("matrix", {})
 
@@ -261,7 +278,7 @@ def extract_run_steps(job_def, context):
         if step.get("shell") == "pwsh" and current_os() != "windows":
             continue
 
-        steps.append((name, script.strip()))
+        steps.append(Step(name, script.strip(), step.get("timeout-minutes")))
 
     return steps
 
@@ -278,8 +295,9 @@ def local_jobs():
     return max(1, multiprocessing.cpu_count() // 4)
 
 
-def run_script(name, script, root, dry_run, verbose):
-    """Run a shell script. Returns (success, output)."""
+def run_script(name, script, root, dry_run, verbose, timeout):
+    """Run a shell script, killing it after `timeout` seconds. Returns
+    (success, output)."""
     if dry_run:
         print(f"  {dim('▸')} {name}")
         for line in script.split("\n"):
@@ -302,7 +320,7 @@ def run_script(name, script, root, dry_run, verbose):
             result = subprocess.run(
                 ["bash", "-ec", script],
                 cwd=root,
-                timeout=600,
+                timeout=timeout,
                 env=env,
             )
             elapsed = time.time() - step_start
@@ -320,7 +338,7 @@ def run_script(name, script, root, dry_run, verbose):
                 cwd=root,
                 capture_output=True,
                 text=True,
-                timeout=600,
+                timeout=timeout,
                 env=env,
             )
             elapsed = time.time() - step_start
@@ -339,12 +357,18 @@ def run_script(name, script, root, dry_run, verbose):
                 return False, output
 
     except subprocess.TimeoutExpired:
-        print(f"{red('TIMEOUT')} (10 minutes)")
+        limit = f"{timeout / 60:.0f} minutes" if timeout >= 120 else f"{timeout:.0f}s"
+        print(f"{red('TIMEOUT')} ({limit})")
         return False, "TIMEOUT"
 
 
-def run_job(job_id, job_def, root, context, dry_run, verbose):
-    """Run all steps for a job. Returns True on success."""
+def run_job(job_id, job_def, root, context, dry_run, verbose, job_timeout_minutes):
+    """Run all steps for a job. Returns True on success.
+
+    Timeouts follow GitHub's: the job's `timeout-minutes` (else
+    `job_timeout_minutes`) bounds all its steps together, and a step's own
+    `timeout-minutes` bounds it alone.
+    """
     name = job_def.get("name", job_id)
     runs_on = job_def.get("runs-on", "")
 
@@ -364,8 +388,12 @@ def run_job(job_id, job_def, root, context, dry_run, verbose):
         return True
 
     start = time.time()
-    for step_name, script in steps:
-        ok, _ = run_script(step_name, script, root, dry_run, verbose)
+    deadline = start + 60 * job_def.get("timeout-minutes", job_timeout_minutes)
+    for step in steps:
+        timeout = deadline - time.time()
+        if step.timeout_minutes is not None:
+            timeout = min(timeout, 60 * step.timeout_minutes)
+        ok, _ = run_script(step.name, step.script, root, dry_run, verbose, max(timeout, 1))
         if not ok:
             return False
 
@@ -393,6 +421,10 @@ def main():
                         help="Simulate master branch context (enables packaging)")
     parser.add_argument("-j", "--parallel", type=int, default=0, metavar="N",
                         help="Max parallel jobs (default: half of CPU cores)")
+    parser.add_argument("--job-timeout", type=float, default=GITHUB_JOB_TIMEOUT_MINUTES,
+                        metavar="MIN",
+                        help="Minutes a job that names no timeout-minutes may run "
+                             f"(default: GitHub's {GITHUB_JOB_TIMEOUT_MINUTES})")
     args = parser.parse_args()
 
     if args.parallel > 0:
@@ -526,7 +558,8 @@ def main():
             results[job_id] = "skipped"
             continue
 
-        ok = run_job(job_id, jobs[job_id], root, context, args.dry_run, args.verbose)
+        ok = run_job(job_id, jobs[job_id], root, context, args.dry_run, args.verbose,
+                     args.job_timeout)
         results[job_id] = "passed" if ok else "failed"
         if not ok:
             failed = True
