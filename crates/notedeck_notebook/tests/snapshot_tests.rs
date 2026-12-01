@@ -835,9 +835,13 @@ fn seed_embed_canvas(
 ) {
     let addr = canvas_address(author, canvas_id);
     let mut publisher = NoPublish;
+    // The app auto-seeded this canvas's definition ("Notebook") during warmup,
+    // stamped with the wall clock. Stamped in that same second, this one would
+    // tie it, and the newer-wins fold would keep whichever has the lower id:
+    // "Embed" one run, "Notebook" the next. One second past now supersedes it.
     ingest(
         ndb,
-        build_canvas(canvas_id, "Embed", &[], false),
+        build_canvas(canvas_id, "Embed", &[], false).created_at(notedeck::unix_time_secs() + 1),
         secret,
         &mut publisher,
     );
@@ -926,6 +930,19 @@ fn snapshot_notebook_note_embed() {
     // so wait for a heading from deep inside that body before capturing.
     // "Stretch goals" only ever comes from the embed, never the vault row.
     wait_for_label(&mut harness, "Stretch goals");
+    // The canvas's title is its own note, which can fold after the node: until
+    // it does, the header and the vault row read the default "Notebook". Both
+    // read "Embed" once it lands, so look for any one of them.
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
+    while harness.query_all_by_label("Embed").next().is_none() {
+        harness.run_ok();
+        assert!(
+            Instant::now() < deadline,
+            "the canvas's title never folded; on screen:\n{}",
+            notedeck_testing::ui::tree_text(&harness)
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
     harness.run_steps(3);
     harness.snapshot("notebook_note_embed");
 }
