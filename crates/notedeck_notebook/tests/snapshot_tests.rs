@@ -426,6 +426,9 @@ fn build_harness_inner(
     let ctx = egui::Context::default();
     let args: Vec<String> = vec!["notedeck-test".into(), "--testrunner".into()];
     let mut notedeck = Notedeck::init(&ctx, tmpdir.path(), &args);
+    // The vault's "edited …" subtitles and a note embed's header time count
+    // back from the host's clock; pinned, they read the same on every run.
+    notedeck.app_context().time_cache.freeze_now(CLOCK_AT);
 
     let notebook = Notebook::new();
     // Mirror chrome: register the app's kind renderers into the host so a
@@ -562,6 +565,15 @@ fn wait_for_canvas_layout(harness: &mut Harness<'static, NotebookTestState>) {
     }
 }
 
+/// When the seeded notes were written: [`seed_vault`]'s first note, and every
+/// note-embed fixture.
+const SEED_AT: u64 = 1_700_000_000;
+
+/// What the host's clock reads in every harness: a little over three days
+/// after [`SEED_AT`], so a seeded note reads "edited 3d 1h ago" whatever day
+/// the test runs on.
+const CLOCK_AT: u64 = SEED_AT + 3 * 86_400 + 3_600 + 60;
+
 /// Seed one longform note per title with a deterministic `d` and `created_at`,
 /// so the vault renders the same rows in the same order every run. Production's
 /// `create_longform` stamps wall-clock `now_secs()`, which in a slow debug build
@@ -576,7 +588,7 @@ fn seed_vault(ndb: &Ndb, secret: &[u8; 32], titles: &[&str]) {
             ..Default::default()
         };
         let builder =
-            build_longform(&format!("seed-{i:02}"), &input).created_at(1_700_000_000 + i as u64);
+            build_longform(&format!("seed-{i:02}"), &input).created_at(SEED_AT + i as u64);
         ingest(ndb, builder, secret, &mut NoPublish).expect("seed longform");
     }
 }
@@ -805,7 +817,7 @@ fn seed_embed_note(ndb: &Ndb, secret: &[u8; 32], d: &str, title: &str, summary: 
         content: body.to_string(),
         ..Default::default()
     };
-    let builder = build_longform(d, &input).created_at(1_700_000_000);
+    let builder = build_longform(d, &input).created_at(SEED_AT);
     ingest(ndb, builder, secret, &mut NoPublish).expect("seed embed longform");
 }
 

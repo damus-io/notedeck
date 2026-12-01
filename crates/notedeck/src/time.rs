@@ -295,10 +295,18 @@ impl RelativeTimeCache {
         self.frozen_now = Some(now);
     }
 
-    /// [`time_ago_between`](Self::time_ago_between) against the wall clock, or
-    /// against the instant given to [`freeze_now`](Self::freeze_now).
+    /// The host's "now" for anything drawn relative to it: the wall clock, or
+    /// the instant given to [`freeze_now`](Self::freeze_now). An app that
+    /// formats its own relative times (a list's "edited 2h ago") reads it here
+    /// rather than the system clock, so a host a snapshot test froze draws them
+    /// the same on every run.
+    pub fn now(&self) -> u64 {
+        self.frozen_now.unwrap_or_else(unix_time_secs)
+    }
+
+    /// [`time_ago_between`](Self::time_ago_between) against [`now`](Self::now).
     pub fn time_ago_since(&mut self, i18n: &mut Localization, timestamp: u64) -> &str {
-        let now = self.frozen_now.unwrap_or_else(unix_time_secs);
+        let now = self.now();
 
         self.time_ago_between(i18n, timestamp, now)
     }

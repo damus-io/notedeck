@@ -7648,13 +7648,11 @@ fn snapshot_headway_detail_review_sidebar() {
     let card = harness_card_id(&mut harness, DETAIL_REVIEW_CARD);
     // One comment, since comments added in the same second would order by id
     // and so differ from run to run. It's stamped in the oldest record's
-    // second, not by `AddComment`: the records are stamped one past another
-    // (T, T+1, …, running ahead of the clock), so a wall-clock comment lands
-    // between whichever two records the seeding time put it. A same-second
-    // tie draws the activity row first, so the thread is always the oldest
-    // record, the comment, then the other three. The comment's "now" is
-    // still wall-clock (the note renderer isn't on the frozen clock), so it
-    // holds only while seeding through render stays under ~2s.
+    // second: the records are stamped one past another (T, T+1, …, running
+    // ahead of the clock), and a same-second tie draws the activity row
+    // first, so the thread is always the oldest record, the comment, then the
+    // other three. T is the frozen clock (`headway::fmt::now`) the board
+    // renders against, so every time drawn here is the same on every run.
     {
         let state = harness.state_mut();
         let author = state.account.pubkey;

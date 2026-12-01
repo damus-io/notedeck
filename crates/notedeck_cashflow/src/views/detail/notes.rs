@@ -61,9 +61,9 @@ struct NoteGalleys {
 }
 
 impl NotesGalleys {
-    /// `thread` laid out `width` wide.
-    fn lay_out(l: &Layouter<'_>, thread: &Thread, width: f32) -> Self {
-        let now = super::unix_now();
+    /// `thread` laid out `width` wide, each note's age counted back from
+    /// `now`.
+    fn lay_out(l: &Layouter<'_>, thread: &Thread, width: f32, now: u64) -> Self {
         let count = thread.notes.len();
         let heading = if count == 0 {
             l.bold("Notes", 15.0)
@@ -109,6 +109,9 @@ pub(super) struct Section<'a> {
     pub(super) thread: &'a Thread,
     /// Whether a post hasn't come back yet.
     pub(super) saving: bool,
+    /// The host's clock, in unix seconds, that each note's age counts back
+    /// from ([`crate::views::ViewCx::now`]).
+    pub(super) now: u64,
 }
 
 /// Something the section asked for.
@@ -129,6 +132,7 @@ pub(super) fn section_ui(
         state,
         thread,
         saving,
+        now,
     } = section;
     let ppp = ui.ctx().pixels_per_point();
     if !state
@@ -140,7 +144,7 @@ pub(super) fn section_ui(
             painter: ui.painter(),
             bold: palette.faces.bold.clone(),
         };
-        state.galleys = Some(NotesGalleys::lay_out(&l, thread, width));
+        state.galleys = Some(NotesGalleys::lay_out(&l, thread, width, now));
     }
     let g = state.galleys.as_ref()?;
 

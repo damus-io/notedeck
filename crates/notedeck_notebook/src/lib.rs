@@ -1275,14 +1275,15 @@ impl notedeck::App for Notebook {
                 // from the fold pump.
                 if poll.changed || vault_changed {
                     let notes = self.vault_sync.notes();
+                    let now = ctx.time_cache.now();
                     let rows = cache.with_canvases(ctx.ndb, &txn, &author, |canvases| {
-                        vault_rows(ctx.i18n, notes, canvases)
+                        vault_rows(ctx.i18n, notes, canvases, now)
                     });
                     // `with_canvases` is `None` only before the first canvas fold;
                     // project the notes alone until a canvas surfaces.
                     self.vault_rows = match rows {
                         Some(rows) => rows,
-                        None => vault_rows(ctx.i18n, notes, &[]),
+                        None => vault_rows(ctx.i18n, notes, &[], now),
                     };
                 }
                 poll

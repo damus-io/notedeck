@@ -35,15 +35,21 @@ pub fn today() -> crate::event::Date {
     }
 }
 
-/// A coarse "x ago" rendering of a unix timestamp for the comment thread.
-pub fn rel_time(created_at: u64) -> String {
-    let now = FROZEN_NOW.get().unwrap_or_else(|| {
+/// Now, in unix seconds: the wall clock, or under [`freeze_now`] the frozen
+/// instant. What [`rel_time`] measures against, and what the store stamps a
+/// write with, so a frozen thread writes and renders on one clock.
+pub fn now() -> u64 {
+    FROZEN_NOW.get().unwrap_or_else(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0)
-    });
-    let secs = now.saturating_sub(created_at);
+    })
+}
+
+/// A coarse "x ago" rendering of a unix timestamp for the comment thread.
+pub fn rel_time(created_at: u64) -> String {
+    let secs = now().saturating_sub(created_at);
     match secs {
         0..=59 => "just now".to_string(),
         60..=3599 => format!("{}m ago", secs / 60),

@@ -162,7 +162,7 @@ impl DetailState {
                 suggested: ledger.triage.suggestion_for(record),
                 similar: &ledger.similar.like(ledger.books, inputs, txn),
                 alike: ledger.similar.same_payee(ledger.books, txn),
-                now: unix_now(),
+                now: cx.now,
             }))
         });
         self.cached = Some(Cached {
@@ -184,13 +184,6 @@ pub(crate) fn title_of(books: &cashflow::Books, record: &str) -> String {
     let journal = ledger.journal();
     let row = journal.txn(txn);
     model::title(journal.strings.get(row.payee), row.date)
-}
-
-/// The system clock, in unix seconds.
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// Every text of the detail, laid out in [`Color32::PLACEHOLDER`] so
@@ -507,6 +500,7 @@ pub(crate) fn ui(cx: &mut ViewCx<'_>, ui: &mut egui::Ui, under: View) -> DetailO
         state: notes,
         thread,
         saving: cx.notes.saving,
+        now: cx.now,
     });
     match cached.as_mut() {
         Some(Cached {
