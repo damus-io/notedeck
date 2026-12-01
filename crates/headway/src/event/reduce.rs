@@ -6,11 +6,11 @@ use std::collections::{HashMap, HashSet};
 use nostrdb_net::NoteId;
 
 use super::model::{
-    COL_ARCHIVED, COL_DELETED, Date, Field, Priority, ReviewFields, column_is_terminal,
+    BoardCoord, COL_ARCHIVED, COL_DELETED, Date, Field, Priority, ReviewFields, column_is_terminal,
 };
 use super::parse::{
     BlockerSet, BoardEvent, CommentEvent, Container, CoverNote, FieldEdit, HeadwayEvent,
-    IssueEvent, LabelSet, PlacementEvent, RelatedSet, RelationEvent, ReviewCommentEvent,
+    IssueEvent, LabelSet, Origin, PlacementEvent, RelatedSet, RelationEvent, ReviewCommentEvent,
     ReviewEvent, ReviewSourceEvent, SequenceEvent, SubjectEdit,
 };
 use super::view::{
@@ -69,6 +69,115 @@ impl ChildPlacements<'_> {
 /// so walking a deep epic for every card and edge that names it stays linear.
 type DoneMemo = HashMap<[u8; 32], bool>;
 
+/// An overlay event as a slot holds it: who wrote it, how that is proven,
+/// and when, which is all [`Latest`] needs to pick a winner.
+trait Amendment {
+    fn author(&self) -> &[u8; 32];
+    fn origin(&self) -> Origin;
+    fn created_at(&self) -> u64;
+}
+
+/// Implement [`Amendment`] for overlay events with `author`, `origin` and
+/// `created_at` fields.
+macro_rules! amendment {
+    ($($t:ty),*) => {$(
+        impl Amendment for $t {
+            fn author(&self) -> &[u8; 32] {
+                &self.author
+            }
+            fn origin(&self) -> Origin {
+                self.origin
+            }
+            fn created_at(&self) -> u64 {
+                self.created_at
+            }
+        }
+    )*};
+}
+
+amendment!(
+    PlacementEvent,
+    SubjectEdit,
+    CoverNote,
+    LabelSet,
+    FieldEdit,
+    RelationEvent,
+    SequenceEvent,
+    BlockerSet,
+    RelatedSet
+);
+
+/// One overlay slot's candidates: the newest event from each writer (author
+/// claim plus [`Origin`]), so a read can pick the newest *authorised* one with
+/// [`winner`](Self::winner).
+///
+/// Keeping only the newest event overall would let an unauthorised write
+/// shadow an authorised one: a rumor sealed by another board would erase the
+/// card's real title, column or blockers instead of being ignored, since
+/// authority is only known at resolve time (it needs the issue, which may
+/// arrive later). Almost every slot has one writer, so that case is inline.
+enum Latest<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
+impl<T: Amendment> Latest<T> {
+    /// Every candidate, one per writer.
+    fn all(&self) -> &[T] {
+        match self {
+            Latest::One(event) => std::slice::from_ref(event),
+            Latest::Many(events) => events,
+        }
+    }
+
+    /// Fold `event` in: it replaces its own writer's event when newer, and
+    /// joins the candidates when its writer is new.
+    fn offer(&mut self, event: T) {
+        let same_writer =
+            |cur: &T| cur.author() == event.author() && cur.origin() == event.origin();
+        let slot = match self {
+            Latest::One(cur) if same_writer(cur) => Some(cur),
+            Latest::Many(all) => all.iter_mut().find(|cur| same_writer(cur)),
+            Latest::One(_) => None,
+        };
+        if let Some(cur) = slot {
+            if event.created_at() > cur.created_at() {
+                *cur = event;
+            }
+            return;
+        }
+        match self {
+            Latest::Many(all) => all.push(event),
+            Latest::One(_) => {
+                let Latest::One(first) = std::mem::replace(self, Latest::Many(Vec::new())) else {
+                    unreachable!("matched One above");
+                };
+                *self = Latest::Many(vec![first, event]);
+            }
+        }
+    }
+
+    /// The newest candidate `authorised` accepts: latest-authorised-wins. Ties
+    /// on time break by author then origin, which differ between writers, so
+    /// the winner doesn't depend on arrival order.
+    fn winner(&self, authorised: impl Fn(&T) -> bool) -> Option<&T> {
+        self.all()
+            .iter()
+            .filter(|e| authorised(e))
+            .max_by_key(|e| (e.created_at(), *e.author(), e.origin()))
+    }
+}
+
+/// Offer `event` to the slot at `key` in `map`, opening the slot if it is new.
+fn offer<K: std::hash::Hash + Eq, T: Amendment>(map: &mut HashMap<K, Latest<T>>, key: K, event: T) {
+    match map.entry(key) {
+        std::collections::hash_map::Entry::Occupied(mut slot) => slot.get_mut().offer(event),
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(Latest::One(event));
+        }
+    }
+}
+
 /// One raw event retained for the activity timeline: a clone of the parsed
 /// event as it arrived, kept even after a newer one supersedes it in the
 /// latest-wins overlays. Stored in a [`std::collections::BTreeSet`] per issue,
@@ -99,28 +208,15 @@ impl ActivityRecord {
     }
 }
 
-/// Who may amend a card in a folded board — the axis the reducer's validity gate
-/// keys off.
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Authority {
-    /// Own (single-writer) board: only the card's author or the board owner may
-    /// amend a card. This is [`fold_board`](super::fold_board)'s model.
-    #[default]
-    Owner,
-    /// Shared (team) board: every holder of the team key may amend any card, so
-    /// the author-identity gate is bypassed. Sound only because
-    /// [`fold_shared_board`](super::fold_shared_board) pre-filters the walk to team-sealed rumors (see
-    /// [`team_sealed`](super::team_sealed)) — reaching the reducer already proves the editor held the
-    /// team key. Per-member edit *permissions* (an admin-signed roster) are the
-    /// separate G6 gate, tracked at `headway:headway/purchase-arch-since`.
-    TeamKey,
-}
-
 #[derive(Default)]
 pub struct BoardReducer {
-    /// The validity gate applied to overlays/placements at resolve time — see
-    /// [`Authority`] and [`BoardReducer::trusts_all`].
-    authority: Authority,
+    /// The board each known channel (team) pubkey belongs to, registered by the
+    /// fold that gathered it ([`admit_channels`](Self::admit_channels)). A rumor
+    /// sealed under one of these speaks for that board's cards and no others:
+    /// the per-card authority [`amends`](Self::amends) applies at resolve time.
+    /// Per-member edit *permissions* inside a board (an admin-signed roster) are
+    /// the separate G6 gate, tracked at `headway:headway/purchase-arch-since`.
+    channels: HashMap<[u8; 32], BoardCoord>,
     /// Latest board event per (author, board_id).
     boards: HashMap<(Vec<u8>, String), BoardEvent>,
     /// Issues by id (immutable, but a relay may hand us duplicates).
@@ -129,17 +225,17 @@ pub struct BoardReducer {
     /// placed on several boards at once, so the key includes the board, not just
     /// the issue. Latest-authorised-wins within each key (a re-`move` on the same
     /// board supersedes the previous slot).
-    placements: HashMap<PlacementKey, PlacementEvent>,
-    subjects: HashMap<[u8; 32], SubjectEdit>,
-    covers: HashMap<[u8; 32], CoverNote>,
+    placements: HashMap<PlacementKey, Latest<PlacementEvent>>,
+    subjects: HashMap<[u8; 32], Latest<SubjectEdit>>,
+    covers: HashMap<[u8; 32], Latest<CoverNote>>,
     /// Latest scalar [`Field`] overlays per issue, one slot per field
     /// (latest-authorised-wins). Absent = the field was never set; the resolved
     /// typed value comes from parsing [`FieldEdit::value`] at finalize.
-    fields: HashMap<[u8; 32], HashMap<Field, FieldEdit>>,
+    fields: HashMap<[u8; 32], HashMap<Field, Latest<FieldEdit>>>,
     /// Latest label set per issue. Each label event is the *complete* set for
     /// the card (snapshot semantics), so the newest authorised one wins — this
     /// is what makes label *removal* expressible: republish the set without it.
-    labels: HashMap<[u8; 32], LabelSet>,
+    labels: HashMap<[u8; 32], Latest<LabelSet>>,
     /// Comments by comment id. Append-only — every comment is kept (unlike the
     /// latest-wins overlays above) and grouped onto its issue at finalize. Keying
     /// by comment id dedupes the duplicates a relay may hand us.
@@ -160,24 +256,24 @@ pub struct BoardReducer {
     /// Latest relation per *child* issue — the child's one parent slot.
     /// Latest-authorised-wins like every other overlay; authority needs the
     /// issue maps so it's checked at resolve time, not here.
-    relations: HashMap<[u8; 32], RelationEvent>,
+    relations: HashMap<[u8; 32], Latest<RelationEvent>>,
     /// Latest blocker set per *blocked* issue — its complete dependency edge set
     /// (snapshot semantics like [`labels`](Self::labels), so removal is a
     /// republish without the edge). Latest-authorised-wins; authority is checked
     /// at resolve time against the issue maps, not here.
-    blockers: HashMap<[u8; 32], BlockerSet>,
+    blockers: HashMap<[u8; 32], Latest<BlockerSet>>,
     /// Latest related-to set per *storing* card — its complete related edge set on
     /// that endpoint (snapshot semantics like [`blockers`](Self::blockers), so
     /// removal is a republish without the edge). The relation is undirected, so at
     /// resolve time a card's rendered set unions its own entry with every entry
     /// naming it. Latest-authorised-wins; authority is checked at resolve time
     /// against the issue maps, not here.
-    related: HashMap<[u8; 32], RelatedSet>,
+    related: HashMap<[u8; 32], Latest<RelatedSet>>,
     /// Latest sequence overlay per `(container, issue)` — the card's fractional
     /// work-order rank within that container (board root or parent card).
     /// Latest-authorised-wins; authority needs the issue maps so it's checked at
     /// resolve time, not here (like placements). Absent = the card is unsequenced.
-    seqs: HashMap<(Container, [u8; 32]), SequenceEvent>,
+    seqs: HashMap<(Container, [u8; 32]), Latest<SequenceEvent>>,
     /// Full mutation history per issue, feeding the derived activity timeline
     /// ([`CardView::activity`]). The overlays above keep only the winner;
     /// nostrdb keeps every superseded event, so the fold sees them all and this
@@ -186,23 +282,86 @@ pub struct BoardReducer {
 }
 
 impl BoardReducer {
-    /// A reducer for a shared (team) board: every folded editor is trusted, so
-    /// authority follows team-key possession rather than card/board authorship.
-    /// Only sound when fed a team-sealed-only walk — see [`Authority::TeamKey`]
-    /// and [`fold_shared_board`](super::fold_shared_board).
-    pub(super) fn team_authored() -> Self {
-        Self {
-            authority: Authority::TeamKey,
-            ..Default::default()
+    /// Register `channels` as the channel (team) pubkeys of the board at
+    /// `board`, so a rumor sealed under any of them may amend that board's
+    /// cards. A board holds several channels once its key has rotated, and
+    /// every one of them speaks for it. Registering again is a no-op, so the
+    /// reducer stays idempotent. A channel the reducer never learns vouches only
+    /// for cards sealed under that same channel (see [`seal_vouches`](Self::seal_vouches)).
+    pub fn admit_channels(&mut self, board: &BoardCoord, channels: &[[u8; 32]]) {
+        for channel in channels {
+            self.channels.insert(*channel, board.clone());
         }
     }
 
-    /// Whether the author-identity validity gate is bypassed because authority is
-    /// delegated to team-key possession (a shared board). Every per-overlay and
-    /// per-placement gate short-circuits through this: on a shared board the fold
-    /// already proved the editor held the team key, so any of them may amend.
-    fn trusts_all(&self) -> bool {
-        self.authority == Authority::TeamKey
+    /// Whether a rumor sealed under `channel` speaks for `card`: the channel
+    /// belongs to the board that owns the card. A sealed card belongs to the
+    /// board of the channel its issue is sealed under; a plaintext card to the
+    /// board its `a` tag anchors it at (a card written in the clear on a board
+    /// that was sealed later still takes that board's sealed edits). Between
+    /// channels the reducer wasn't told about, only the very same channel
+    /// matches.
+    ///
+    /// This is what stops a member of one board rewriting another board's card
+    /// once several boards fold into one reducer: their seal names their own
+    /// board, never the card's.
+    fn seal_vouches(&self, channel: &[u8; 32], card: &IssueEvent) -> bool {
+        let sealed_for = self.channels.get(channel);
+        match card.origin {
+            Origin::Sealed(home) => match (self.channels.get(&home), sealed_for) {
+                (Some(home), Some(sealed_for)) => home == sealed_for,
+                _ => home == *channel,
+            },
+            Origin::Signed => {
+                sealed_for.is_some_and(|b| b.owner == card.board_author && b.slug == card.board_id)
+            }
+        }
+    }
+
+    /// Whether an event `author` wrote, proven as `origin`, may amend `card`
+    /// when it is shown on a board owned by `board_author`: the one authority
+    /// rule every overlay read goes through.
+    ///
+    /// - **Sealed** (a rumor): only its seal counts, never the author it names,
+    ///   which is unproven. It amends the card when its channel belongs to the
+    ///   card's own board ([`seal_vouches`](Self::seal_vouches)).
+    /// - **Signed**, on a card sealed under a known channel: only that board's
+    ///   owner, who may amend anything on their board in the clear.
+    /// - **Signed**, otherwise: the owner rule, so the card's author or the
+    ///   board owner.
+    fn amends(
+        &self,
+        author: &[u8; 32],
+        origin: Origin,
+        card: &IssueEvent,
+        board_author: &[u8; 32],
+    ) -> bool {
+        if let Origin::Sealed(channel) = origin {
+            return self.seal_vouches(&channel, card);
+        }
+        if let Origin::Sealed(home) = card.origin
+            && let Some(home) = self.channels.get(&home)
+        {
+            return author == &home.owner;
+        }
+        author == &card.author || author == board_author
+    }
+
+    /// Whether placement `p` may put `card` on the board it targets. A
+    /// placement is authorised by that board, not the card's: a seal must be
+    /// one of the target board's channels, and in the clear the target board's
+    /// owner may place any card, and a plaintext card's author may place it.
+    fn places(&self, p: &PlacementEvent, card: &IssueEvent) -> bool {
+        match p.origin {
+            Origin::Sealed(channel) => match self.channels.get(&channel) {
+                Some(b) => b.owner == p.board_author && b.slug == p.board_id,
+                None => self.seal_vouches(&channel, card),
+            },
+            Origin::Signed => {
+                p.author == p.board_author
+                    || (card.origin == Origin::Signed && p.author == card.author)
+            }
+        }
     }
 
     /// Fold a single event into the accumulator.
@@ -228,53 +387,24 @@ impl BoardReducer {
                     board_id: p.board_id.clone(),
                     issue_id: p.issue_id,
                 };
-                if self
-                    .placements
-                    .get(&key)
-                    .is_none_or(|cur| newer(p.created_at, &p.author, cur.created_at, &cur.author))
-                {
-                    self.placements.insert(key, p);
-                }
+                offer(&mut self.placements, key, p);
             }
             HeadwayEvent::Subject(s) => {
                 self.remember(s.issue_id, ActivityRecord::Subject(s.clone()));
-                if self
-                    .subjects
-                    .get(&s.issue_id)
-                    .is_none_or(|cur| newer(s.created_at, &s.author, cur.created_at, &cur.author))
-                {
-                    self.subjects.insert(s.issue_id, s);
-                }
+                offer(&mut self.subjects, s.issue_id, s);
             }
             HeadwayEvent::Cover(c) => {
                 self.remember(c.issue_id, ActivityRecord::Cover(c.clone()));
-                if self
-                    .covers
-                    .get(&c.issue_id)
-                    .is_none_or(|cur| newer(c.created_at, &c.author, cur.created_at, &cur.author))
-                {
-                    self.covers.insert(c.issue_id, c);
-                }
+                offer(&mut self.covers, c.issue_id, c);
             }
             HeadwayEvent::Labels(l) => {
                 self.remember(l.issue_id, ActivityRecord::Labels(l.clone()));
-                if self
-                    .labels
-                    .get(&l.issue_id)
-                    .is_none_or(|cur| newer(l.created_at, &l.author, cur.created_at, &cur.author))
-                {
-                    self.labels.insert(l.issue_id, l);
-                }
+                offer(&mut self.labels, l.issue_id, l);
             }
             HeadwayEvent::Field(f) => {
                 self.remember(f.issue_id, ActivityRecord::Field(f.clone()));
                 let slot = self.fields.entry(f.issue_id).or_default();
-                if slot
-                    .get(&f.field)
-                    .is_none_or(|cur| newer(f.created_at, &f.author, cur.created_at, &cur.author))
-                {
-                    slot.insert(f.field, f);
-                }
+                offer(slot, f.field, f);
             }
             HeadwayEvent::Comment(c) => {
                 // Append-only and immutable: keep the first sighting; later
@@ -295,51 +425,27 @@ impl BoardReducer {
             }
             HeadwayEvent::Relation(r) => {
                 self.remember(r.child_id, ActivityRecord::Relation(r.clone()));
-                if self
-                    .relations
-                    .get(&r.child_id)
-                    .is_none_or(|cur| newer(r.created_at, &r.author, cur.created_at, &cur.author))
-                {
-                    self.relations.insert(r.child_id, r);
-                }
+                offer(&mut self.relations, r.child_id, r);
             }
             HeadwayEvent::Sequence(s) => {
                 // Deliberately not remembered into activity history: reseqs are
                 // high-churn work-order shuffles and would bury meaningful events
                 // (moves, renames) in noise. See the `birth-plate-alien` design.
                 let key = (s.container.clone(), s.issue_id);
-                if self
-                    .seqs
-                    .get(&key)
-                    .is_none_or(|cur| newer(s.created_at, &s.author, cur.created_at, &cur.author))
-                {
-                    self.seqs.insert(key, s);
-                }
+                offer(&mut self.seqs, key, s);
             }
             HeadwayEvent::Blockers(b) => {
                 // Not remembered into activity history for now: dependency edits
                 // are lower-signal than moves/renames and the timeline has no
                 // blocker row yet. (A future `blocked-by changed` row can add it,
                 // mirroring the labels diff.)
-                if self
-                    .blockers
-                    .get(&b.blocked_id)
-                    .is_none_or(|cur| newer(b.created_at, &b.author, cur.created_at, &cur.author))
-                {
-                    self.blockers.insert(b.blocked_id, b);
-                }
+                offer(&mut self.blockers, b.blocked_id, b);
             }
             HeadwayEvent::Related(r) => {
                 // Not remembered into activity history for now: like blocker
                 // edits, related-to edits are lower-signal than moves/renames and
                 // the timeline has no related row yet.
-                if self
-                    .related
-                    .get(&r.card_id)
-                    .is_none_or(|cur| newer(r.created_at, &r.author, cur.created_at, &cur.author))
-                {
-                    self.related.insert(r.card_id, r);
-                }
+                offer(&mut self.related, r.card_id, r);
             }
         }
     }
@@ -370,7 +476,7 @@ impl BoardReducer {
         board_id: &str,
     ) -> Vec<ActivityView> {
         let authorised =
-            |who: &[u8; 32]| self.trusts_all() || who == &issue.author || who == board_author;
+            |who: &[u8; 32], origin: Origin| self.amends(who, origin, issue, board_author);
         let mut out = vec![ActivityView {
             author: issue.author,
             created_at: issue.created_at,
@@ -417,7 +523,7 @@ impl BoardReducer {
                 ActivityRecord::Placement(p) => {
                     if p.board_author != *board_author
                         || p.board_id != board_id
-                        || !authorised(&p.author)
+                        || !self.places(p, issue)
                     {
                         continue;
                     }
@@ -445,7 +551,7 @@ impl BoardReducer {
                     });
                 }
                 ActivityRecord::Subject(s) => {
-                    if silent || !authorised(&s.author) {
+                    if silent || !authorised(&s.author, s.origin) {
                         continue;
                     }
                     out.push(ActivityView {
@@ -457,7 +563,7 @@ impl BoardReducer {
                     });
                 }
                 ActivityRecord::Cover(c) => {
-                    if silent || !authorised(&c.author) {
+                    if silent || !authorised(&c.author, c.origin) {
                         continue;
                     }
                     out.push(ActivityView {
@@ -467,7 +573,7 @@ impl BoardReducer {
                     });
                 }
                 ActivityRecord::Labels(l) => {
-                    if !authorised(&l.author) {
+                    if !authorised(&l.author, l.origin) {
                         continue;
                     }
                     let mut new: Vec<&str> = l.labels.iter().map(String::as_str).collect();
@@ -494,7 +600,7 @@ impl BoardReducer {
                     });
                 }
                 ActivityRecord::Field(f) => {
-                    if !authorised(&f.author) {
+                    if !authorised(&f.author, f.origin) {
                         continue;
                     }
                     // Normalise "no value" so priority's explicit "none" and an
@@ -540,7 +646,8 @@ impl BoardReducer {
                     });
                 }
                 ActivityRecord::Review(r) => {
-                    if !authorised(&r.author) || !seen_reviews.insert(&r.fields) || silent {
+                    if !authorised(&r.author, r.origin) || !seen_reviews.insert(&r.fields) || silent
+                    {
                         continue;
                     }
                     out.push(ActivityView {
@@ -562,60 +669,58 @@ impl BoardReducer {
     /// naming other cards inside activity rows. `None` if the issue is unknown.
     fn card_title(&self, issue_id: &[u8; 32], board_author: &[u8; 32]) -> Option<String> {
         let issue = self.issues.get(issue_id)?;
-        let authorised =
-            |who: &[u8; 32]| self.trusts_all() || who == &issue.author || who == board_author;
         Some(
             self.subjects
                 .get(issue_id)
-                .filter(|s| authorised(&s.author))
+                .and_then(|slot| {
+                    slot.winner(|s| self.amends(&s.author, s.origin, issue, board_author))
+                })
                 .map(|s| s.subject.clone())
                 .unwrap_or_else(|| issue.subject.clone()),
         )
     }
 
-    /// A relation is honoured when its author is the child's author, the named
-    /// parent's author, or the board author — the authorised set of the other
-    /// overlays extended to both endpoints of the edge.
+    /// Whether `author` (proven as `origin`) may amend the card `id`: the
+    /// [`amends`](Self::amends) rule, and `false` for a card the fold doesn't
+    /// hold, whose board can't be told.
+    fn amends_id(
+        &self,
+        author: &[u8; 32],
+        origin: Origin,
+        id: &[u8; 32],
+        board_author: &[u8; 32],
+    ) -> bool {
+        self.issues
+            .get(id)
+            .is_some_and(|card| self.amends(author, origin, card, board_author))
+    }
+
+    /// A relation is honoured when it may amend the child, whose one parent
+    /// slot it fills (see [`amends`](Self::amends)). In the clear, the named
+    /// parent's author may also file a plaintext card under their own
+    /// plaintext epic.
     fn relation_authorised(&self, r: &RelationEvent, board_author: &[u8; 32]) -> bool {
-        if self.trusts_all() || &r.author == board_author {
+        if self.amends_id(&r.author, r.origin, &r.child_id, board_author) {
             return true;
         }
-        if self
-            .issues
-            .get(&r.child_id)
-            .is_some_and(|c| c.author == r.author)
-        {
-            return true;
-        }
-        r.parent_id
-            .and_then(|p| self.issues.get(&p))
-            .is_some_and(|p| p.author == r.author)
+        r.origin == Origin::Signed
+            && r.parent_id
+                .and_then(|p| self.issues.get(&p))
+                .is_some_and(|p| p.origin == Origin::Signed && p.author == r.author)
     }
 
-    /// Whether a blocker set is authorised: like a relation, honoured when
-    /// authored by the board owner, by the blocked card's author, or — on a shared
-    /// board — any team-key holder. (The *blockers* it points at may live on other
-    /// boards and belong to anyone; authority is over the blocked card's slot.)
+    /// Whether a blocker set is authorised: when it may amend the blocked card,
+    /// whose slot it fills. The *blockers* it points at may live on other boards
+    /// and belong to anyone.
     fn blocker_authorised(&self, b: &BlockerSet, board_author: &[u8; 32]) -> bool {
-        self.trusts_all()
-            || &b.author == board_author
-            || self
-                .issues
-                .get(&b.blocked_id)
-                .is_some_and(|c| c.author == b.author)
+        self.amends_id(&b.author, b.origin, &b.blocked_id, board_author)
     }
 
-    /// Whether a related-to set is authorised: like a blocker set, honoured when
-    /// authored by the board owner, by the storing card's author, or — on a shared
-    /// board — any team-key holder. Authority is over the storing card's slot; the
-    /// partners it names may live on other boards and belong to anyone.
+    /// Whether a related-to set is authorised: when it may amend the storing
+    /// card, whose slot it fills. The partners it names may live on other
+    /// boards and belong to anyone.
     fn related_authorised(&self, r: &RelatedSet, board_author: &[u8; 32]) -> bool {
-        self.trusts_all()
-            || &r.author == board_author
-            || self
-                .issues
-                .get(&r.card_id)
-                .is_some_and(|c| c.author == r.author)
+        self.amends_id(&r.author, r.origin, &r.card_id, board_author)
     }
 
     /// The authorised relations naming `parent` as their parent — the edges that
@@ -628,8 +733,8 @@ impl BoardReducer {
     ) -> impl Iterator<Item = &'a RelationEvent> + 'a {
         self.relations
             .values()
+            .filter_map(move |slot| slot.winner(|r| self.relation_authorised(r, board_author)))
             .filter(move |r| r.parent_id.as_ref() == Some(parent))
-            .filter(move |r| self.relation_authorised(r, board_author))
     }
 
     /// Where `child_id` sits across every board: its live placements with their
@@ -640,17 +745,18 @@ impl BoardReducer {
         let child = self.issues.get(child_id)?;
 
         // The child's winning placements, one per board, authorised like the
-        // board fold: by the child's author or that placement's board author.
+        // board fold (see `places`).
         let mut placed = 0usize;
         let mut archived_somewhere = false;
         let mut live: Vec<LivePlacement> = Vec::new();
 
-        for (key, p) in &self.placements {
-            if &key.issue_id != child_id
-                || (!self.trusts_all() && p.author != child.author && p.author != key.board_author)
-            {
+        for (key, slot) in &self.placements {
+            if &key.issue_id != child_id {
                 continue;
             }
+            let Some(p) = slot.winner(|p| self.places(p, child)) else {
+                continue;
+            };
             placed += 1;
             match p.col.as_str() {
                 COL_DELETED => {}
@@ -739,13 +845,11 @@ impl BoardReducer {
         memo: &mut DoneMemo,
     ) -> Option<SubissueView> {
         let child = self.issues.get(child_id)?;
-        let authorised =
-            |who: &[u8; 32]| self.trusts_all() || who == &child.author || who == board_author;
 
         let title = self
             .subjects
             .get(child_id)
-            .filter(|s| authorised(&s.author))
+            .and_then(|slot| slot.winner(|s| self.amends(&s.author, s.origin, child, board_author)))
             .map(|s| s.subject.clone())
             .unwrap_or_else(|| child.subject.clone());
 
@@ -789,20 +893,22 @@ impl BoardReducer {
         placed_at: u64,
         memo: &mut DoneMemo,
     ) -> CardView {
-        // Authority: the card author or the board author may amend the card (or,
-        // on a shared board, any team-key holder — see `BoardReducer::trusts_all`).
+        // Authority is per card: see `BoardReducer::amends`.
         let authorised =
-            |who: &[u8; 32]| self.trusts_all() || who == &issue.author || who == board_author;
+            |who: &[u8; 32], origin: Origin| self.amends(who, origin, issue, board_author);
 
         let subject = self
             .subjects
             .get(&issue.id)
-            .filter(|s| authorised(&s.author));
+            .and_then(|slot| slot.winner(|s| authorised(&s.author, s.origin)));
         let title = subject
             .map(|s| s.subject.clone())
             .unwrap_or_else(|| issue.subject.clone());
 
-        let cover = self.covers.get(&issue.id).filter(|c| authorised(&c.author));
+        let cover = self
+            .covers
+            .get(&issue.id)
+            .and_then(|slot| slot.winner(|c| authorised(&c.author, c.origin)));
         let description = cover
             .map(|c| c.body.clone())
             .unwrap_or_else(|| issue.body.clone());
@@ -811,7 +917,10 @@ impl BoardReducer {
         // Labels resolve latest-authorised-wins: the newest authorised label
         // event is the card's complete set, overriding the issue's inline labels.
         // (Removal = republish the set without the label.)
-        let label_set = self.labels.get(&issue.id).filter(|s| authorised(&s.author));
+        let label_set = self
+            .labels
+            .get(&issue.id)
+            .and_then(|slot| slot.winner(|s| authorised(&s.author, s.origin)));
         let mut labels = label_set
             .map(|s| s.labels.clone())
             .unwrap_or_else(|| issue.inline_labels.clone());
@@ -826,7 +935,7 @@ impl BoardReducer {
         let field = |f: Field| {
             field_slots
                 .and_then(|m| m.get(&f))
-                .filter(|e| authorised(&e.author))
+                .and_then(|slot| slot.winner(|e| authorised(&e.author, e.origin)))
         };
         let priority = field(Field::Priority).map_or(Priority::None, |e| Priority::parse(&e.value));
         let due = field(Field::Due).and_then(|e| Date::parse(&e.value));
@@ -834,7 +943,7 @@ impl BoardReducer {
         // Newest authorised field edit, folded into `updated_at` below.
         let fields_touched = field_slots.map_or(0, |m| {
             m.values()
-                .filter(|e| authorised(&e.author))
+                .filter_map(|slot| slot.winner(|e| authorised(&e.author, e.origin)))
                 .map(|e| e.created_at)
                 .max()
                 .unwrap_or(0)
@@ -863,7 +972,7 @@ impl BoardReducer {
         let mut records: Vec<&ReviewEvent> = self
             .reviews
             .values()
-            .filter(|r| r.issue_id == issue.id && authorised(&r.author))
+            .filter(|r| r.issue_id == issue.id && authorised(&r.author, r.origin))
             .collect();
         records.sort_by_key(|r| std::cmp::Reverse((r.created_at, r.id)));
         // A retried done step re-records the same commit with the same fields;
@@ -912,7 +1021,7 @@ impl BoardReducer {
             let Some(&at) = owner_of.get(&src.record_id) else {
                 continue;
             };
-            if src.issue_id != issue.id || !authorised(&src.author) {
+            if src.issue_id != issue.id || !authorised(&src.author, src.origin) {
                 continue;
             }
             let sources = &mut reviews[at].sources;
@@ -962,7 +1071,7 @@ impl BoardReducer {
         let parent = self
             .relations
             .get(&issue.id)
-            .filter(|r| self.relation_authorised(r, board_author))
+            .and_then(|slot| slot.winner(|r| self.relation_authorised(r, board_author)))
             .and_then(|r| r.parent_id)
             .map(NoteId::new);
 
@@ -971,16 +1080,19 @@ impl BoardReducer {
         // never a loop (the write path refuses to create one; see store::apply).
         let children: Vec<&RelationEvent> = self.child_relations(&issue.id, board_author).collect();
         // Each child's work-order rank is scoped to THIS card as its container,
-        // authorised like the relation edge: the child's author, this parent's
-        // author, or the board author may sequence it.
+        // authorised like the relation edge: by whoever may amend the child, or
+        // in the clear by this plaintext parent's author.
         let child_seq = |child_id: &[u8; 32]| -> Option<String> {
-            let entry = self.seqs.get(&(Container::Card(issue.id), *child_id))?;
-            let child_author = self.issues.get(child_id).map(|c| c.author);
-            let ok = self.trusts_all()
-                || &entry.author == board_author
-                || child_author == Some(entry.author)
-                || entry.author == issue.author;
-            ok.then(|| entry.rank.clone())
+            let entry = self
+                .seqs
+                .get(&(Container::Card(issue.id), *child_id))?
+                .winner(|e| {
+                    self.amends_id(&e.author, e.origin, child_id, board_author)
+                        || (e.origin == Origin::Signed
+                            && issue.origin == Origin::Signed
+                            && e.author == issue.author)
+                })?;
+            Some(entry.rank.clone())
         };
         let mut children: Vec<(&RelationEvent, Option<String>)> = children
             .into_iter()
@@ -1016,7 +1128,7 @@ impl BoardReducer {
         let seq = self
             .seqs
             .get(&(Container::BoardRoot(board_id.to_string()), issue.id))
-            .filter(|e| authorised(&e.author))
+            .and_then(|slot| slot.winner(|e| authorised(&e.author, e.origin)))
             .map(|e| e.rank.clone());
 
         // Resolve one dependency edge to the referenced card's title + cleared
@@ -1037,7 +1149,7 @@ impl BoardReducer {
         let blocked_by = self
             .blockers
             .get(&issue.id)
-            .filter(|b| self.blocker_authorised(b, board_author))
+            .and_then(|slot| slot.winner(|b| self.blocker_authorised(b, board_author)))
             .map(|b| b.blockers.iter().filter_map(&mut edge).collect())
             .unwrap_or_default();
 
@@ -1046,8 +1158,8 @@ impl BoardReducer {
         let mut blocks: Vec<EdgeRef> = self
             .blockers
             .values()
+            .filter_map(|slot| slot.winner(|b| self.blocker_authorised(b, board_author)))
             .filter(|b| b.blockers.contains(&issue.id))
-            .filter(|b| self.blocker_authorised(b, board_author))
             .filter_map(|b| edge(&b.blocked_id))
             .collect();
         blocks.sort_by(|a, b| a.id.bytes().cmp(b.id.bytes()));
@@ -1062,12 +1174,15 @@ impl BoardReducer {
         if let Some(set) = self
             .related
             .get(&issue.id)
-            .filter(|r| self.related_authorised(r, board_author))
+            .and_then(|slot| slot.winner(|r| self.related_authorised(r, board_author)))
         {
             partner_ids.extend(set.related.iter().copied());
         }
-        for set in self.related.values() {
-            if set.related.contains(&issue.id) && self.related_authorised(set, board_author) {
+        for slot in self.related.values() {
+            let Some(set) = slot.winner(|r| self.related_authorised(r, board_author)) else {
+                continue;
+            };
+            if set.related.contains(&issue.id) {
                 partner_ids.push(set.card_id);
             }
         }
@@ -1132,21 +1247,17 @@ impl BoardReducer {
 
             // Placement-driven membership: each live placement targeting this
             // board puts its issue on the board, in the placement's column.
-            for (key, placement) in &self.placements {
+            for (key, slot) in &self.placements {
                 if key.board_author.as_slice() != author.as_slice() || &key.board_id != board_id {
                     continue;
                 }
                 let Some(issue) = self.issues.get(&key.issue_id) else {
                     continue;
                 };
-                // Only the card author or the board author may place a card (or,
-                // on a shared board, any team-key holder — see `trusts_all`).
-                if !self.trusts_all()
-                    && placement.author != issue.author
-                    && placement.author != board.author
-                {
+                // The target board authorises a placement (see `places`).
+                let Some(placement) = slot.winner(|p| self.places(p, issue)) else {
                     continue;
-                }
+                };
 
                 let card = self.card_view(
                     issue,
@@ -1252,12 +1363,6 @@ pub fn reduce(events: &[HeadwayEvent]) -> Vec<BoardView> {
         reducer.ingest(event.clone());
     }
     reducer.finalize()
-}
-
-/// "Latest authorised wins" comparator: newer `created_at` wins, ties broken by
-/// author bytes so the result is deterministic.
-fn newer(a_at: u64, a_who: &[u8; 32], b_at: u64, b_who: &[u8; 32]) -> bool {
-    (a_at, a_who) > (b_at, b_who)
 }
 
 #[cfg(test)]
@@ -2863,7 +2968,8 @@ mod tests {
     }
 
     /// A newer authorised sequence supersedes an older one; a stranger's newer
-    /// sequence shadows the slot but is ignored at resolve (like other overlays).
+    /// sequence is ignored at resolve and leaves the authorised one standing
+    /// (like other overlays).
     #[test]
     fn sequence_latest_authorised_wins_and_ignores_strangers() {
         let owner = FullKeypair::generate();
@@ -2900,12 +3006,14 @@ mod tests {
         ));
         assert_eq!(find_seq(&events).as_deref(), Some("t"));
 
-        // A stranger's even-newer seq shadows the slot but isn't honoured.
+        // A stranger's even-newer seq isn't honoured, and doesn't shadow the
+        // owner's: the slot keeps each writer's newest and the newest
+        // authorised one wins.
         events.push(parse_owned(
             build_sequence(&root, &card, "z").created_at(4_000),
             &stranger,
         ));
-        assert_eq!(find_seq(&events), None, "stranger ignored");
+        assert_eq!(find_seq(&events).as_deref(), Some("t"), "stranger ignored");
     }
 
     /// The relation slot is latest-authorised-wins: a newer relation re-parents,
@@ -2939,17 +3047,16 @@ mod tests {
 
         let find = find_card;
 
-        // A stranger's relation must not re-parent the card. (Like every
-        // overlay, ingest is authority-blind and authority is applied at
-        // resolve: the stranger's newer event shadows the owner's older slot
-        // rather than losing to it, so the card reads as unparented — but the
-        // hijack itself never takes effect.)
+        // A stranger's relation must not re-parent the card. Authority is
+        // applied at resolve, but each writer keeps its own candidate in the
+        // slot, so the stranger's newer event loses to the owner's older one
+        // instead of shadowing it: the card stays under its epic.
         events.push(parse_owned(
             build_relation(&child, Some(&e2)).created_at(3_000),
             &stranger,
         ));
         let views = reduce(&events);
-        assert_eq!(find(&views, child).parent, None, "stranger ignored");
+        assert_eq!(find(&views, child).parent, Some(e1), "stranger ignored");
         assert!(find(&views, e2).subissues.is_empty(), "hijack inert");
 
         // The owner re-parents: newest authorised slot wins on both ends.
@@ -3023,5 +3130,277 @@ mod tests {
         assert!(epic_card.subissues[0].done);
         assert!(epic_card.subissues[0].archived);
         assert_eq!(epic_card.subissues[0].column, None);
+    }
+
+    /// `event` as nostrdb would hand it over after unwrapping it from an
+    /// envelope sealed to `channel`: same author claim, origin
+    /// [`Origin::Sealed`]. Events the reducer doesn't authorise (board
+    /// definitions, comments) come back unchanged.
+    fn sealed_under(mut event: HeadwayEvent, channel: [u8; 32]) -> HeadwayEvent {
+        let origin = match &mut event {
+            HeadwayEvent::Issue(e) => &mut e.origin,
+            HeadwayEvent::Placement(e) => &mut e.origin,
+            HeadwayEvent::Subject(e) => &mut e.origin,
+            HeadwayEvent::Labels(e) => &mut e.origin,
+            HeadwayEvent::Field(e) => &mut e.origin,
+            HeadwayEvent::Cover(e) => &mut e.origin,
+            HeadwayEvent::Relation(e) => &mut e.origin,
+            HeadwayEvent::Sequence(e) => &mut e.origin,
+            HeadwayEvent::Blockers(e) => &mut e.origin,
+            HeadwayEvent::Related(e) => &mut e.origin,
+            HeadwayEvent::Review(e) => &mut e.origin,
+            HeadwayEvent::ReviewSource(e) => &mut e.origin,
+            HeadwayEvent::Board(_) | HeadwayEvent::Comment(_) | HeadwayEvent::ReviewComment(_) => {
+                return event;
+            }
+        };
+        *origin = Origin::Sealed(channel);
+        event
+    }
+
+    /// Two sealed boards folded into one reducer, the way the cross-board
+    /// fold will hold them: board A (channel `ka`) and board B (channel `kb`),
+    /// one card each, both sealed into their own board's channel.
+    struct TwoBoards {
+        reducer: BoardReducer,
+        a_owner: FullKeypair,
+        b_owner: FullKeypair,
+        a_addr: String,
+        b_addr: String,
+        ka: [u8; 32],
+        kb: [u8; 32],
+        /// A's card.
+        ca: NoteId,
+        /// B's card.
+        cb: NoteId,
+    }
+
+    impl TwoBoards {
+        fn new() -> Self {
+            let a_owner = FullKeypair::generate();
+            let b_owner = FullKeypair::generate();
+            let a_addr = board_address(&a_owner.pubkey, "a");
+            let b_addr = board_address(&b_owner.pubkey, "b");
+            let (ka, kb) = ([0xaa; 32], [0xbb; 32]);
+            let cols = vec![
+                ColumnDef::new("todo", "Todo"),
+                ColumnDef::new("done", "Done"),
+            ];
+
+            let mut reducer = BoardReducer::default();
+            reducer.admit_channels(&BoardCoord::new(*a_owner.pubkey.bytes(), "a"), &[ka]);
+            reducer.admit_channels(&BoardCoord::new(*b_owner.pubkey.bytes(), "b"), &[kb]);
+
+            let ca = note_id(
+                &a_owner,
+                build_issue(&a_addr, "A card", "a body").created_at(1_000),
+            );
+            let cb = note_id(
+                &b_owner,
+                build_issue(&b_addr, "B card", "b body").created_at(1_000),
+            );
+            let mut boards = TwoBoards {
+                reducer,
+                a_owner,
+                b_owner,
+                a_addr,
+                b_addr,
+                ka,
+                kb,
+                ca,
+                cb,
+            };
+            boards.signed(build_board("a", "A", "", &cols), Who::AOwner);
+            boards.signed(build_board("b", "B", "", &cols), Who::BOwner);
+            let (a_addr, b_addr) = (boards.a_addr.clone(), boards.b_addr.clone());
+            boards.sealed(
+                build_issue(&a_addr, "A card", "a body").created_at(1_000),
+                Who::AOwner,
+                ka,
+            );
+            boards.sealed(
+                build_issue(&b_addr, "B card", "b body").created_at(1_000),
+                Who::BOwner,
+                kb,
+            );
+            boards.sealed(
+                build_placement("a", &a_addr, &ca, "todo", "m").created_at(1_100),
+                Who::AOwner,
+                ka,
+            );
+            boards.sealed(
+                build_placement("b", &b_addr, &cb, "todo", "m").created_at(1_100),
+                Who::BOwner,
+                kb,
+            );
+            boards
+        }
+
+        fn key(&self, who: Who) -> &FullKeypair {
+            match who {
+                Who::AOwner => &self.a_owner,
+                Who::BOwner => &self.b_owner,
+            }
+        }
+
+        fn parsed(&self, b: NoteBuilder, who: Who) -> HeadwayEvent {
+            let kp = self.key(who);
+            parse(&b.sign(&kp.secret_key.secret_bytes()).build().unwrap()).unwrap()
+        }
+
+        /// Fold `b` in as a plaintext note `who` signed.
+        fn signed(&mut self, b: NoteBuilder, who: Who) {
+            let event = self.parsed(b, who);
+            self.reducer.ingest(event);
+        }
+
+        /// Fold `b` in as a rumor claiming `who` as its author, sealed under
+        /// `channel`.
+        fn sealed(&mut self, b: NoteBuilder, who: Who, channel: [u8; 32]) {
+            let event = sealed_under(self.parsed(b, who), channel);
+            self.reducer.ingest(event);
+        }
+
+        fn board(&self, slug: &str) -> BoardView {
+            self.reducer
+                .finalize()
+                .into_iter()
+                .find(|b| b.id == slug)
+                .expect("board")
+        }
+    }
+
+    /// Whose key signs a [`TwoBoards`] note (or whose authorship a rumor claims).
+    #[derive(Clone, Copy)]
+    enum Who {
+        AOwner,
+        BOwner,
+    }
+
+    /// With two boards in one reducer, a rumor sealed under board A's channel
+    /// can't amend a card on board B, even when it claims B's owner as its
+    /// author: its seal names A, and only the seal is proof. Every overlay
+    /// kind is checked against the card it amends, so none of them leaks.
+    #[test]
+    fn merged_fold_drops_overlays_sealed_by_another_board() {
+        let mut boards = TwoBoards::new();
+        let (ka, cb, ca) = (boards.ka, boards.cb, boards.ca);
+        let b_addr = boards.b_addr.clone();
+
+        // A's channel forges every kind of edit on B's card, claiming B's owner.
+        let forged = [
+            build_subject_edit(&cb, "forged"),
+            build_labels(&cb, &["forged".to_string()]),
+            build_field(&cb, Field::Priority, "urgent"),
+            build_cover_note(&cb, &boards.b_owner.pubkey, "forged body", &[]),
+            build_relation(&cb, Some(&ca)),
+            build_blockers(&cb, &[ca]),
+            build_related(&cb, &[ca]),
+            build_sequence(&Container::BoardRoot("b".into()), &cb, "a"),
+            build_placement("b", &b_addr, &cb, "done", "m"),
+        ];
+        for b in forged {
+            boards.sealed(b.created_at(2_000), Who::BOwner, ka);
+        }
+
+        let b = boards.board("b");
+        let card = b.card(cb).expect("B's card stays in todo");
+        assert_eq!(b.columns[0].cards.len(), 1, "the forged move is dropped");
+        assert_eq!(card.title, "B card");
+        assert!(card.labels.is_empty());
+        assert_eq!(card.priority, Priority::None);
+        assert_eq!(card.description, "b body");
+        assert_eq!(card.parent, None);
+        assert!(card.blocked_by.is_empty());
+        assert!(card.related.is_empty());
+        assert_eq!(card.seq, None);
+        // Nor does the forged parent edge give A's card a subissue.
+        let a = boards.board("a");
+        assert!(a.card(ca).unwrap().subissues.is_empty());
+
+        // B's own channel may make the same edits.
+        boards.sealed(
+            build_subject_edit(&cb, "by B").created_at(3_000),
+            Who::AOwner,
+            boards.kb,
+        );
+        boards.sealed(
+            build_blockers(&cb, &[ca]).created_at(3_000),
+            Who::AOwner,
+            boards.kb,
+        );
+        let b = boards.board("b");
+        let card = b.card(cb).unwrap();
+        assert_eq!(card.title, "by B", "a B seal counts, whoever it claims");
+        assert_eq!(card.blocked_by.len(), 1, "and may block on a card on A");
+    }
+
+    /// In the clear, only a sealed card's own board owner may amend it: a
+    /// signature proves the signer, so A's owner signing an edit to B's card
+    /// is still not B's owner.
+    #[test]
+    fn merged_fold_takes_plaintext_only_from_the_cards_board_owner() {
+        let mut boards = TwoBoards::new();
+        let cb = boards.cb;
+
+        boards.signed(
+            build_subject_edit(&cb, "by A's owner").created_at(2_000),
+            Who::AOwner,
+        );
+        assert_eq!(boards.board("b").card(cb).unwrap().title, "B card");
+
+        boards.signed(
+            build_subject_edit(&cb, "by B's owner").created_at(3_000),
+            Who::BOwner,
+        );
+        assert_eq!(boards.board("b").card(cb).unwrap().title, "by B's owner");
+    }
+
+    /// A board whose key rotated holds several channels, and a seal under any
+    /// of them speaks for every card on it: a card sealed under the old
+    /// channel takes edits sealed under the new one. A plaintext card anchored
+    /// at the board (written before it was sealed) takes them too, while a
+    /// seal from another board still doesn't count on it.
+    #[test]
+    fn rotated_channels_of_one_board_still_count() {
+        let mut boards = TwoBoards::new();
+        let (ka, cb) = (boards.ka, boards.cb);
+        let b_addr = boards.b_addr.clone();
+        let kb2 = [0xbc; 32];
+        let b_coord = BoardCoord::new(*boards.b_owner.pubkey.bytes(), "b");
+        boards.reducer.admit_channels(&b_coord, &[boards.kb, kb2]);
+
+        boards.sealed(
+            build_subject_edit(&cb, "after rotation").created_at(2_000),
+            Who::AOwner,
+            kb2,
+        );
+        assert_eq!(boards.board("b").card(cb).unwrap().title, "after rotation");
+
+        // A plaintext card B's owner wrote at B's coordinate.
+        let legacy = note_id(
+            &boards.b_owner,
+            build_issue(&b_addr, "legacy", "").created_at(1_500),
+        );
+        boards.signed(
+            build_issue(&b_addr, "legacy", "").created_at(1_500),
+            Who::BOwner,
+        );
+        boards.signed(
+            build_placement("b", &b_addr, &legacy, "todo", "n").created_at(1_600),
+            Who::BOwner,
+        );
+        boards.sealed(
+            build_subject_edit(&legacy, "forged").created_at(2_000),
+            Who::BOwner,
+            ka,
+        );
+        assert_eq!(boards.board("b").card(legacy).unwrap().title, "legacy");
+        boards.sealed(
+            build_subject_edit(&legacy, "sealed edit").created_at(3_000),
+            Who::AOwner,
+            kb2,
+        );
+        assert_eq!(boards.board("b").card(legacy).unwrap().title, "sealed edit");
     }
 }

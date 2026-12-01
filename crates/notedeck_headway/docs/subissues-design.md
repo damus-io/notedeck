@@ -94,11 +94,12 @@ overlays, extended to both endpoints of the edge. (Single-author boards make
 this moot today; it matters when boards go collaborative.)
 
 **Latest wins.** Newest authorised relation per child wins, ties broken by
-author bytes — the same `newer()` comparator as placements/subjects/labels.
-As with every overlay, ingest is authority-blind and authority is applied at
-resolve time: an unauthorised newer event shadows an older authorised slot
-(the card reads as unparented) rather than being outranked by it. This matches
-the existing subject/label semantics; single-author boards never hit it.
+author bytes, as for placements/subjects/labels. Authority is applied at
+resolve time, so each slot keeps the newest event from every writer and the
+read picks the newest authorised one: an unauthorised newer event is ignored
+and leaves the older authorised slot standing. (Until the cross-board fold,
+headway:headway/hidden-reward-entire, a slot kept only its newest event, so
+an unauthorised one shadowed the authorised one.)
 
 **Doneness is positional.** A child counts as *done* when every live placement
 it has sits in the **last column of its board** ("Done" on the default board),

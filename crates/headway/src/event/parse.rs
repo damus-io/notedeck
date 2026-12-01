@@ -16,6 +16,35 @@ use super::model::{
 };
 use crate::query::{DisplayProps, ViewSpec};
 
+/// How a parsed event's author is proven: the unit the reducer authorises
+/// amendments by (see `BoardReducer::amends`).
+///
+/// A signed note proves its author with its signature. An unwrapped rumor
+/// doesn't: nostrdb overwrites its signature slot with the key it was unwrapped
+/// under, so the author it names is only a claim, and what it does prove is
+/// that its writer held that channel's key. A rumor therefore speaks for the
+/// board its channel belongs to, never for the author it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Origin {
+    /// A signed (plaintext) note.
+    Signed,
+    /// A rumor unwrapped from an envelope sealed to this channel (team)
+    /// pubkey: [`Note::rumor_receiver_pubkey`].
+    Sealed([u8; 32]),
+}
+
+impl Origin {
+    /// The origin of `note`. A rumor whose receiver nostrdb didn't record is
+    /// sealed under the all-zero key, which no board's channel is, so it
+    /// vouches for nothing rather than passing as signed.
+    pub fn of(note: &Note) -> Self {
+        if !note.is_rumor() {
+            return Origin::Signed;
+        }
+        Origin::Sealed(note.rumor_receiver_pubkey().copied().unwrap_or([0; 32]))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoardEvent {
     pub id: String,
@@ -38,6 +67,9 @@ pub struct BoardEvent {
 pub struct IssueEvent {
     pub id: [u8; 32],
     pub author: [u8; 32],
+    /// How [`author`](Self::author) is proven, which decides whose overlays
+    /// the reducer lets amend a card (see [`Origin`]).
+    pub origin: Origin,
     /// The board this card belongs to, as `(author, board_id)` from the `a` tag.
     pub board_author: [u8; 32],
     pub board_id: String,
@@ -51,6 +83,9 @@ pub struct IssueEvent {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PlacementEvent {
     pub author: [u8; 32],
+    /// How [`author`](Self::author) is proven, which decides whose overlays
+    /// the reducer lets amend a card (see [`Origin`]).
+    pub origin: Origin,
     /// The board this placement targets, as `(author, board_id)` from the `a`
     /// tag. Membership is placement-driven: a card shows on whichever board(s)
     /// it has a live placement for, so the same issue can be placed on several
@@ -70,6 +105,9 @@ pub struct PlacementEvent {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SubjectEdit {
     pub author: [u8; 32],
+    /// How [`author`](Self::author) is proven, which decides whose overlays
+    /// the reducer lets amend a card (see [`Origin`]).
+    pub origin: Origin,
     pub issue_id: [u8; 32],
     pub subject: String,
     pub created_at: u64,
@@ -80,6 +118,9 @@ pub struct SubjectEdit {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FieldEdit {
     pub author: [u8; 32],
+    /// How [`author`](Self::author) is proven, which decides whose overlays
+    /// the reducer lets amend a card (see [`Origin`]).
+    pub origin: Origin,
     pub issue_id: [u8; 32],
     pub field: Field,
     pub value: String,
@@ -89,6 +130,9 @@ pub struct FieldEdit {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LabelSet {
     pub author: [u8; 32],
+    /// How [`author`](Self::author) is proven, which decides whose overlays
+    /// the reducer lets amend a card (see [`Origin`]).
+    pub origin: Origin,
     pub issue_id: [u8; 32],
     pub labels: Vec<String>,
     pub created_at: u64,
@@ -97,6 +141,9 @@ pub struct LabelSet {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CoverNote {
     pub author: [u8; 32],
+    /// How [`author`](Self::author) is proven, which decides whose overlays
+    /// the reducer lets amend a card (see [`Origin`]).
+    pub origin: Origin,
     pub issue_id: [u8; 32],
     pub body: String,
     /// The description's encrypted attachments, one per `imeta` tag.
@@ -151,6 +198,9 @@ impl Container {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SequenceEvent {
     pub author: [u8; 32],
+    /// How [`author`](Self::author) is proven, which decides whose overlays
+    /// the reducer lets amend a card (see [`Origin`]).
+    pub origin: Origin,
     pub container: Container,
     pub issue_id: [u8; 32],
     pub rank: String,
@@ -160,6 +210,9 @@ pub struct SequenceEvent {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RelationEvent {
     pub author: [u8; 32],
+    /// How [`author`](Self::author) is proven, which decides whose overlays
+    /// the reducer lets amend a card (see [`Origin`]).
+    pub origin: Origin,
     /// The subissue this relation is about (the addressable `d` slot).
     pub child_id: [u8; 32],
     /// The parent issue, or `None` for a detach (relation republished without a
@@ -174,6 +227,9 @@ pub struct RelationEvent {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BlockerSet {
     pub author: [u8; 32],
+    /// How [`author`](Self::author) is proven, which decides whose overlays
+    /// the reducer lets amend a card (see [`Origin`]).
+    pub origin: Origin,
     /// The card these blockers hold back (the addressable `d` slot).
     pub blocked_id: [u8; 32],
     /// The blocker card ids, in the order the event listed them.
@@ -189,6 +245,9 @@ pub struct BlockerSet {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RelatedSet {
     pub author: [u8; 32],
+    /// How [`author`](Self::author) is proven, which decides whose overlays
+    /// the reducer lets amend a card (see [`Origin`]).
+    pub origin: Origin,
     /// The card storing this set (the addressable `d` slot / one endpoint).
     pub card_id: [u8; 32],
     /// The related card ids, in the order the event listed them.
@@ -237,6 +296,9 @@ pub struct ReviewCommentEvent {
 pub struct ReviewEvent {
     pub id: [u8; 32],
     pub author: [u8; 32],
+    /// How [`author`](Self::author) is proven, which decides whose overlays
+    /// the reducer lets amend a card (see [`Origin`]).
+    pub origin: Origin,
     /// The card (issue, kind 1621) this record is about — the `e` tag.
     pub issue_id: [u8; 32],
     pub fields: ReviewFields,
@@ -250,6 +312,9 @@ pub struct ReviewEvent {
 pub struct ReviewSourceEvent {
     pub id: [u8; 32],
     pub author: [u8; 32],
+    /// How [`author`](Self::author) is proven, which decides whose overlays
+    /// the reducer lets amend a card (see [`Origin`]).
+    pub origin: Origin,
     /// The card (issue, kind 1621) — the `e` tag.
     pub issue_id: [u8; 32],
     /// The review record (kind 1626) this file belongs to — the `review` tag.
@@ -480,6 +545,7 @@ fn parse_issue(note: &Note) -> Option<IssueEvent> {
     Some(IssueEvent {
         id: *note.id(),
         author: *note.pubkey(),
+        origin: Origin::of(note),
         board_author: board.owner,
         board_id: board.slug,
         subject,
@@ -511,6 +577,7 @@ fn parse_placement(note: &Note) -> Option<PlacementEvent> {
 
     Some(PlacementEvent {
         author: *note.pubkey(),
+        origin: Origin::of(note),
         board_author: board.owner,
         board_id: board.slug,
         issue_id: issue_id?,
@@ -546,18 +613,21 @@ fn parse_label(note: &Note) -> Option<HeadwayEvent> {
     match namespace.as_deref() {
         Some(NS_SUBJECT) => Some(HeadwayEvent::Subject(SubjectEdit {
             author,
+            origin: Origin::of(note),
             issue_id,
             subject: values.into_iter().next()?,
             created_at,
         })),
         Some(NS_TAG) => Some(HeadwayEvent::Labels(LabelSet {
             author,
+            origin: Origin::of(note),
             issue_id,
             labels: values,
             created_at,
         })),
         Some(ns) if Field::from_namespace(ns).is_some() => Some(HeadwayEvent::Field(FieldEdit {
             author,
+            origin: Origin::of(note),
             issue_id,
             field: Field::from_namespace(ns)?,
             value: values.into_iter().next().unwrap_or_default(),
@@ -577,6 +647,7 @@ fn parse_cover(note: &Note) -> Option<CoverNote> {
 
     Some(CoverNote {
         author: *note.pubkey(),
+        origin: Origin::of(note),
         issue_id: issue_id?,
         body: note.content().to_owned(),
         attachments: note_attachments(note),
@@ -702,6 +773,7 @@ fn parse_review(note: &Note) -> Option<ReviewEvent> {
     Some(ReviewEvent {
         id: *note.id(),
         author: *note.pubkey(),
+        origin: Origin::of(note),
         issue_id: issue_id?,
         fields,
         created_at: note.created_at(),
@@ -733,6 +805,7 @@ fn parse_review_source(note: &Note) -> Option<ReviewSourceEvent> {
     Some(ReviewSourceEvent {
         id: *note.id(),
         author: *note.pubkey(),
+        origin: Origin::of(note),
         issue_id: issue_id?,
         record_id: record_id?,
         role: role?,
@@ -758,6 +831,7 @@ fn parse_relation(note: &Note) -> Option<RelationEvent> {
 
     Some(RelationEvent {
         author: *note.pubkey(),
+        origin: Origin::of(note),
         child_id: child_id?,
         parent_id,
         created_at: note.created_at(),
@@ -787,6 +861,7 @@ pub(super) fn parse_blockers(note: &Note) -> Option<BlockerSet> {
 
     Some(BlockerSet {
         author: *note.pubkey(),
+        origin: Origin::of(note),
         blocked_id: blocked_id?,
         blockers,
         created_at: note.created_at(),
@@ -816,6 +891,7 @@ pub(super) fn parse_related(note: &Note) -> Option<RelatedSet> {
 
     Some(RelatedSet {
         author: *note.pubkey(),
+        origin: Origin::of(note),
         card_id: card_id?,
         related,
         created_at: note.created_at(),
@@ -838,6 +914,7 @@ fn parse_sequence(note: &Note) -> Option<SequenceEvent> {
 
     Some(SequenceEvent {
         author: *note.pubkey(),
+        origin: Origin::of(note),
         container: container?,
         issue_id: issue_id?,
         rank: rank?,

@@ -525,9 +525,9 @@ async fn sealed_rumors_never_cross_the_wire_in_plaintext() {
 ///
 /// This is the pre-roster authority (`headway:headway/modify-episode-inhale`):
 /// possession of the team key *is* the write capability, so cross-member edits
-/// count. `fold_shared_board` gathers only team-sealed rumors and runs in
-/// `Authority::TeamKey` mode, so the old author-or-owner gate no longer drops a
-/// member's overlay on a co-member's card. Per-member edit *permissions* (an
+/// count. `fold_shared_board` gathers only team-sealed rumors and registers the
+/// board's channels with the reducer, so a member's overlay sealed under one of
+/// them amends a co-member's card on that board (`BoardReducer::amends`). Per-member edit *permissions* (an
 /// admin-signed roster restricting who may edit whose cards) remain deferred to
 /// `headway:headway/purchase-arch-since` (G6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

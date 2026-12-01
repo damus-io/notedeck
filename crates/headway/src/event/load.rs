@@ -290,8 +290,9 @@ pub fn comment_filter(card_ids: &[[u8; 32]]) -> Filter {
 /// (see [`team_sealed`]) — those nostrdb unwrapped from a kind-1081 envelope
 /// sealed under `team_pubkey`, which only a keyholder can produce — plus the
 /// board owner's own *plaintext* cards and overlays (see [`shared_fold_admits`]),
-/// and the reducer runs in [`Authority::TeamKey`](super::reduce::Authority::TeamKey) mode, so any of them may amend any
-/// card. This drops plaintext notes forged at the coordinate by anyone but the
+/// and the reducer learns `team_pubkeys` as this board's channels
+/// ([`BoardReducer::admit_channels`]), so a rumor sealed under any of them may
+/// amend any of the board's cards. This drops plaintext notes forged at the coordinate by anyone but the
 /// owner, and is what lets a non-owner member's edit count. Per-member edit *permissions* (an admin-signed
 /// roster) are the separate G6 gate, `headway:headway/purchase-arch-since`.
 ///
@@ -331,8 +332,8 @@ pub fn fold_shared_board(
 ///
 /// Owner plaintext is admitted because it is as authenticated as a sealed rumor
 /// (more: it carries the owner's signature) and the owner may amend anything on
-/// their own board, so [`Authority::TeamKey`](super::reduce::Authority::TeamKey)
-/// stays sound. Without it a card written plaintext at a sealed board's coordinate
+/// their own board, which the reducer's per-card authority honours (see
+/// [`BoardReducer`]'s `amends`). Without it a card written plaintext at a sealed board's coordinate
 /// — by a front end that hadn't joined the channel yet, or before the board was
 /// sealed and never re-sealed — is on the relay, readable by anyone, and folded
 /// by nobody: 191 such cards were invisible on jb55's `headway` board. Plaintext
@@ -418,8 +419,9 @@ pub fn plaintext_board_slugs(ndb: &Ndb, txn: &Transaction, owner: &Pubkey) -> Ve
 /// key. nostrdb stamps the envelope's ECDH recipient (the team pubkey) into an
 /// unwrapped rumor's receiver slot *after* decrypting under the team key, and a
 /// plaintext note forged at the board coordinate is not a rumor, so neither leg
-/// of this check can be spoofed by a non-keyholder. This is the seal-trust that
-/// makes [`Authority::TeamKey`](super::reduce::Authority::TeamKey) sound.
+/// of this check can be spoofed by a non-keyholder. The reducer reads the same
+/// receiver slot off each parsed event ([`Origin`](super::Origin)) to decide
+/// which board's cards a rumor may amend.
 pub(crate) fn team_sealed(note: &Note, team_pubkeys: &[[u8; 32]]) -> bool {
     note.is_rumor()
         && note
@@ -710,7 +712,8 @@ mod tests {
 
         // The member edits the OWNER's card. Under team-key authority this counts
         // (any keyholder may edit any card); the old author-or-owner gate dropped
-        // it. This is the pre-roster authority — see `Authority::TeamKey`.
+        // it. This is the pre-roster authority: a seal under the board's channel
+        // may amend any of its cards (see `BoardReducer::amends`).
         seal(
             build_subject_edit(&a, "Owner card (member-edited)"),
             &member,

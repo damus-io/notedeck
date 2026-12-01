@@ -133,11 +133,15 @@ impl SharedFold {
         team_pubkeys: &[Pubkey],
     ) -> Option<Self> {
         let phase_a = board_scoped_filters(board_addr)?;
+        let coord = BoardCoord::parse(board_addr)?;
+        let teams: Vec<[u8; 32]> = team_pubkeys.iter().map(|k| *k.bytes()).collect();
+        let mut reducer = BoardReducer::default();
+        reducer.admit_channels(&coord, &teams);
         let mut fold = SharedFold {
-            reducer: BoardReducer::team_authored(),
+            reducer,
             addr: board_addr.to_owned(),
-            coord: BoardCoord::parse(board_addr)?,
-            teams: team_pubkeys.iter().map(|k| *k.bytes()).collect(),
+            coord,
+            teams,
             cards: HashSet::new(),
             records: HashSet::new(),
             placed: HashSet::new(),

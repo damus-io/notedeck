@@ -22,10 +22,11 @@
 //!
 //! Effective state is resolved as **latest-authorised-wins** for every overlay
 //! (placement, subject, cover note, and labels — each label event carries the
-//! card's complete set, so the newest one wins), where "authorised"
-//! means the event's author is the card author or the board's author
-//! (maintainer). This mirrors the ngitstack/gitworkshop "Shared Issue / Patch /
-//! PR Metadata" spec.
+//! card's complete set, so the newest one wins). "Authorised" is per card
+//! ([`Origin`]): a rumor sealed under one of the card's own board's channels,
+//! or, in the clear, the card author or the board's author (maintainer). This
+//! mirrors the ngitstack/gitworkshop "Shared Issue / Patch / PR Metadata" spec.
+//! See `crates/notedeck_headway/docs/cross-board-design.md`.
 //!
 //! This module is pure: it builds and parses notes and reduces a set of them
 //! into a [`BoardView`]. Relay/ndb plumbing lives in the app layer.
@@ -81,7 +82,7 @@ pub use model::{
 };
 pub use parse::{
     BlockerSet, BoardEvent, CommentEvent, Container, CoverNote, FieldEdit, HeadwayEvent,
-    IssueBoard, IssueEvent, LabelSet, PlacementEvent, RelatedSet, RelationEvent,
+    IssueBoard, IssueEvent, LabelSet, Origin, PlacementEvent, RelatedSet, RelationEvent,
     ReviewCommentEvent, ReviewEvent, ReviewSourceEvent, SequenceEvent, SubjectEdit, ViewRevision,
     issue_board, issue_board_author, parse, parse_view,
 };
