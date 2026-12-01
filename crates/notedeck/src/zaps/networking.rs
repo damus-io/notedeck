@@ -1,6 +1,10 @@
 use crate::{
     error::EndpointError,
-    zaps::{cache::PayCache, ZapAddress, ZapTargetOwned},
+    zaps::{
+        cache::PayCache,
+        invoice::{unix_now, ExpectedZapInvoice, VerifiedZapInvoice},
+        ZapAddress, ZapTargetOwned,
+    },
     ZapError,
 };
 use nostrdb::NoteBuilder;
@@ -10,8 +14,10 @@ use serde::Deserialize;
 use tokio::task::JoinError;
 use url::Url;
 
+/// An invoice an LNURL callback returned for a zap, already checked against
+/// the zap it was asked for (see [`VerifiedZapInvoice::verify`]).
 pub struct FetchedInvoice {
-    pub invoice: String,
+    pub invoice: VerifiedZapInvoice,
     pub request_noteid: NoteId, // note id of kind 9734 request
 }
 
@@ -158,25 +164,25 @@ struct LNInvoice {
     invoice: String,
 }
 
+/// The LNURL callback URL asking for a `msats` invoice for the zap request
+/// `zap_request_json`. That JSON is sent as given, so the caller can hash the
+/// very same string to check the invoice's description hash (NIP-57).
 fn endpoint_query_for_invoice(
     endpoint_base_url: &Url,
     msats: u64,
     lnurl: &str,
-    note: nostrdb::Note,
-) -> Result<Url, ZapError> {
+    zap_request_json: &str,
+) -> Url {
     let mut new_url = endpoint_base_url.clone();
-    let nostr = note
-        .json()
-        .map_err(|e| ZapError::Serialization(format!("failed note to json: {e}")))?;
 
     new_url
         .query_pairs_mut()
         .append_pair("amount", &msats.to_string())
         .append_pair("lnurl", lnurl)
-        .append_pair("nostr", &nostr)
+        .append_pair("nostr", zap_request_json)
         .finish();
 
-    Ok(new_url)
+    new_url
 }
 
 pub fn fetch_invoice_promise(
@@ -296,26 +302,34 @@ async fn fetch_invoice_lnurl_async(
         }
     };
 
-    let (query, noteid) = {
+    // The note isn't Send, so it must be gone before the fetch awaits.
+    let (noteid, zap_request_json) = {
         let comment: &str = "";
         let note = make_kind_9734(lnurl, msats, comment, sender_nsec, relays, target);
-        let noteid = NoteId::new(*note.id());
-        let query = match endpoint_query_for_invoice(&base_url, msats, lnurl, note) {
-            Ok(u) => u,
-            Err(e) => {
-                return FetchedInvoiceResponse {
-                    invoice: Err(e),
-                    pay_entry: Some(pay_entry),
-                }
-            }
-        };
-        (query, noteid)
+        (NoteId::new(*note.id()), note.json())
     };
+    let zap_request_json = match zap_request_json {
+        Ok(json) => json,
+        Err(e) => {
+            return FetchedInvoiceResponse {
+                invoice: Err(ZapError::Serialization(format!("failed note to json: {e}"))),
+                pay_entry: Some(pay_entry),
+            }
+        }
+    };
+    let query = endpoint_query_for_invoice(&base_url, msats, lnurl, &zap_request_json);
 
-    let res = fetch_ln_invoice(&query).await;
+    let expected = ExpectedZapInvoice {
+        msats,
+        zap_request_json: &zap_request_json,
+    };
+    let invoice = fetch_ln_invoice(&query).await.and_then(|r| {
+        VerifiedZapInvoice::verify(&r.invoice, &expected, unix_now())
+            .map_err(ZapError::InvoiceRejected)
+    });
     FetchedInvoiceResponse {
-        invoice: res.map(|r| FetchedInvoice {
-            invoice: r.invoice,
+        invoice: invoice.map(|invoice| FetchedInvoice {
+            invoice,
             request_noteid: noteid,
         }),
         pay_entry: Some(pay_entry),
@@ -393,6 +407,131 @@ mod tests {
 
     use super::fetch_invoice_promise;
 
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    use url::Url;
+
+    use crate::zaps::invoice::{
+        tests::{sha256_of, TestInvoice},
+        unix_now, InvoiceRejection,
+    };
+    use crate::zaps::networking::{fetch_invoice_lnurl_async, LNUrlPayResponse, PayEntry};
+    use crate::ZapError;
+
+    const MSATS: u64 = 21_000;
+
+    /// An LNURL callback on localhost that answers one request with the
+    /// invoice `make_pr` builds from the request's `amount` (msats) and
+    /// `nostr` (zap request JSON) query parameters, as a server would.
+    fn lnurl_callback(make_pr: impl FnOnce(u64, &str) -> String + Send + 'static) -> Url {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).expect("request line");
+            // Drain the headers.
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let path = request_line.split(' ').nth(1).expect("path");
+            let url = Url::parse(&format!("http://{addr}{path}")).expect("url");
+            let param = |name: &str| {
+                url.query_pairs()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.into_owned())
+                    .expect("param")
+            };
+            let msats: u64 = param("amount").parse().expect("amount");
+            let pr = make_pr(msats, &param("nostr"));
+            let body = serde_json::json!({ "pr": pr }).to_string();
+            let mut stream = stream;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("write");
+        });
+        Url::parse(&format!("http://{addr}/callback")).expect("callback url")
+    }
+
+    /// Fetch a `MSATS` zap invoice from `callback` the way a zap does.
+    async fn zap_via(callback: Url) -> Result<super::FetchedInvoice, ZapError> {
+        let recipient = FullKeypair::generate();
+        let response = LNUrlPayResponse {
+            allow_nostr: true,
+            nostr_pubkey: Ok(recipient.pubkey),
+            callback_url: Ok(callback.clone()),
+            min_sendable: 1,
+            max_sendable: 100_000_000,
+        };
+        fetch_invoice_lnurl_async(
+            "lnurl1test",
+            PayEntry {
+                url: callback,
+                response,
+            },
+            MSATS,
+            &FullKeypair::generate().secret_key.to_secret_bytes(),
+            vec!["wss://relay.damus.io".to_owned()],
+            crate::zaps::ZapTargetOwned::Note(crate::NoteZapTargetOwned {
+                note_id: NoteId::new([1; 32]),
+                zap_recipient: recipient.pubkey,
+            }),
+        )
+        .await
+        .invoice
+    }
+
+    /// An invoice built honestly from what the callback was sent.
+    fn honest_invoice(msats: u64, zap_request: &str) -> String {
+        TestInvoice {
+            msats: Some(msats),
+            description_hash: Some(sha256_of(zap_request)),
+            issued: unix_now() - Duration::from_secs(1),
+            ..Default::default()
+        }
+        .bolt11()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invoice_committing_to_the_sent_zap_request_is_accepted() {
+        // The server hashes the `nostr` parameter exactly as it arrived, so
+        // this passes only if we hash the very string we sent.
+        let fetched = zap_via(lnurl_callback(honest_invoice))
+            .await
+            .expect("the honest invoice is accepted");
+        assert!(fetched.invoice.as_str().starts_with("lnbc"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_padded_invoice_from_the_callback_is_refused() {
+        let callback =
+            lnurl_callback(|msats, zap_request| honest_invoice(msats * 1000, zap_request));
+        match zap_via(callback).await {
+            Err(ZapError::InvoiceRejected(InvoiceRejection::WrongAmount { expected, got })) => {
+                assert_eq!((expected, got), (MSATS, MSATS * 1000));
+            }
+            other => panic!("expected a wrong-amount refusal, got {:?}", other.err()),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invoice_for_another_zap_request_from_the_callback_is_refused() {
+        let callback = lnurl_callback(|msats, _| honest_invoice(msats, "some other request"));
+        assert!(matches!(
+            zap_via(callback).await.err(),
+            Some(ZapError::InvoiceRejected(
+                InvoiceRejection::DescriptionHashMismatch
+            ))
+        ));
+    }
+
     #[ignore] // don't run this test automatically since it sends real http
     #[tokio::test(flavor = "multi_thread")]
     async fn test_get_pay_req() {
@@ -464,7 +603,7 @@ mod tests {
 
         let inner = inner.unwrap();
 
-        assert!(inner.invoice.starts_with("lnbc"));
+        assert!(inner.invoice.as_str().starts_with("lnbc"));
     }
 
     #[test]
@@ -511,6 +650,6 @@ mod tests {
 
         let inner = inner.unwrap();
 
-        assert!(inner.invoice.starts_with("lnbc"));
+        assert!(inner.invoice.as_str().starts_with("lnbc"));
     }
 }

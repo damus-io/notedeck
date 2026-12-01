@@ -11,6 +11,7 @@ use crate::{
     get_wallet_for,
     zaps::{
         get_users_zap_address,
+        invoice::{unix_now, InvoiceRejection, VerifiedZapInvoice},
         networking::{fetch_invoice_promise, FetchedInvoiceResponse, LNUrlPayResponse, PayEntry},
     },
     Accounts, GlobalWallet, ZapError,
@@ -70,6 +71,17 @@ fn process_event(
             req_noteid,
             invoice,
         } => {
+            // The invoice was verified when it was fetched; make sure it is
+            // still for this zap's amount and still payable before any
+            // money moves.
+            if let Err(rejection) = invoice.recheck(zap_ctx.msats, unix_now()) {
+                tracing::error!("refusing to pay zap {id}'s invoice: {rejection}");
+                return NextState::Event(EventResponse {
+                    id,
+                    event: Err(ZappingError::InvoiceRejected(rejection)),
+                });
+            }
+
             let Some(wallet) = get_wallet_for(accounts, global_wallet, &zap_ctx.key.sender) else {
                 return NextState::Event(EventResponse {
                     id,
@@ -77,7 +89,7 @@ fn process_event(
                 });
             };
 
-            let promise = wallet.wallet.pay_invoice(&invoice);
+            let promise = wallet.wallet.pay_invoice(invoice.as_str());
 
             let ctx = SendingNWCInvoiceContext {
                 request_noteid: req_noteid,
@@ -483,7 +495,8 @@ pub enum ZapEvent {
     SendNWC {
         zap_ctx: ZapCtx,
         req_noteid: NoteId,
-        invoice: String,
+        /// Only a verified invoice can reach the wallet.
+        invoice: VerifiedZapInvoice,
     },
     EndpointConfirmed {
         zap_ctx: ZapCtx,
@@ -494,6 +507,8 @@ pub enum ZapEvent {
 #[derive(Clone, Debug)]
 pub enum ZappingError {
     InvoiceFetchFailed(ZapError),
+    /// The LNURL server's invoice didn't match the zap, so it wasn't paid.
+    InvoiceRejected(InvoiceRejection),
     InvalidAccount,
     UnsupportedOperation, // TODO(kernelkind): support profile zaps
     InvalidZapAddress,
@@ -506,6 +521,9 @@ impl std::fmt::Display for ZappingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ZappingError::InvoiceFetchFailed(err) => write!(f, "Failed to fetch invoice: {err}"),
+            ZappingError::InvoiceRejected(rejection) => {
+                write!(f, "Refused to pay the zap invoice: {rejection}")
+            }
             ZappingError::InvalidAccount => write!(f, "Invalid account"),
             ZappingError::UnsupportedOperation => {
                 write!(f, "Unsupported operation (e.g. profile zaps)")
@@ -552,6 +570,10 @@ impl PromiseResponse {
                             req_noteid: invoice.request_noteid,
                             invoice: invoice.invoice,
                         }),
+                        Err(ZapError::InvoiceRejected(rejection)) => {
+                            tracing::error!("refusing to pay zap {id}'s invoice: {rejection}");
+                            Err(ZappingError::InvoiceRejected(rejection))
+                        }
                         Err(e) => {
                             tracing::error!("NWC error: {e}");
                             Err(ZappingError::InvoiceFetchFailed(e))

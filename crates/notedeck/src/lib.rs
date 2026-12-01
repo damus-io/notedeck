@@ -198,8 +198,9 @@ pub use wallet::{
     WalletType, WalletUIState, ZapWallet,
 };
 pub use zaps::{
-    get_current_default_msats, AnyZapState, DefaultZapError, DefaultZapMsats, NoteZapTarget,
-    NoteZapTargetOwned, PendingDefaultZapState, ZapTarget, ZapTargetOwned, ZappingError,
+    get_current_default_msats, AnyZapState, DefaultZapError, DefaultZapMsats, InvoiceRejection,
+    NoteZapTarget, NoteZapTargetOwned, PendingDefaultZapState, ZapTarget, ZapTargetOwned,
+    ZappingError,
 };
 
 /// Create a [`egui_kittest::wgpu::WgpuTestRenderer`] that only uses software

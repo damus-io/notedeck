@@ -7544,6 +7544,7 @@ dependencies = [
  "base64 0.22.1",
  "bech32",
  "bincode",
+ "bitcoin",
  "bitflags 2.13.2",
  "blurhash",
  "chrono",

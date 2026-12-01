@@ -45,6 +45,9 @@ pub enum ZapError {
     NWC(String),
     #[error("ndb error")]
     Ndb(String),
+    /// The LNURL server's invoice didn't match the zap, so it isn't paid.
+    #[error("refused to pay the invoice: {0}")]
+    InvoiceRejected(crate::zaps::InvoiceRejection),
 }
 
 impl ZapError {

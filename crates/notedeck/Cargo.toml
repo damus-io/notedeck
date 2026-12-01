@@ -93,6 +93,8 @@ tokio = { workspace = true, features = ["net", "sync", "time"] }
 nostr-relay-builder = "0.37"
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
+# signs the BOLT11 invoices the zap invoice checks are tested against
+bitcoin = { workspace = true }
 
 [dependencies.egui_kittest]
 workspace = true

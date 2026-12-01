@@ -1,5 +1,6 @@
 mod cache;
 mod default_zap;
+mod invoice;
 mod networking;
 mod verify;
 mod zap;
@@ -8,6 +9,7 @@ pub use cache::{
     AnyZapState, NoteZapTarget, NoteZapTargetOwned, ZapTarget, ZapTargetOwned, ZappingError, Zaps,
 };
 
+pub use invoice::InvoiceRejection;
 pub use verify::ZapVerifier;
 
 pub use default_zap::{

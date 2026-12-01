@@ -172,6 +172,8 @@ pretty_assertions = "1.4.1"
 jni = "0.21.1"
 profiling = "1.0.18"
 lightning-invoice = { version = "0.33.1", features = ["serde"] }
+# the bitcoin lightning-invoice is built on; tests use it to sign invoices
+bitcoin = { version = "0.32", features = ["secp-recovery"] }
 secp256k1 = "0.30.0"
 hashbrown = "0.15.2"
 slab = "0.4.9"
