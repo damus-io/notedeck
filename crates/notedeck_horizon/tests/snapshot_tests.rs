@@ -32,7 +32,7 @@ fn render_horizon(ui: &mut egui::Ui, state: &mut HorizonTestState) {
         // then seed the demo calendar before the app's first `update`.
         if !state.setup_done {
             state.notedeck.setup(ctx);
-            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            notedeck::test_harness::hold_still(ctx);
 
             let secret = state.account.secret_key.clone();
             let pubkey = state.account.pubkey;

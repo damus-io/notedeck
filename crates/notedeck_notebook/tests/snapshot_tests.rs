@@ -89,15 +89,9 @@ fn render_notebook(ui: &mut egui::Ui, state: &mut NotebookTestState) {
         // seed a canvas).
         if !state.setup_done {
             state.notedeck.setup(ctx);
-            ctx.global_style_mut(|s| {
-                s.animation_time = 0.0;
-                // Steady (non-blinking) text caret so a focused field — the inline
-                // vault rename — renders identically regardless of how much virtual
-                // time elapsed before the snapshot. The blink phase otherwise tracks
-                // `input.time`, which the variable-length seed barrier makes
-                // nondeterministic across machines (it flaked only on CI).
-                s.visuals.text_cursor.blink = false;
-            });
+            // A steady caret above all: the inline vault rename is focused,
+            // and the variable-length seed barrier steps egui's clock.
+            notedeck::test_harness::hold_still(ctx);
 
             let secret = state.account.secret_key.clone();
             let pubkey = state.account.pubkey;

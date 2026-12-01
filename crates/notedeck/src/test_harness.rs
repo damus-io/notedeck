@@ -16,6 +16,14 @@
 //! chrome hands an app: notedeck's fonts, `ColorTheme` visuals and text
 //! styles, the root panel's fill and the chrome's zero horizontal item gap.
 //! A harness on egui's defaults draws something the app never shows.
+//!
+//! ## Holding still
+//!
+//! A snapshot is taken after however many frames a wait loop needed, and
+//! kittest moves egui's clock a step each frame, so anything drawn off that
+//! clock (an animation partway through, a caret mid-blink) lands differently
+//! from run to run. [`hold_still`] stops both; every snapshot harness's setup
+//! calls it, [`install_notedeck_style`] included.
 
 use egui::{Event, Key, Modifiers, ThemePreference};
 use egui_kittest::{Harness, HarnessBuilder};
@@ -71,6 +79,20 @@ pub fn app_frame<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) 
 /// following the context's current theme.
 pub fn install_notedeck_style(ctx: &egui::Context) {
     crate::setup::setup_egui_context(ctx, ThemePreference::from(ctx.theme()), 1.0);
+    hold_still(ctx);
+}
+
+/// Stop what egui draws off its clock, in both themes' styles: animations
+/// finish the frame they start, and a focused field's caret is drawn steady
+/// instead of blinking.
+///
+/// Call it after anything that installs a style (`Notedeck::setup`,
+/// [`install_notedeck_style`] already does), since installing one resets both.
+pub fn hold_still(ctx: &egui::Context) {
+    ctx.all_styles_mut(|style| {
+        style.animation_time = 0.0;
+        style.visuals.text_cursor.blink = false;
+    });
 }
 
 /// Give a harness of a single widget notedeck's look, for a snapshot that
