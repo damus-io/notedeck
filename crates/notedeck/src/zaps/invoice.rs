@@ -5,10 +5,17 @@
 //! place a hostile or compromised server (or anyone between us and it) could
 //! charge more than the zap is worth, or swap in an unrelated invoice. Nothing
 //! here trusts the server: an invoice is paid only once it parses, carries a
-//! valid signature, is on mainnet, asks for exactly the zap's amount, has not
-//! expired, and commits to the very zap request we sent (NIP-57's description
-//! hash). [`VerifiedZapInvoice`] can only be made by passing those checks, so a
-//! payment path that holds one has been through them.
+//! valid signature, is on mainnet, asks for exactly the zap's amount, and has
+//! not expired. [`VerifiedZapInvoice`] can only be made by passing those
+//! checks, so a payment path that holds one has been through them.
+//!
+//! NIP-57's description hash (SHA-256 of the zap request) is checked too, but
+//! a mismatch is only logged: about a third of the lightning address
+//! providers surveyed (primal.net, minibits.cash, npub.cash, zeuspay.com,
+//! wallet.yakihonne.com, sendsats.lol) re-serialise the zap request before
+//! hashing it, so refusing on it would break zaps to them. The amount check
+//! is what bounds the loss: an invoice that doesn't commit to the request can
+//! cost at most the zap's own amount.
 
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -55,16 +62,6 @@ pub enum InvoiceRejection {
     /// The invoice's expiry has passed.
     #[error("it has expired")]
     Expired,
-
-    /// The invoice carries a plain description, or no description hash,
-    /// so it doesn't commit to the zap request (NIP-57).
-    #[error("it doesn't commit to the zap request (no description hash)")]
-    MissingDescriptionHash,
-
-    /// The invoice's description hash isn't the SHA-256 of the zap request
-    /// we sent, so it was made for some other payment (NIP-57).
-    #[error("it doesn't commit to the zap request (description hash mismatch)")]
-    DescriptionHashMismatch,
 }
 
 /// What a zap's invoice must match: the amount we asked the LNURL callback
@@ -86,12 +83,16 @@ pub struct VerifiedZapInvoice {
     bolt11: String,
     /// The parsed invoice, for re-checking it right before payment.
     invoice: Bolt11Invoice,
+    /// Whether its description hash is SHA-256 of the zap request string we
+    /// sent (NIP-57). Not required; see the module docs.
+    commits_to_zap_request: bool,
 }
 
 impl VerifiedZapInvoice {
     /// Parse `pr` and check it against `expected` as of `now` (time since the
-    /// Unix epoch): mainnet, exactly `expected.msats`, unexpired, and a
-    /// description hash equal to SHA-256 of `expected.zap_request_json`.
+    /// Unix epoch): mainnet, exactly `expected.msats`, and unexpired. Whether
+    /// its description hash is SHA-256 of `expected.zap_request_json` is
+    /// recorded ([`Self::commits_to_zap_request`]) and logged, not required.
     pub fn verify(
         pr: &str,
         expected: &ExpectedZapInvoice<'_>,
@@ -102,17 +103,24 @@ impl VerifiedZapInvoice {
 
         check_payable(&invoice, expected.msats, now)?;
 
-        let Bolt11InvoiceDescriptionRef::Hash(hash) = invoice.description() else {
-            return Err(InvoiceRejection::MissingDescriptionHash);
+        let commits_to_zap_request = match invoice.description() {
+            Bolt11InvoiceDescriptionRef::Hash(hash) => {
+                let got: &[u8] = hash.0.as_ref();
+                got == Sha256::digest(expected.zap_request_json.as_bytes()).as_slice()
+            }
+            Bolt11InvoiceDescriptionRef::Direct(_) => false,
         };
-        let got: &[u8] = hash.0.as_ref();
-        if got != Sha256::digest(expected.zap_request_json.as_bytes()).as_slice() {
-            return Err(InvoiceRejection::DescriptionHashMismatch);
+        if !commits_to_zap_request {
+            tracing::warn!(
+                "zap invoice's description hash isn't SHA-256 of the zap request we sent \
+                 (NIP-57); paying it, as its amount matches"
+            );
         }
 
         Ok(Self {
             bolt11: pr.trim().to_owned(),
             invoice,
+            commits_to_zap_request,
         })
     }
 
@@ -122,6 +130,13 @@ impl VerifiedZapInvoice {
     /// amount, or sitting long enough to lapse, between fetch and payment.
     pub fn recheck(&self, msats: u64, now: Duration) -> Result<(), InvoiceRejection> {
         check_payable(&self.invoice, msats, now)
+    }
+
+    /// Whether the invoice's description hash is SHA-256 of the zap request
+    /// string we sent, as NIP-57 asks. Many servers re-serialise the request
+    /// first, so `false` is common and not a reason to refuse.
+    pub fn commits_to_zap_request(&self) -> bool {
+        self.commits_to_zap_request
     }
 
     /// The invoice as the server sent it, to hand to the wallet.
@@ -261,6 +276,7 @@ pub(crate) mod tests {
         let verified =
             VerifiedZapInvoice::verify(&pr, &expected(), before_expiry()).expect("verified");
         assert_eq!(verified.as_str(), pr);
+        assert!(verified.commits_to_zap_request());
         assert_eq!(verified.recheck(MSATS, before_expiry()), Ok(()));
     }
 
@@ -339,16 +355,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_invoice_for_another_zap_request_is_refused() {
+    fn an_invoice_for_another_zap_request_is_paid_but_flagged() {
         let pr = TestInvoice {
             description_hash: Some([0xab; 32]),
             ..Default::default()
         }
         .bolt11();
-        assert_eq!(
-            VerifiedZapInvoice::verify(&pr, &expected(), before_expiry()).unwrap_err(),
-            InvoiceRejection::DescriptionHashMismatch
-        );
+        // Its amount matches, so it is paid; the mismatch is only flagged.
+        let verified =
+            VerifiedZapInvoice::verify(&pr, &expected(), before_expiry()).expect("accepted");
+        assert!(!verified.commits_to_zap_request());
     }
 
     #[test]
@@ -361,23 +377,22 @@ pub(crate) mod tests {
             msats: MSATS,
             zap_request_json: &reformatted,
         };
-        assert_eq!(
-            VerifiedZapInvoice::verify(&pr, &expected, before_expiry()).unwrap_err(),
-            InvoiceRejection::DescriptionHashMismatch
-        );
+        let verified =
+            VerifiedZapInvoice::verify(&pr, &expected, before_expiry()).expect("accepted");
+        assert!(!verified.commits_to_zap_request());
     }
 
     #[test]
-    fn an_invoice_with_a_plain_description_is_refused() {
+    fn an_invoice_with_a_plain_description_is_paid_but_flagged() {
         let pr = TestInvoice {
             description_hash: None,
             ..Default::default()
         }
         .bolt11();
-        assert_eq!(
-            VerifiedZapInvoice::verify(&pr, &expected(), before_expiry()).unwrap_err(),
-            InvoiceRejection::MissingDescriptionHash
-        );
+        // Its amount matches, so it is paid; the mismatch is only flagged.
+        let verified =
+            VerifiedZapInvoice::verify(&pr, &expected(), before_expiry()).expect("accepted");
+        assert!(!verified.commits_to_zap_request());
     }
 
     #[test]

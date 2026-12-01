@@ -617,6 +617,7 @@ mod tests {
             .await
             .expect("the honest invoice is accepted");
         assert!(fetched.invoice.as_str().starts_with("lnbc"));
+        assert!(fetched.invoice.commits_to_zap_request());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -632,14 +633,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_invoice_for_another_zap_request_from_the_callback_is_refused() {
+    async fn an_invoice_for_another_zap_request_from_the_callback_is_flagged() {
+        // Many servers re-serialise the zap request before hashing it, so a
+        // right-amount invoice is paid, flagged as not committing to it.
         let callback = lnurl_callback(|msats, _| honest_invoice(msats, "some other request"));
-        assert!(matches!(
-            zap_via(callback).await.err(),
-            Some(ZapError::InvoiceRejected(
-                InvoiceRejection::DescriptionHashMismatch
-            ))
-        ));
+        let fetched = zap_via(callback).await.expect("accepted");
+        assert!(!fetched.invoice.commits_to_zap_request());
     }
 
     #[ignore] // don't run this test automatically since it sends real http
