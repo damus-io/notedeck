@@ -481,10 +481,10 @@ impl CashflowApp {
     ///
     /// Takes no [`AppContext`] yet: the shell reads nothing from the host but
     /// its theme. A view that needs the host gets it through
-    /// [`views::ViewCx`].
+    /// [`views::ViewCx`]. With no host to ask, "now" is the system clock.
     #[profiling::function]
     pub fn ui(&mut self, ui: &mut egui::Ui) {
-        self.ui_with(ui, None, true);
+        self.ui_with(ui, None, true, notedeck::unix_time_secs());
     }
 
     /// [`Self::ui`], a level-up toast's medallion drawn in 3D through
@@ -497,6 +497,7 @@ impl CashflowApp {
         ui: &mut egui::Ui,
         renderer: Option<&notedeck::Renderer3d>,
         lands: bool,
+        now: u64,
     ) -> NavOut {
         self.palette.refresh(ui.ctx());
 
@@ -611,6 +612,7 @@ impl CashflowApp {
                     projects,
                     boards,
                     today: *today,
+                    now,
                     period,
                     layers,
                     missing_segments: *missing_segments,
@@ -791,7 +793,8 @@ impl notedeck::App for CashflowApp {
         // After render_nav has seeded which detail is open, so its thread
         // is read for this frame.
         self.notes.update(ctx, self.views.detail.open());
-        let nav = self.ui_with(ui, ctx.renderer3d, lands);
+        let now = ctx.time_cache.now();
+        let nav = self.ui_with(ui, ctx.renderer3d, lands, now);
         if lands {
             nav.reconcile(ctx.navigator);
         }

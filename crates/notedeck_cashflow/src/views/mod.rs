@@ -50,6 +50,11 @@ pub struct ViewCx<'a> {
     pub boards: &'a crate::boards::Boards,
     /// The date [`Self::period`] is resolved against.
     pub today: Date,
+    /// The host's clock in unix seconds
+    /// ([`notedeck::RelativeTimeCache::now`]): what a "Written 3 min ago"
+    /// counts back from, so a host a snapshot test froze draws the same age
+    /// on every run.
+    pub now: u64,
     /// The span of days every view reports on, shared so picking one in a
     /// view picks it in all of them.
     pub period: &'a mut Period,

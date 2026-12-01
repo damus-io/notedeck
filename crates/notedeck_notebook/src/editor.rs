@@ -408,12 +408,16 @@ pub(crate) struct VaultDrag {
 /// would defeat the canvas cache's incremental delta-fold on the per-edit path).
 /// It applies the same `(edited_at desc, title, d)` tiebreak `list_vault` uses, so
 /// the app and the CLI order a mixed vault identically.
+///
+/// `now` is the instant the subtitles count back from: the host's clock
+/// ([`notedeck::RelativeTimeCache::now`]), so a host whose clock a snapshot
+/// test froze draws the same subtitles on every run.
 pub(crate) fn vault_rows(
     i18n: &mut Localization,
     notes: &[LongformNote],
     canvases: &[CanvasView],
+    now: u64,
 ) -> Vec<VaultRow> {
-    let now = notedeck::unix_time_secs();
     let mut rows: Vec<VaultRow> = notes
         .iter()
         .map(|note| VaultRow {
@@ -1058,7 +1062,7 @@ mod tests {
             canvas("c3", "  ", 50),
         ];
 
-        let rows = vault_rows(&mut i18n, &notes, &canvases);
+        let rows = vault_rows(&mut i18n, &notes, &canvases, 400);
 
         // Newest-edited first, ties broken by title then d.
         let order: Vec<(&str, VaultDocKind)> =

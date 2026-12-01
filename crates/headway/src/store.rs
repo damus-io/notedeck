@@ -1963,13 +1963,14 @@ pub(crate) fn next_after(prev: u64) -> u64 {
     now_secs().max(prev + 1)
 }
 
-/// Current wall-clock time in whole seconds since the Unix epoch (nostr's
-/// `created_at` unit). Falls back to 0 if the clock is before the epoch.
+/// The `created_at` a write is stamped with, in whole seconds since the Unix
+/// epoch (nostr's unit): [`crate::fmt::now`], the wall clock unless a snapshot
+/// test froze it. Read through the same clock the board renders relative
+/// times against, so a comment or review written during a frozen test reads
+/// the same age on every run rather than how far the wall clock has moved
+/// past the frozen instant.
 fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    crate::fmt::now()
 }
 
 /// The current column definitions carried by `view`, ready to be edited and

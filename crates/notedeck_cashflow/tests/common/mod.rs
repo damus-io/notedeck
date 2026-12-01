@@ -1133,6 +1133,14 @@ pub fn detail_harness(
         triage::apply(&vault, ndb, &link, None).expect("link");
     }
     wait_vault(&mut state, sub, 3, kinds::OVERRIDE);
+    // The detail's "Written …" counts back from the host's clock: pinned to
+    // the second the edits went in, it reads "just now" however long the
+    // books then take to load.
+    state
+        .notedeck
+        .app_context()
+        .time_cache
+        .freeze_now(notedeck::unix_time_secs());
     let mut builder = Harness::builder()
         .with_max_steps(SETTLE_STEPS)
         .with_size(size);
