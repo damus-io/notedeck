@@ -535,17 +535,9 @@ struct CopiedAt(f64);
 /// tree, which are built only when shown).
 pub fn copy_ref_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let (_, rect) = ui.allocate_space(egui::Vec2::splat(COPY_BUTTON_SIZE));
-    copy_ref_button_at(ui, rect, text)
-}
-
-/// [`copy_ref_button`] drawn at `rect` (a [`COPY_BUTTON_SIZE`] square) rather
-/// than laid out in the row: for a button that comes and goes over something
-/// already drawn, like a hovered list row's. It takes no layout room and no
-/// auto id, so the widgets after it keep their ids whether it shows or not.
-pub fn copy_ref_button_at(ui: &mut egui::Ui, rect: egui::Rect, text: &str) -> egui::Response {
     // Keyed by what it copies rather than by its place in the layout, so the
     // check mark stays with its reference when the widgets around it come and
-    // go (a row's hover-only button).
+    // go.
     let id = ui.scope_id().with(("copy_ref_button", text));
     let response = ui
         .interact(rect, id, egui::Sense::click())
