@@ -1,24 +1,79 @@
 #!/usr/bin/env python3
 """
 Print the workspace crates a diff can affect: every crate with a changed file,
-and every workspace crate that depends on one of them, directly or not.
+and every crate whose code names something the diff changed.
 
 Usage:
     scripts/changed-crates           # working tree (staged, unstaged, untracked) vs HEAD
     scripts/changed-crates master    # everything since the merge base with master
+    scripts/changed-crates A..B      # what commits A..B changed, read as of B
+    scripts/changed-crates --why     # ... and say on stderr why each crate is in or out
+    scripts/changed-crates --every-dependent
+                                     # every crate that depends on a changed one
 
 A change to Cargo.toml, Cargo.lock or assets/ can reach any crate, so it prints
 them all. Other files outside a crate (docs, scripts, CI) affect none.
+
+Following names rather than dependency edges: a crate depends on `notedeck`
+to use a few of its items, so a new field there reaches the two crates that
+read it, not the thirty that depend on the crate. A Rust file is cut into
+items (a fn, a struct, an impl block's header, ...), each with the
+identifiers it mentions. The diff's changed names are the items its hunks
+touch, plus any it adds or removes. Within a crate, an item that mentions a
+changed name has changed too, and so on until nothing new turns up.
+
+A dependent is affected when its code reaches one of those names through the
+crate, and only one the crate exports (a `pub` item, a `pub use`, or a
+method of a trait or trait impl): a name a `use` of the crate imports, a path
+through the crate or through something imported from it (`fmt::today`), or a
+method call (`.is_open()`), since a method can land on a value from
+anywhere. A file that globs from the crate reaches every name it mentions.
+Strings and comments are blanked first, so a `today` in a help text or a
+local `today: Date` reaches nothing. The dependent's own items that reach a
+name carry the change on to its dependents.
+
+That is a heuristic over identifiers, not a call graph: a common method name
+(`get`, `iter`) matches more than it should, which only runs more. What it
+can miss is a change that reaches a dependent without the dependent's code
+naming anything on the way, such as a field read off a value whose type the
+dependent never names, or a `Default` that changes. When in doubt, pass
+--every-dependent.
+
+A crate's own tests/, benches/ and examples/ affect only that crate. Any other
+changed file in a crate that isn't Rust (its Cargo.toml, a build.rs, a shader,
+a translation) can reach anything that uses the crate, so every dependent is
+affected, as with --every-dependent.
 
 One crate name per line, sorted. scripts/snapshot-test --changed uses it to run
 only the snapshot suites a commit can have restyled.
 """
 
 import json
+import os
+import re
 import subprocess
 import sys
+from collections import defaultdict
 
 EVERYTHING = ("Cargo.toml", "Cargo.lock", "assets/")
+
+# Subdirectories of a crate whose files only its own tests can reach.
+OWN_ONLY = ("tests/", "benches/", "examples/")
+
+IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+# An item that starts a new piece of a file. A `fn` at any depth (methods sit
+# in impl blocks); other items only near the top, so a `const` inside a fn
+# body doesn't take over the rest of the fn.
+FN = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|const|unsafe|extern\s+\"[^\"]*\")\s+)*"
+    r"fn\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+ITEM = re.compile(
+    r"^\s{0,8}(?:pub(?:\([^)]*\))?\s+)?"
+    r"(?:struct|enum|union|trait|type|const|static|mod|macro_rules!)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+IMPL = re.compile(r"^\s{0,8}(?:unsafe\s+)?impl\b(.*)")
 
 
 def git(*args):
@@ -28,6 +83,8 @@ def git(*args):
 
 
 def changed_files(base):
+    if ".." in (base or ""):
+        return git("diff", "--name-only", base.replace("..", "...", 1))
     if base is None:
         files = git("diff", "--name-only", "HEAD")
         files += git("ls-files", "--others", "--exclude-standard")
@@ -35,13 +92,249 @@ def changed_files(base):
     return git("diff", "--name-only", f"{base}...HEAD") + git("diff", "--name-only", "HEAD")
 
 
+def strip_generics(text):
+    """`text` without its <...> groups, nested ones included."""
+    out, depth = [], 0
+    for ch in text:
+        if ch == "<":
+            depth += 1
+        elif ch == ">" and depth:
+            depth -= 1
+        elif not depth:
+            out.append(ch)
+    return "".join(out)
+
+
+def impl_name(rest):
+    """The self type an `impl` line's remainder names: `Foo` for
+    `<T> Trait<T> for a::Foo<T> {`."""
+    rest = strip_generics(rest).split("{")[0].split(" where ")[0]
+    if " for " in rest:
+        rest = rest.split(" for ", 1)[1]
+    names = IDENT.findall(rest.replace("dyn ", " ").replace("&", " "))
+    return names[-1] if names else None
+
+
+def item_name(line):
+    """The name of the item `line` starts, or None if it starts none."""
+    m = FN.match(line) or ITEM.match(line)
+    if m:
+        return m.group(1)
+    m = IMPL.match(line)
+    if m:
+        return impl_name(m.group(1))
+    return None
+
+
+class Piece:
+    """One item of a file: from the line that starts it to the next item."""
+
+    __slots__ = ("name", "public", "start", "end", "idents", "methods", "paths")
+
+    def __init__(self, name, start, public=False):
+        # None for the lines before a file's first item (its `use`s)
+        self.name = name
+        # whether another crate can name it: `pub` (not `pub(crate)`), or a
+        # method of a trait or a trait impl, which the trait carries
+        self.public = public
+        self.start = start  # 1-based, inclusive
+        self.end = start
+        self.idents = set()
+        # names called as `.name(`: a method on a value of any type
+        self.methods = set()
+        # `a::b::c` paths, each as its tuple of segments
+        self.paths = []
+
+
+METHOD = re.compile(r"\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|::<)")
+PATH = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)+")
+USE = re.compile(r"\buse\s+(?:::)?([^;]*);")
+PUB_USE = re.compile(r"\bpub\s+use\s+([^;]*);")
+PUB = re.compile(r"^\s*pub\s")
+TRAIT = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?trait\b")
+
+
+class RustFile:
+    """A file cut into items, and what its `use`s import."""
+
+    __slots__ = ("pieces", "idents", "uses", "exports")
+
+    def __init__(self, text):
+        code = code_only(text)
+        self.pieces = [Piece(None, 1)]
+        # whether the fns from here on are a trait's (or a trait impl's)
+        in_trait = False
+        for n, line in enumerate(code.split("\n"), 1):
+            name = item_name(line)
+            if name is not None:
+                impl = IMPL.match(line)
+                if impl:
+                    in_trait = " for " in strip_generics(impl.group(1))
+                elif TRAIT.match(line):
+                    in_trait = True
+                elif not line[:1].isspace():
+                    in_trait = False
+                public = bool(impl) or bool(PUB.match(line)) or "macro_rules!" in line
+                if in_trait and FN.match(line):
+                    public = True
+                self.pieces.append(Piece(name, n, public))
+            piece = self.pieces[-1]
+            piece.end = n
+            piece.idents.update(IDENT.findall(line))
+            piece.methods.update(METHOD.findall(line))
+            piece.paths += [tuple(IDENT.findall(m)) for m in PATH.findall(line)]
+        self.idents = set().union(*(p.idents for p in self.pieces))
+        # the names another crate can reach through this file
+        self.exports = {p.name for p in self.pieces if p.public}
+        for m in PUB_USE.finditer(code):
+            self.exports.update(IDENT.findall(m.group(1)))
+        # first segment of each `use` -> the names it brings in (aliases
+        # included) and whether it globs
+        self.uses = defaultdict(lambda: [set(), False])
+        for m in USE.finditer(code):
+            names = IDENT.findall(m.group(1))
+            if not names:
+                continue
+            entry = self.uses[names[0]]
+            entry[0].update(names[1:])
+            entry[1] = entry[1] or "*" in m.group(1)
+
+    def reached(self, piece, lib):
+        """The names `piece` can mean from crate `lib`: a name its `use`s
+        import from `lib`, a path through `lib` or through one of those, or
+        a method call, which can land on a type from anywhere. A file that
+        globs from `lib` can mean any name it mentions."""
+        imported, glob = self.uses.get(lib, (set(), False))
+        if glob:
+            return piece.idents
+        out = (piece.idents & imported) | piece.methods
+        for path in piece.paths:
+            if path[0] == lib or path[0] in imported:
+                out.update(path[1:])
+        return out
+
+
+def code_only(text):
+    """`text` with its comments, strings and char literals blanked out,
+    newlines kept, so a word in a doc comment or a help string isn't code."""
+    out, i, n = [], 0, len(text)
+
+    def blank(j):
+        out.append("".join(c if c == "\n" else " " for c in text[i:j]))
+        return j
+
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            i = blank(n if j < 0 else j)
+        elif text.startswith("/*", i):
+            j, depth = i + 2, 1
+            while j < n and depth:
+                if text.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif text.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            i = blank(j)
+        elif c == "r" and re.match(r'r#*"', text[i:i + 8]) and not (
+            i and (text[i - 1].isalnum() or text[i - 1] == "_")
+        ):
+            hashes = re.match(r'r(#*)"', text[i:]).group(1)
+            j = text.find('"' + hashes, i + len(hashes) + 2)
+            i = blank(n if j < 0 else j + 1 + len(hashes))
+        elif c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            i = blank(j + 1)
+        elif c == "'" and (text.startswith("\\", i + 1) or text[i + 2:i + 3] == "'"):
+            j = text.find("'", i + 3 if text[i + 1] == "\\" else i + 2)
+            i = blank(n if j < 0 else j + 1)
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def read(path, head=None):
+    if head:
+        return subprocess.run(
+            ["git", "show", f"{head}:{path}"], capture_output=True, text=True,
+            errors="replace",
+        ).stdout
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def rust_files(root, crate_dir, head=None):
+    if head:
+        return [
+            os.path.join(root, f)
+            for f in git("ls-tree", "-r", "--name-only", head, "--", crate_dir)
+            if f.endswith(".rs") and "/target/" not in f
+        ]
+    out = []
+    for sub, _, files in os.walk(os.path.join(root, crate_dir)):
+        if "/target" in sub or "/." in sub:
+            continue
+        out += [os.path.join(sub, f) for f in files if f.endswith(".rs")]
+    return out
+
+
+def hunks(base, path):
+    """The diff of `path` as (new line ranges touched, names its removed and
+    added lines define)."""
+    if base is None:
+        if path in UNTRACKED:
+            return None  # a new file: all of it
+        diff = git("diff", "-U0", "HEAD", "--", path)
+    elif ".." in base:
+        diff = git("diff", "-U0", base.replace("..", "...", 1), "--", path)
+    else:
+        diff = git("diff", "-U0", f"{base}...HEAD", "--", path)
+        diff += git("diff", "-U0", "HEAD", "--", path)
+    ranges, defined = [], set()
+    hunk, code = None, False
+    for line in diff + ["@@"]:
+        if line.startswith("@@"):
+            # a hunk that only touched comments and blank lines changes nothing
+            if hunk and code:
+                ranges.append(hunk)
+            hunk, code = None, False
+            m = re.search(r"\+(\d+)(?:,(\d+))?", line)
+            if m:
+                start, count = int(m.group(1)), int(m.group(2) or 1)
+                # a pure deletion touches the line it was cut from
+                hunk = (start, start + max(count, 1) - 1)
+        elif line[:1] in "+-" and not line.startswith(("+++", "---")):
+            text = line[1:].split("//", 1)[0]
+            code = code or bool(text.strip())
+            name = item_name(text)
+            if name:
+                defined.add(name)
+    return ranges, defined
+
+
+UNTRACKED = set()
+
+
 def main():
-    base = sys.argv[1] if len(sys.argv) > 1 else None
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    why = "--why" in sys.argv
+    every = "--every-dependent" in sys.argv
+    base = args[0] if args else None
+    head = base.split("..", 1)[1] or "HEAD" if base and ".." in base else None
     root = git("rev-parse", "--show-toplevel")[0]
+    os.chdir(root)
     meta = json.loads(
         subprocess.run(
             ["cargo", "metadata", "--no-deps", "--format-version", "1"],
-            capture_output=True, text=True, check=True, cwd=root,
+            capture_output=True, text=True, check=True,
         ).stdout
     )
     members = meta["packages"]
@@ -51,19 +344,17 @@ def main():
     dirs = {}
     for pkg in members:
         manifest = pkg["manifest_path"]
-        rel = manifest[len(root) + 1 : -len("Cargo.toml")]
-        dirs[pkg["name"]] = rel
+        dirs[pkg["name"]] = manifest[len(root) + 1 : -len("Cargo.toml")]
 
     files = changed_files(base)
+    if base is None:
+        UNTRACKED.update(git("ls-files", "--others", "--exclude-standard"))
     if any(f == e or f.startswith(e) for f in files for e in EVERYTHING):
+        if why:
+            print("a workspace-wide file changed: every crate", file=sys.stderr)
         print("\n".join(sorted(dirs)))
         return
 
-    affected = {
-        name for name, d in dirs.items() if d and any(f.startswith(d) for f in files)
-    }
-
-    # dependents of each workspace crate, then close over them
     names = set(dirs)
     dependents = {name: set() for name in names}
     for pkg in members:
@@ -71,12 +362,124 @@ def main():
             if dep["name"] in names:
                 dependents[dep["name"]].add(pkg["name"])
 
-    todo = list(affected)
+    def closure(crates):
+        out, todo = set(crates), list(crates)
+        while todo:
+            for user in dependents[todo.pop()]:
+                if user not in out:
+                    out.add(user)
+                    todo.append(user)
+        return out
+
+    # Sort each changed file into: Rust the crate's dependents can reach, a
+    # file only the crate's own tests reach, or anything else, which reaches
+    # every dependent.
+    touched, reach_all, rust_changes = set(), set(), defaultdict(list)
+    for f in files:
+        crate = next((n for n, d in dirs.items() if d and f.startswith(d)), None)
+        if crate is None:
+            continue
+        touched.add(crate)
+        inner = f[len(dirs[crate]):]
+        if inner.startswith(OWN_ONLY):
+            continue
+        if f.endswith(".rs") and inner != "build.rs":
+            rust_changes[crate].append(f)
+        else:
+            reach_all.add(crate)
+
+    if every:
+        affected = closure(touched)
+        print("\n".join(sorted(affected)))
+        return
+
+    affected = set(touched) | closure(reach_all)
+    reason = {c: "has a changed file" for c in touched}
+    for c in closure(reach_all) - touched:
+        reason[c] = "depends on a crate whose non-Rust files changed"
+
+    # Only crates a Rust change could reach need reading.
+    reachable = closure(rust_changes)
+    pieces = {}
+    for crate in reachable:
+        pieces[crate] = [
+            (os.path.relpath(path, root), RustFile(read(os.path.relpath(path, root), head)))
+            for path in rust_files(root, dirs[crate], head)
+        ]
+
+    # The names each crate's diff changes.
+    changed = defaultdict(set)
+    for crate, paths in rust_changes.items():
+        by_path = dict(pieces[crate])
+        for path in paths:
+            diff = hunks(base, path)
+            file_pieces = by_path[path].pieces if path in by_path else []
+            if diff is None:
+                changed[crate].update(p.name for p in file_pieces if p.name)
+                continue
+            ranges, defined = diff
+            changed[crate] |= defined
+            for lo, hi in ranges:
+                for p in file_pieces:
+                    if p.start > hi or p.end < lo:
+                        continue
+                    if p.name:
+                        changed[crate].add(p.name)
+                    else:
+                        # a `use` changed: every item in the file may now
+                        # mean something else
+                        changed[crate].update(q.name for q in file_pieces if q.name)
+
+    # Carry each crate's new names to its own items and its dependents' until
+    # nothing new turns up. A dependent can only name what the crate exports.
+    exports = {
+        crate: set().union(*(rust.exports for _, rust in files))
+        for crate, files in pieces.items()
+    }
+    todo = {crate: set(n) for crate, n in changed.items() if n}
     while todo:
-        for user in dependents[todo.pop()]:
-            if user not in affected:
-                affected.add(user)
-                todo.append(user)
+        crate, fresh = todo.popitem()
+        lib = crate.replace("-", "_")
+        for reader in [crate, *dependents[crate]]:
+            if reader not in pieces:
+                continue
+            gained = set()
+            for path, rust in pieces[reader]:
+                # Another crate's file reaches these names only through a
+                # path or `use` naming the crate, so one that never names it
+                # holds a local `today`, not this one.
+                own = reader == crate
+                if not own and lib not in rust.idents:
+                    continue
+                # the crate's own tests reach nothing downstream
+                tests_only = path[len(dirs[reader]):].startswith(OWN_ONLY)
+                for p in rust.pieces:
+                    if own:
+                        hit = p.idents & fresh
+                    else:
+                        hit = rust.reached(p, lib) & fresh & exports[crate]
+                    if not hit:
+                        continue
+                    if reader not in affected:
+                        affected.add(reader)
+                        reason[reader] = f"names `{min(hit)}` ({crate}) in {path}"
+                    if tests_only:
+                        continue
+                    if p.name is None:
+                        # a `pub use` passes the name on as it is
+                        gained |= hit - changed[reader]
+                    elif p.name not in changed[reader]:
+                        gained.add(p.name)
+            if gained:
+                changed[reader] |= gained
+                todo.setdefault(reader, set()).update(gained)
+
+    if why:
+        for crate in sorted(affected):
+            print(f"  run  {crate}: {reason.get(crate, '')}", file=sys.stderr)
+        for crate in sorted(closure(touched) - affected):
+            print(f"  skip {crate}: depends on a changed crate, names nothing it changed",
+                  file=sys.stderr)
 
     if affected:
         print("\n".join(sorted(affected)))
