@@ -63,6 +63,7 @@ fn board(todo: Vec<CardView>, done: Vec<CardView>) -> BoardView {
         columns: vec![column("todo", false, todo), column("done", true, done)],
         archived: Vec::new(),
         deleted: false,
+        emoji: None,
     }
 }
 

@@ -603,6 +603,9 @@ pub struct BoardSummary {
     pub owner: [u8; 32],
     pub id: String,
     pub title: String,
+    /// The emoji shown before the title, `None` when the board has none (or
+    /// hasn't folded yet).
+    pub emoji: Option<String>,
 }
 
 impl App for Headway {
@@ -1513,14 +1516,15 @@ struct FoldedBoard<'a> {
 /// definition derived from the view it was given, so an edit against a placeholder
 /// would overwrite the real definition with an empty one.
 fn placeholder_board(active: &event::BoardCoord, boards: &[BoardSummary]) -> BoardView {
-    let title = boards
+    let listed = boards
         .iter()
-        .find(|b| b.id == active.slug && b.owner == active.owner)
-        .map_or_else(|| active.slug.clone(), |b| b.title.clone());
+        .find(|b| b.id == active.slug && b.owner == active.owner);
+    let title = listed.map_or_else(|| active.slug.clone(), |b| b.title.clone());
     BoardView {
         id: active.slug.clone(),
         author: active.owner,
         title,
+        emoji: listed.and_then(|b| b.emoji.clone()),
         description: String::new(),
         created_at: 0,
         columns: Vec::new(),
@@ -1575,6 +1579,7 @@ fn board_summaries(listed: &[ListedBoard]) -> Vec<BoardSummary> {
                 .board
                 .as_ref()
                 .map_or_else(|| b.slug.clone(), |v| v.title.clone()),
+            emoji: b.board.as_ref().and_then(|v| v.emoji.clone()),
         })
         .collect();
     summaries.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.owner.cmp(&b.owner)));

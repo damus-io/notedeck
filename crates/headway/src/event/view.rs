@@ -1,6 +1,8 @@
 //! The view model the reducer resolves a board into: [`BoardView`] and its
 //! columns, cards, subissues, edges, comments and activity rows.
 
+use std::borrow::Cow;
+
 use nostrdb_net::NoteId;
 
 use super::attachment::Attachment;
@@ -355,9 +357,28 @@ pub struct BoardView {
     /// surface that *lists* boards (the switcher, `nd headway board`, the agent
     /// tools) skips it rather than the fold dropping it.
     pub deleted: bool,
+    /// The emoji shown beside the board's name wherever it is named, `None`
+    /// for none: the winning definition's `["emoji", …]` tag (see
+    /// [`BoardDef::emoji`](super::BoardDef::emoji)).
+    pub emoji: Option<String>,
+}
+
+/// A board's name as a person reads it: its emoji, a space, then its title
+/// (`🚀 Launch`), or the bare title when it has no emoji. Borrowed unless there
+/// is an emoji to join.
+pub fn board_name<'a>(emoji: Option<&str>, title: &'a str) -> Cow<'a, str> {
+    match emoji {
+        Some(emoji) => Cow::Owned(format!("{emoji} {title}")),
+        None => Cow::Borrowed(title),
+    }
 }
 
 impl BoardView {
+    /// The board's [name](board_name): its emoji, if any, before its title.
+    pub fn name(&self) -> Cow<'_, str> {
+        board_name(self.emoji.as_deref(), &self.title)
+    }
+
     /// Find a live (non-archived) card on the board by id. A shared read helper
     /// so lookups over the folded view — e.g. [`crate::traversal`]'s DFS — don't
     /// each re-open the columns-then-cards scan.

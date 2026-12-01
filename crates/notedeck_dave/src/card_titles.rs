@@ -248,7 +248,21 @@ impl CardLookup {
         outline.group = Some(OutlineGroup {
             key: key.to_owned(),
             label: label.to_owned(),
+            emoji: None,
         });
+        self
+    }
+
+    /// This lookup with its card's group given `emoji` (a board's), as a
+    /// renderer's outline would carry it. Call after [`in_group`](Self::in_group).
+    #[cfg(test)]
+    pub fn with_group_emoji(mut self, emoji: &str) -> Self {
+        let group = self
+            .outline
+            .as_mut()
+            .and_then(|o| o.group.as_mut())
+            .expect("in_group first");
+        group.emoji = Some(emoji.to_owned());
         self
     }
 
@@ -420,6 +434,7 @@ mod tests {
                 group: Some(OutlineGroup {
                     key: key.to_owned(),
                     label: label.to_owned(),
+                    emoji: None,
                 }),
                 ..Outline::default()
             }),
@@ -429,6 +444,12 @@ mod tests {
         assert_eq!(titles.group(r).map(|g| g.label.as_str()), Some("Dave"));
         assert!(!titles.store(r, on("dave", "Dave"), 1.0), "same group");
         assert!(titles.store(r, on("dave", "Agent"), 2.0), "renamed");
+        let decorated = on("dave", "Agent").with_group_emoji("🤖");
+        assert!(titles.store(r, decorated, 2.5), "given an emoji");
+        assert_eq!(
+            titles.group(r).map(|g| g.header()).as_deref(),
+            Some("🤖 Agent")
+        );
         assert!(titles.store(r, on("ux", "UX"), 3.0), "moved boards");
         assert_eq!(titles.group(r).map(|g| g.key.as_str()), Some("ux"));
         titles.store(r, CardLookup::card("UT5"), 4.0);

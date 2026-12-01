@@ -1664,8 +1664,8 @@ fn project_section_ui(
 const NO_CARD_LABEL: &str = "No card";
 
 /// Render one card group's collapsible section in group grouping: the
-/// group's label, such as a headway board's title (or [`NO_CARD_LABEL`]), as
-/// its header, then its sessions' rows as a workspace draws them (see [`workspace_rows_ui`]). Open/closed comes from
+/// group's header, such as a headway board's emoji and title (or
+/// [`NO_CARD_LABEL`]), as its header, then its sessions' rows as a workspace draws them (see [`workspace_rows_ui`]). Open/closed comes from
 /// the external `CollapseState`, as for the host and project sections.
 fn group_section_ui(
     ui: &mut egui::Ui,
@@ -1684,7 +1684,7 @@ fn group_section_ui(
     let text = if group.is_ungrouped() {
         NO_CARD_LABEL
     } else {
-        group.label.as_str()
+        group.header.as_str()
     };
     let header = collapsible_header_ui(
         ui,
@@ -2725,7 +2725,9 @@ mod tests {
         );
         // The two notedeck cards are top-level cards on the dave board.
         for card in ["headway:dave/gale-hush-iris", "headway:dave/dune-ember-fig"] {
-            let lookup = crate::card_titles::CardLookup::card(card).in_group("dave", DAVE_BOARD);
+            let lookup = crate::card_titles::CardLookup::card(card)
+                .in_group("dave", DAVE_BOARD)
+                .with_group_emoji(DAVE_BOARD_EMOJI);
             sm.card_titles.store(card, lookup, 0.0);
         }
         // The two crownfolk cards are subissues of one epic on the game board.
@@ -2756,6 +2758,9 @@ mod tests {
 
     /// The title of the board [`board_sessions`]' notedeck cards are on, slug `dave`.
     const DAVE_BOARD: &str = "Dave agent";
+    /// The dave board's emoji, drawn before its title in its header; the
+    /// game board has none, so the snapshot shows a header either way.
+    const DAVE_BOARD_EMOJI: &str = "🤖";
     /// The title of the board its crownfolk cards are on, slug `game`.
     const GAME_BOARD: &str = "Crownfolk";
 
@@ -2767,7 +2772,8 @@ mod tests {
     /// under its board.
     #[test]
     fn clicking_an_epic_header_folds_it_under_its_board() {
-        let mut harness = Harness::new_ui_state(
+        // Notedeck's fonts, which draw the board's emoji; egui's own lack it.
+        let mut harness = notedeck::test_harness::with_notedeck_style(Harness::new_ui_state(
             |ui, state: &mut SessionListHarnessState| {
                 let mut session_list = SessionListUi::new(
                     &mut state.ui.session_manager,
@@ -2786,7 +2792,7 @@ mod tests {
                 },
                 action: None,
             },
-        );
+        ));
         harness
             .state_mut()
             .ui
@@ -2805,11 +2811,13 @@ mod tests {
     }
 
     /// Clicking the header's board button asks for group grouping, and with
-    /// it on, the list draws a header per board, by its title, and one for no
-    /// card; the folder button asks to go back.
+    /// it on, the list draws a header per board, by its title (after its emoji,
+    /// when it has one), and one for no card; the folder button asks to go
+    /// back.
     #[test]
     fn the_grouping_toggle_switches_to_board_headers() {
-        let mut harness = Harness::new_ui_state(
+        // Notedeck's fonts, which draw the board's emoji; egui's own lack it.
+        let mut harness = notedeck::test_harness::with_notedeck_style(Harness::new_ui_state(
             |ui, state: &mut SessionListHarnessState| {
                 let mut session_list = SessionListUi::new(
                     &mut state.ui.session_manager,
@@ -2828,7 +2836,7 @@ mod tests {
                 },
                 action: None,
             },
-        );
+        ));
 
         harness.run();
         assert!(
@@ -2846,7 +2854,9 @@ mod tests {
         // The app applies the action to its collapse state.
         harness.state_mut().ui.collapse_state.set_grouping(grouping);
         harness.run();
-        for header in [DAVE_BOARD, GAME_BOARD, NO_CARD_LABEL] {
+        // The dave board's emoji leads its title in its header.
+        let dave_header = format!("{DAVE_BOARD_EMOJI} {DAVE_BOARD}");
+        for header in [dave_header.as_str(), GAME_BOARD, NO_CARD_LABEL] {
             assert!(
                 harness.query_by_label(header).is_some(),
                 "{header} header drawn"
@@ -2861,7 +2871,8 @@ mod tests {
         ));
     }
 
-    /// The list in group grouping: a header per board by title, an epic's
+    /// The list in group grouping: a header per board by title (the dave
+    /// board's after its emoji), an epic's
     /// header with its progress over its subissues' sessions, then the
     /// sessions with no card.
     #[test]
@@ -2873,6 +2884,14 @@ mod tests {
                 .renderer(notedeck::software_renderer())
                 .build_ui_state(
                     |ui, sm: &mut SessionManager| {
+                        // The build runs passes before `with_notedeck_style`
+                        // installs notedeck's fonts, and egui's own lack the
+                        // board's emoji, so the first pass only installs them
+                        // (they load at the start of the next).
+                        if ui.ctx().cumulative_pass_nr() == 0 {
+                            notedeck::fonts::setup_fonts(ui.ctx());
+                            return;
+                        }
                         let focus_queue = FocusQueue::new();
                         let mut collapse_state = CollapseState::new();
                         collapse_state.set_grouping(SessionGrouping::Group);

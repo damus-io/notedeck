@@ -11,6 +11,16 @@ use notedeck::tokens::{
 
 use crate::event::{self, Priority};
 
+/// A board's name as a menu entry draws it: its emoji, if any, as its own atom
+/// before its title, so naming the board joins no string each frame.
+pub(super) fn board_name_atoms<'a>(emoji: Option<&'a str>, title: &'a str) -> egui::Atoms<'a> {
+    let mut atoms = egui::Atoms::new(title);
+    if let Some(emoji) = emoji {
+        atoms.push_left(emoji);
+    }
+    atoms
+}
+
 /// A small rounded `done/total` pill — the shared visual behind the card
 /// footer's `grid::subissue_progress_pill` and a collapsed graph node's subtree
 /// progress. Returns the frame response so the caller can attach its own hover

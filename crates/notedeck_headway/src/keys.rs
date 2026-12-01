@@ -1008,11 +1008,13 @@ mod tests {
                         owner: [0; 32],
                         id: "headway".to_owned(),
                         title: "Headway".to_owned(),
+                        emoji: None,
                     },
                     BoardSummary {
                         owner: [0; 32],
                         id: "side".to_owned(),
                         title: "Side".to_owned(),
+                        emoji: None,
                     },
                 ],
                 switched: None,
@@ -1551,6 +1553,7 @@ mod tests {
             owner: [0; 32],
             id: "third".to_owned(),
             title: "Third".to_owned(),
+            emoji: None,
         });
         harness.run();
 

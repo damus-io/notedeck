@@ -28,6 +28,9 @@ pub struct BoardEvent {
     /// revision without the tag restores it — see
     /// [`build_board_def`](super::build_board_def).
     pub deleted: bool,
+    /// The emoji shown beside the board's name (an `["emoji", "🚀"]` tag),
+    /// `None` when the board has none. See [`BoardDef::emoji`](super::BoardDef::emoji).
+    pub emoji: Option<String>,
     pub created_at: u64,
 }
 
@@ -410,11 +413,13 @@ fn parse_board(note: &Note) -> Option<BoardEvent> {
     let mut description = String::new();
     let mut columns = Vec::new();
     let mut deleted = false;
+    let mut emoji = None;
 
     for tag in note.tags() {
         match tag.get_str(0) {
             Some("d") => id = tag.get_str(1).map(|s| s.to_owned()),
             Some("deleted") => deleted = true,
+            Some("emoji") => emoji = tag.get_str(1).filter(|e| !e.is_empty()).map(str::to_owned),
             Some("title") => {
                 if let Some(t) = tag.get_str(1) {
                     title = t.to_owned();
@@ -443,6 +448,7 @@ fn parse_board(note: &Note) -> Option<BoardEvent> {
         description,
         columns,
         deleted,
+        emoji,
         created_at: note.created_at(),
     })
 }
@@ -856,8 +862,8 @@ pub(crate) mod tests {
     use nostrdb::NoteBuilder;
 
     use crate::event::build::{
-        build_blockers, build_board, build_board_def, build_comment, build_cover_note, build_issue,
-        build_labels, build_placement, build_related, build_relation, build_review,
+        BoardDef, build_blockers, build_board, build_board_def, build_comment, build_cover_note,
+        build_issue, build_labels, build_placement, build_related, build_relation, build_review,
         build_review_comment, build_review_source, build_sequence, build_subject_edit, build_view,
         build_view_tombstone,
     };
@@ -1095,7 +1101,14 @@ pub(crate) mod tests {
     fn deleted_board_roundtrips() {
         let kp = FullKeypair::generate();
         let cols = vec![ColumnDef::new("todo", "Todo")];
-        let ev = roundtrip(build_board_def("b1", "My Board", "", &cols, true), &kp);
+        let def = BoardDef {
+            title: "My Board",
+            description: "",
+            columns: &cols,
+            deleted: true,
+            emoji: None,
+        };
+        let ev = roundtrip(build_board_def("b1", def), &kp);
 
         let HeadwayEvent::Board(b) = ev else {
             panic!("expected board");
@@ -1103,6 +1116,29 @@ pub(crate) mod tests {
         assert!(b.deleted);
         assert_eq!(b.title, "My Board");
         assert_eq!(b.columns, cols);
+        assert_eq!(b.emoji, None);
+    }
+
+    /// A board's emoji rides in its own `["emoji", …]` tag and reads back as
+    /// written, a multi-codepoint glyph (a ZWJ sequence) included.
+    #[test]
+    fn board_emoji_roundtrips() {
+        let kp = FullKeypair::generate();
+        let cols = vec![ColumnDef::new("todo", "Todo")];
+        for emoji in ["🚀", "🧑‍💻", "🇨🇦"] {
+            let def = BoardDef {
+                title: "My Board",
+                description: "",
+                columns: &cols,
+                deleted: false,
+                emoji: Some(emoji),
+            };
+            let HeadwayEvent::Board(b) = roundtrip(build_board_def("b1", def), &kp) else {
+                panic!("expected board");
+            };
+            assert_eq!(b.emoji.as_deref(), Some(emoji));
+            assert_eq!(b.title, "My Board");
+        }
     }
 
     #[test]

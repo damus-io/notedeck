@@ -528,7 +528,7 @@ fn list_line(row: &ListRow, widths: RowWidths, marks: RowMarks, color: bool) -> 
         dim(&format!("updated {}", rel_time(card.updated_at)));
     }
     if shows(DisplayProp::Board) {
-        dim(&format!("on {}", row.board.title));
+        dim(&format!("on {}", row.board.name()));
     }
     line.push('\n');
     line
@@ -592,6 +592,7 @@ mod tests {
             }],
             archived: Vec::new(),
             deleted: false,
+            emoji: None,
         }
     }
 

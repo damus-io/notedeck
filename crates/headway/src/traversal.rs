@@ -351,6 +351,7 @@ mod tests {
             ],
             archived: Vec::<ArchivedCard>::new(),
             deleted: false,
+            emoji: None,
         }
     }
 

@@ -1032,7 +1032,7 @@ fn row_groups(row: &ListRow, by: GroupBy) -> Vec<ListGroup> {
                 author: row.board.author,
                 id: row.board.id.clone(),
             },
-            row.board.title.clone(),
+            row.board.name().into_owned(),
         ),
         GroupBy::Parent => match card.parent {
             Some(parent) => {
@@ -1680,6 +1680,7 @@ mod tests {
             ],
             archived: vec![],
             deleted: false,
+            emoji: None,
         }
     }
 

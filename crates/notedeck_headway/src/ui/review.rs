@@ -2824,6 +2824,7 @@ mod tests {
             columns,
             archived: vec![],
             deleted: false,
+            emoji: None,
         }
     }
 

@@ -95,7 +95,7 @@ pub fn board_inline_ui(ui: &mut egui::Ui, theme: &ColorTheme, view: &BoardView) 
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    egui::RichText::new(&view.title)
+                    egui::RichText::new(view.name())
                         .strong()
                         .color(theme.text_primary),
                 );

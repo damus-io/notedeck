@@ -64,7 +64,7 @@ use detail::card_detail_pane_ui;
 use filter::{filter_archived_jump, filter_ref_jump};
 use graph::{GraphMode, graph_view_ui};
 use grid::{add_column_ui, column_ui, start_move_anims};
-use header::{board_switcher, filtered_badge, sync_indicator, view_options_menu};
+use header::{SwitcherEdits, board_switcher, filtered_badge, sync_indicator, view_options_menu};
 use review::{NOTICE_SECS, ReviewQueue, ReviewSection, ReviewUi, review_pane_ui, review_queue_ui};
 use widgets::KeyedText;
 pub(crate) use widgets::{board_nostr_uri, issue_nostr_uri};
@@ -1058,6 +1058,8 @@ enum InlineEdit {
     NewBoard,
     /// Confirming the active board's deletion in the switcher.
     DeleteBoard,
+    /// Setting (or clearing) the active board's emoji in the switcher.
+    BoardEmoji,
 }
 
 /// Something the board UI asks of the app, which only the app can do: it
@@ -1340,12 +1342,16 @@ fn board_pane_ui(
             // account's other boards, plus a "+ New board" composer and — on a
             // board this account owns, when it has another to land on — a
             // "Delete board…" entry.
-            let deletable = app_ctx.accounts.selected_filled().is_some()
-                && &view.author == app_ctx.accounts.selected_account_pubkey().bytes()
-                && boards
-                    .iter()
-                    .any(|b| b.id != view.id || b.owner != view.author);
-            board_switcher(ui, theme, view, boards, deletable, state);
+            let owned = app_ctx.accounts.selected_filled().is_some()
+                && &view.author == app_ctx.accounts.selected_account_pubkey().bytes();
+            let edits = SwitcherEdits {
+                owned,
+                deletable: owned
+                    && boards
+                        .iter()
+                        .any(|b| b.id != view.id || b.owner != view.author),
+            };
+            board_switcher(ui, theme, view, boards, edits, state);
             ui.add_space(SPACING_SM);
 
             // Board header: how many cards it holds, or — when narrowed — how many
@@ -1500,7 +1506,7 @@ pub fn unfolded_board_ui(
     egui::Frame::new()
         .inner_margin(egui::Margin::same(SPACING_LG as i8))
         .show(ui, |ui| {
-            board_switcher(ui, theme, view, boards, false, state);
+            board_switcher(ui, theme, view, boards, SwitcherEdits::default(), state);
             ui.add_space(SPACING_SM);
             ui.label(egui::RichText::new(message).color(theme.text_muted));
         });

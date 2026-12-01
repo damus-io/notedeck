@@ -393,6 +393,7 @@ mod tests {
                 .map(|card| ArchivedCard { card, from: None })
                 .collect(),
             deleted: false,
+            emoji: None,
         }
     }
 

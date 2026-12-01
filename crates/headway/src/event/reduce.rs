@@ -1229,6 +1229,7 @@ impl BoardReducer {
                 columns,
                 archived,
                 deleted: board.deleted,
+                emoji: board.emoji.clone(),
             });
         }
 

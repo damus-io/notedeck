@@ -10,8 +10,8 @@ use notedeck::tokens::{
 
 use super::filter::ViewFilter;
 use super::widgets::{
-    StatusIcon, board_nostr_uri, count_badge, due_chip_ui, issue_nostr_uri, label_chip,
-    priority_icon_ui, priority_label, progress_pill, status_icon_ui,
+    StatusIcon, board_name_atoms, board_nostr_uri, count_badge, due_chip_ui, issue_nostr_uri,
+    label_chip, priority_icon_ui, priority_label, progress_pill, status_icon_ui,
 };
 use super::{BoardEffect, BoardUiState, CardBoardMove, CardBoardOp, CardPos, InlineEdit};
 use crate::BoardSummary;
@@ -421,7 +421,8 @@ fn card_board_submenu(
 ) {
     ui.menu_button(label, |ui| {
         for board in boards.iter().filter(|b| b.id != source_board) {
-            if ui.button(&board.title).clicked() {
+            let name = board_name_atoms(board.emoji.as_deref(), &board.title);
+            if ui.button(name).clicked() {
                 state.raise(BoardEffect::CardMove(CardBoardMove {
                     card,
                     to_board: board.id.clone(),

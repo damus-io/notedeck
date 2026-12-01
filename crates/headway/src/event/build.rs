@@ -32,7 +32,38 @@ pub fn build_board<'a>(
     description: &str,
     columns: &[ColumnDef],
 ) -> NoteBuilder<'a> {
-    build_board_def(board_id, title, description, columns, false)
+    build_board_def(
+        board_id,
+        BoardDef {
+            title,
+            description,
+            columns,
+            deleted: false,
+            emoji: None,
+        },
+    )
+}
+
+/// A board definition as [`build_board_def`] writes it: everything a kind-30619
+/// board event carries but its slug. Every republish of a board passes the
+/// fields it isn't changing through from the current view, so an edit to one
+/// (a rename, a column move) never drops another (the emoji, the tombstone).
+#[derive(Clone, Copy, Debug)]
+pub struct BoardDef<'a> {
+    /// The board's display title (`["title", …]`).
+    pub title: &'a str,
+    /// The board's description (`["description", …]`), left out when empty.
+    pub description: &'a str,
+    /// The board's ordered columns (`["col", id, name, "terminal"?]`).
+    pub columns: &'a [ColumnDef],
+    /// The tombstone flag (a bare `["deleted"]`). An edit that isn't a delete
+    /// or restore passes the view's own flag through, so it never revives (or
+    /// deletes) the board.
+    pub deleted: bool,
+    /// The emoji shown beside the board's name (`["emoji", "🚀"]`), `None` for
+    /// none. A plain glyph, unlike NIP-30's three-element custom-emoji tag, so
+    /// a NIP-30 reader finds no image URL and leaves it alone.
+    pub emoji: Option<&'a str>,
 }
 
 /// Build a board event (kind 30619), tombstoned when `deleted`.
@@ -43,30 +74,31 @@ pub fn build_board<'a>(
 /// while its cards, columns and title stay intact, and republishing without the
 /// tag restores it. Every republish of a board definition passes the board's
 /// current flag through, so an edit to a deleted board never revives it.
-pub fn build_board_def<'a>(
-    board_id: &str,
-    title: &str,
-    description: &str,
-    columns: &[ColumnDef],
-    deleted: bool,
-) -> NoteBuilder<'a> {
+pub fn build_board_def<'a>(board_id: &str, def: BoardDef) -> NoteBuilder<'a> {
     let mut b = base(KIND_BOARD, "")
         .start_tag()
         .tag_str("d")
         .tag_str(board_id)
         .start_tag()
         .tag_str("title")
-        .tag_str(title);
+        .tag_str(def.title);
 
-    if deleted {
+    if def.deleted {
         b = b.start_tag().tag_str("deleted");
     }
 
-    if !description.is_empty() {
-        b = b.start_tag().tag_str("description").tag_str(description);
+    if !def.description.is_empty() {
+        b = b
+            .start_tag()
+            .tag_str("description")
+            .tag_str(def.description);
     }
 
-    for col in columns {
+    if let Some(emoji) = def.emoji {
+        b = b.start_tag().tag_str("emoji").tag_str(emoji);
+    }
+
+    for col in def.columns {
         b = b
             .start_tag()
             .tag_str("col")

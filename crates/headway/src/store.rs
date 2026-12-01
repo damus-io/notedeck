@@ -15,10 +15,10 @@ use nostrdb::{IngestMetadata, Ndb, NoteBuilder, Transaction};
 use nostrdb_net::{NoteId, Pubkey, private_note};
 
 use crate::event::{
-    self, Attachment, BoardView, COL_DELETED, CardView, ColumnDef, Container, Date, Field,
-    Priority, ReviewFields, ReviewSource, board_address, build_archive_placement, build_blockers,
-    build_board, build_board_def, build_comment, build_cover_note, build_field, build_issue,
-    build_labels, build_placement, build_related, build_relation, build_review,
+    self, Attachment, BoardDef, BoardView, COL_DELETED, CardView, ColumnDef, Container, Date,
+    Field, Priority, ReviewFields, ReviewSource, board_address, build_archive_placement,
+    build_blockers, build_board, build_board_def, build_comment, build_cover_note, build_field,
+    build_issue, build_labels, build_placement, build_related, build_relation, build_review,
     build_review_comment, build_review_source, build_sequence, build_subject_edit, rank_between,
 };
 use crate::teams;
@@ -168,6 +168,11 @@ pub enum BoardAction {
     /// Rename the board itself: republish its definition with a new display
     /// `title`, preserving the slug, columns, and description.
     RenameBoard { title: String },
+    /// Set the board's emoji, shown beside its name wherever it is named, or
+    /// clear it with `None`: republish its definition with the new `["emoji",
+    /// …]` tag, everything else carried over. A no-op when it already has that
+    /// emoji, so a repeat writes nothing.
+    SetBoardEmoji { emoji: Option<String> },
     /// Delete the board: republish its definition as a tombstone (see
     /// [`event::build_board_def`]). Reversible — the cards, columns and title
     /// are untouched, and [`Self::RestoreBoard`] brings it back. A no-op on a
@@ -1661,10 +1666,21 @@ fn apply_edit(
         BoardAction::RenameBoard { title } => {
             // Same addressable-event republish as `republish_board`, but swapping
             // the title instead of the columns.
+            let columns = column_defs(view);
             let def = BoardDef {
                 title: &title,
-                columns: &column_defs(view),
-                deleted: view.deleted,
+                ..current_def(view, &columns)
+            };
+            republish_board_def(ndb, board_id, view, signer, def, publisher);
+        }
+        BoardAction::SetBoardEmoji { emoji } => {
+            if view.emoji == emoji {
+                return None;
+            }
+            let columns = column_defs(view);
+            let def = BoardDef {
+                emoji: emoji.as_deref(),
+                ..current_def(view, &columns)
             };
             republish_board_def(ndb, board_id, view, signer, def, publisher);
         }
@@ -1892,12 +1908,14 @@ fn republish_board(
     columns: &[ColumnDef],
     publisher: &mut dyn Publisher,
 ) {
-    let def = BoardDef {
-        title: &view.title,
-        columns,
-        deleted: view.deleted,
-    };
-    republish_board_def(ndb, board_id, view, signer, def, publisher);
+    republish_board_def(
+        ndb,
+        board_id,
+        view,
+        signer,
+        current_def(view, columns),
+        publisher,
+    );
 }
 
 /// Delete (`deleted`) or restore the board by republishing its definition with
@@ -1914,22 +1932,25 @@ fn set_board_deleted(
     if view.deleted == deleted {
         return;
     }
+    let columns = column_defs(view);
     let def = BoardDef {
-        title: &view.title,
-        columns: &column_defs(view),
         deleted,
+        ..current_def(view, &columns)
     };
     republish_board_def(ndb, board_id, view, signer, def, publisher);
 }
 
-/// The parts of a board definition a republish may change: everything but the
-/// slug and description, which every board-level edit carries over from the view.
-struct BoardDef<'a> {
-    title: &'a str,
-    columns: &'a [ColumnDef],
-    /// The tombstone flag. An edit that isn't a delete or restore passes the
-    /// view's own flag through, so it never revives (or deletes) the board.
-    deleted: bool,
+/// `view`'s definition as it stands, over `columns`: what a board-level edit
+/// starts from, overriding only the field it changes, so every other field
+/// (the title, the emoji, the tombstone) carries over untouched.
+fn current_def<'a>(view: &'a BoardView, columns: &'a [ColumnDef]) -> BoardDef<'a> {
+    BoardDef {
+        title: &view.title,
+        description: &view.description,
+        columns,
+        deleted: view.deleted,
+        emoji: view.emoji.as_deref(),
+    }
 }
 
 /// Republish `board_id`'s definition as `def`, stamped strictly after the
@@ -1944,13 +1965,7 @@ fn republish_board_def(
     publisher: &mut dyn Publisher,
 ) {
     let created_at = now_secs().max(view.created_at + 1);
-    let note = build_board_def(
-        board_id,
-        def.title,
-        &view.description,
-        def.columns,
-        def.deleted,
-    );
+    let note = build_board_def(board_id, def);
     ingest_signed(ndb, note.created_at(created_at), signer, publisher);
 }
 
@@ -3725,6 +3740,63 @@ mod tests {
         // Columns and cards ride along the republished definition unchanged.
         assert_eq!(col_titles(&view), cols_before);
         assert_eq!(view.columns.iter().map(|c| c.cards.len()).sum::<usize>(), 7);
+    }
+
+    /// A board's emoji is set, rides along every other board-level edit (a
+    /// rename, a column added) instead of being dropped by the republish, and
+    /// clears with `None`. Setting the emoji it already has writes nothing.
+    #[tokio::test]
+    async fn board_emoji_sets_survives_edits_and_clears() {
+        let t = TestNdb::new();
+        seed_demo(&t).await;
+        let view = t.wait(|v| crate::render::card_count(v) == 7).await;
+        assert_eq!(view.emoji, None);
+
+        t.apply(
+            &view,
+            BoardAction::SetBoardEmoji {
+                emoji: Some("🚀".to_owned()),
+            },
+        );
+        let view = t.wait(|v| v.emoji.is_some()).await;
+        assert_eq!(view.emoji.as_deref(), Some("🚀"));
+
+        let mut count = CountPublish::default();
+        super::apply(
+            &t.ndb,
+            BOARD_ID,
+            &view,
+            &t.kp.pubkey,
+            &Signer::new(&t.secret(), None),
+            BoardAction::SetBoardEmoji {
+                emoji: Some("🚀".to_owned()),
+            },
+            &mut count,
+        );
+        assert_eq!(count.0, 0, "setting the same emoji is a no-op");
+
+        t.apply(
+            &view,
+            BoardAction::RenameBoard {
+                title: "Rocket".to_owned(),
+            },
+        );
+        let view = t.wait(|v| v.title == "Rocket").await;
+        assert_eq!(view.emoji.as_deref(), Some("🚀"), "a rename keeps it");
+        let columns = view.columns.len();
+        t.apply(
+            &view,
+            BoardAction::AddColumn {
+                name: "Later".to_owned(),
+            },
+        );
+        let view = t.wait(|v| v.columns.len() == columns + 1).await;
+        assert_eq!(view.emoji.as_deref(), Some("🚀"), "a column edit keeps it");
+
+        t.apply(&view, BoardAction::SetBoardEmoji { emoji: None });
+        let view = t.wait(|v| v.emoji.is_none()).await;
+        assert_eq!(view.title, "Rocket");
+        assert_eq!(crate::render::card_count(&view), 7);
     }
 
     /// Deleting a board tombstones its definition without touching anything

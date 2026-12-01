@@ -172,11 +172,13 @@ mod tests {
                 owner: [1u8; 32],
                 id: "headway".into(),
                 title: "Headway".into(),
+                emoji: None,
             },
             BoardSummary {
                 owner: [2u8; 32],
                 id: "notebook".into(),
                 title: "Notebook".into(),
+                emoji: None,
             },
         ];
         // A known foreign board's reference is found, slug in canonical casing.

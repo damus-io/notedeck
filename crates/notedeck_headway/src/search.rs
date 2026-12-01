@@ -114,7 +114,7 @@ fn hit(boards: &[BoardRef], r: Ranked) -> Option<SearchHit> {
             let board = &boards[at];
             let uri = board_nostr_uri(&board.author, &board.id)?;
             Some(
-                SearchHit::new(board.title.clone(), OpenUri::new(uri), r.score)
+                SearchHit::new(board.name().into_owned(), OpenUri::new(uri), r.score)
                     .kind(KIND_BOARD)
                     .subtitled(board.id.clone()),
             )
@@ -126,7 +126,7 @@ fn hit(boards: &[BoardRef], r: Ranked) -> Option<SearchHit> {
                 SearchHit::new(row.card.title.clone(), OpenUri::new(uri), r.score)
                     .kind(KIND_CARD)
                     .previewed(HitPreview::Note(row.card.id))
-                    .subtitled(format!("{} · {}", row.board.title, row.place_name())),
+                    .subtitled(format!("{} · {}", row.board.name(), row.place_name())),
             )
         }
     }

@@ -115,6 +115,8 @@ struct BoardSummary<'a> {
     /// The board's slug, as other tools address it.
     id: &'a str,
     title: &'a str,
+    /// The emoji shown beside the board's name, `null` when it has none.
+    emoji: Option<&'a str>,
     /// Live (non-archived) cards across all columns.
     card_count: usize,
     /// The owner's hex key, on a board shared with the account.
@@ -130,6 +132,7 @@ impl<'a> BoardSummary<'a> {
         Self {
             id: &view.id,
             title: &view.title,
+            emoji: view.emoji.as_deref(),
             card_count: render::card_count(view),
             owner: None,
             deleted: view.deleted,
@@ -162,7 +165,7 @@ impl AppTool for ListBoards {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "headway_list_boards",
-            "List the headway boards the current account can see: its own, then the ones shared with it (each with its `owner`), then its deleted ones (`deleted: true`, restorable with `headway_restore_board`). Each has its id (slug), title and live card count.",
+            "List the headway boards the current account can see: its own, then the ones shared with it (each with its `owner`), then its deleted ones (`deleted: true`, restorable with `headway_restore_board`). Each has its id (slug), title, emoji (`null` when unset) and live card count.",
             vec![
                 ToolArg::new(
                     "id",

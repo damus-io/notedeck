@@ -62,6 +62,26 @@ pub fn parse_estimate(s: &str) -> Result<Option<u32>, String> {
     })
 }
 
+/// The longest board emoji, in bytes. Room for the longest emoji ZWJ sequences
+/// (a family or a flag with a modifier is ~25 bytes), but not for a phrase.
+pub const MAX_EMOJI_BYTES: usize = 32;
+
+/// A board emoji as `emoji` takes it: one emoji (any glyph with no whitespace,
+/// at most [`MAX_EMOJI_BYTES`]), or `none` (or nothing) to clear it.
+pub fn parse_emoji(s: &str) -> Result<Option<String>, String> {
+    parse_clearable(s, |s| {
+        if s.chars().any(char::is_whitespace) {
+            return Err(format!("invalid emoji '{s}' (want one emoji, no spaces)"));
+        }
+        if s.len() > MAX_EMOJI_BYTES {
+            return Err(format!(
+                "invalid emoji '{s}' (want one emoji, at most {MAX_EMOJI_BYTES} bytes)"
+            ));
+        }
+        Ok(s.to_owned())
+    })
+}
+
 /// A "set or clear" value: `none` or an empty string clears the field
 /// (`Ok(None)`); anything else goes through `parse`.
 fn parse_clearable<T>(
@@ -355,5 +375,22 @@ mod tests {
         assert_eq!(parse_estimate("NONE").unwrap(), None);
         assert_eq!(parse_estimate("3").unwrap(), Some(3));
         assert!(parse_estimate("three").is_err());
+    }
+
+    /// A board emoji is one glyph, ZWJ sequences and flags included; `none`
+    /// clears it, and a phrase or something with spaces is refused.
+    #[test]
+    fn emoji_is_one_glyph_or_none() {
+        assert_eq!(parse_emoji("none").unwrap(), None);
+        assert_eq!(parse_emoji("").unwrap(), None);
+        for ok in ["🚀", " 📦 ", "🧑‍💻", "🇨🇦", "👨‍👩‍👧‍👦"] {
+            assert_eq!(
+                parse_emoji(ok).unwrap().as_deref(),
+                Some(ok.trim()),
+                "{ok:?}"
+            );
+        }
+        assert!(parse_emoji("🚀 📦").is_err());
+        assert!(parse_emoji(&"🚀".repeat(9)).is_err());
     }
 }

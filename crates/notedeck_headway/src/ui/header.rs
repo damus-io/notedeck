@@ -4,9 +4,11 @@
 use notedeck::ColorTheme;
 use notedeck::tokens::{RADIUS_PILL, SPACING_SM, SPACING_XS, STROKE_THIN};
 
+use super::widgets::board_name_atoms;
 use super::{BoardEffect, BoardNav, BoardUiState, InlineEdit, ListScope};
 use crate::BoardSummary;
 use crate::event::{self, BoardView};
+use crate::store::BoardAction;
 
 /// Whether the board is reaching a private relay for cross-device sync, shown as
 /// a small status dot in the board header. Derived each frame in
@@ -191,20 +193,26 @@ pub(super) fn view_options_menu(
     state.grid_menu_open |= menu.inner.is_some();
 }
 
-/// The board switcher in the header: the active board's title as a dropdown that
-/// lists the account's boards (current one marked), with a "+ New board" entry
-/// that opens an inline name composer and, when `deletable`, a "Delete board…"
-/// entry that asks for confirmation inline. Requests are raised in
-/// [`BoardUiState::nav`] for the app to act on; this function never mutates the
-/// board itself.
+/// The board switcher in the header: the active board's emoji and title as a
+/// dropdown that lists the account's boards (current one marked), with a "+ New
+/// board" entry that opens an inline name composer and, per `edits`, a "Set
+/// emoji…" entry that opens an inline emoji field and a "Delete board…" entry
+/// that asks for confirmation inline. Navigation is raised in
+/// [`BoardUiState::nav`] for the app to act on, and an emoji edit is left as the
+/// frame's board edit; this function never mutates the board itself.
 pub(super) fn board_switcher(
     ui: &mut egui::Ui,
     theme: &ColorTheme,
     view: &BoardView,
     boards: &[BoardSummary],
-    deletable: bool,
+    edits: SwitcherEdits,
     state: &mut BoardUiState,
 ) {
+    // Setting the emoji takes over the switcher with a one-glyph field.
+    if state.edit == InlineEdit::BoardEmoji {
+        board_emoji_field(ui, state);
+        return;
+    }
     // Confirming a delete takes over the switcher the same way, so the choice is
     // made with the board's name in view rather than from a menu item alone.
     if state.edit == InlineEdit::DeleteBoard {
@@ -242,7 +250,7 @@ pub(super) fn board_switcher(
         return;
     }
 
-    let label = egui::RichText::new(format!("{}  ▾", view.title))
+    let label = egui::RichText::new(format!("{}  ▾", view.name()))
         .size(18.0)
         .strong()
         .color(theme.text_primary);
@@ -251,7 +259,8 @@ pub(super) fn board_switcher(
             // Match the active board by coordinate (owner + slug), so a joined
             // board that shares a slug with the open one isn't marked current.
             let current = board.id == view.id && board.owner == view.author;
-            if ui.selectable_label(current, &board.title).clicked() {
+            let name = board_name_atoms(board.emoji.as_deref(), &board.title);
+            if ui.selectable_label(current, name).clicked() {
                 if !current {
                     state.raise(BoardEffect::Nav(BoardNav::Switch(event::BoardCoord::new(
                         board.owner,
@@ -271,7 +280,21 @@ pub(super) fn board_switcher(
             state.focus_edit = true;
             ui.close();
         }
-        if deletable
+        if edits.owned
+            && ui
+                .add(egui::Button::new("Set emoji…").frame(false))
+                .on_hover_text("The emoji shown beside this board's name wherever it is named")
+                .clicked()
+        {
+            state.edit = InlineEdit::BoardEmoji;
+            state.edit_text.clear();
+            state
+                .edit_text
+                .push_str(view.emoji.as_deref().unwrap_or(""));
+            state.focus_edit = true;
+            ui.close();
+        }
+        if edits.deletable
             && ui
                 .add(
                     egui::Button::new(
@@ -287,6 +310,55 @@ pub(super) fn board_switcher(
     });
     // Open this frame: hold the board keys off it (see `grid_menu_open`).
     state.grid_menu_open |= menu.inner.is_some();
+}
+
+/// What the board switcher offers on the open board beyond switching to
+/// another and making a new one. All off for a board that hasn't folded, whose
+/// placeholder view must never be edited.
+#[derive(Clone, Copy, Default)]
+pub(super) struct SwitcherEdits {
+    /// The account owns the board, so an edit to its definition (its emoji)
+    /// is one the board's fold takes; a member's would be ignored.
+    pub(super) owned: bool,
+    /// The board may be deleted: owned, with another board to land on.
+    pub(super) deletable: bool,
+}
+
+/// The switcher's inline emoji field, opened by "Set emoji…" over the board's
+/// current emoji: Enter (or "Set") raises a [`BoardAction::SetBoardEmoji`] for
+/// what was typed, an empty field clearing it; Esc or "Cancel" backs out. Text
+/// that isn't one emoji keeps the field open, as `nd headway emoji` refuses it.
+fn board_emoji_field(ui: &mut egui::Ui, state: &mut BoardUiState) {
+    ui.horizontal(|ui| {
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut state.edit_text)
+                .desired_width(80.0)
+                .hint_text("Emoji"),
+        );
+        if state.focus_edit {
+            resp.request_focus();
+            state.focus_edit = false;
+        }
+        let submit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let set = ui.button("Set").clicked();
+        let cancel = ui.button("Cancel").clicked();
+        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if escape || cancel {
+            state.edit_text.clear();
+            state.edit = InlineEdit::None;
+            return;
+        }
+        if !(submit || set) {
+            return;
+        }
+        let Ok(emoji) = headway::edit::parse_emoji(&state.edit_text) else {
+            state.focus_edit = true;
+            return;
+        };
+        state.edit_text.clear();
+        state.edit = InlineEdit::None;
+        state.follow_up = Some(BoardAction::SetBoardEmoji { emoji });
+    });
 }
 
 /// The switcher's inline delete confirmation: names the board, says what a

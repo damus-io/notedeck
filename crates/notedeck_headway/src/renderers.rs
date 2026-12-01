@@ -122,8 +122,8 @@ impl notedeck::KindRenderer for HeadwayIssueRenderer {
     /// The card's parent card, as a `headway:<board>/<word-id>` ref on the
     /// board the card was found on, how many of its live subissues are done,
     /// and that board as its group: keyed by the board's id, labelled with its
-    /// title (its id while it has none). `None` when the card is on no folded
-    /// board.
+    /// title (its id while it has none), and carrying its emoji. `None` when
+    /// the card is on no folded board.
     fn outline(&self, ndb: &Ndb, txn: &Transaction, note: &Note) -> Option<notedeck::Outline> {
         let Some(event::HeadwayEvent::Issue(issue)) = event::parse(note) else {
             return None;
@@ -148,6 +148,7 @@ impl notedeck::KindRenderer for HeadwayIssueRenderer {
         let group = Some(notedeck::OutlineGroup {
             key: board.id.clone(),
             label: label.clone(),
+            emoji: board.emoji.clone(),
         });
         Some(notedeck::Outline {
             parent,
@@ -778,8 +779,71 @@ mod tests {
             Some(notedeck::OutlineGroup {
                 key: "team".to_owned(),
                 label: "Shared".to_owned(),
+                emoji: None,
             })
         );
+    }
+
+    /// The board's emoji rides along its outline group, so Dave's header over
+    /// the board's sessions shows it without knowing it is a board. Only the
+    /// owner's definition sets it: a member's republish, even a later one, is
+    /// not the board's (the same rule a rename follows).
+    #[tokio::test]
+    async fn a_cards_outline_group_carries_its_boards_emoji() {
+        let t = TestSync::new();
+        let owner = nostrdb_net::FullKeypair::generate();
+        let board = SharedBoard::new(&t, owner, "team").await;
+        let member = nostrdb_net::FullKeypair::generate();
+        let card = board.add_card(&t, &board.owner, "Owner's card").await;
+
+        let set_emoji = |who: &nostrdb_net::FullKeypair, emoji: &str| {
+            let view = board.view(&t).expect("board folded");
+            store::apply(
+                &t.ndb,
+                board.slug,
+                &view,
+                &who.pubkey,
+                &store::Signer::new(&who.secret_key.secret_bytes(), Some(&board.channel)),
+                store::BoardAction::SetBoardEmoji {
+                    emoji: Some(emoji.to_owned()),
+                },
+                &mut store::NoPublish,
+            );
+        };
+
+        let mut stream = crate::cache::tests::ingest_stream(&t.ndb, &board.owner.pubkey);
+        set_emoji(&board.owner, "🚀");
+        while !board.view(&t).is_some_and(|v| v.emoji.is_some()) {
+            notedeck_testing::await_batch(&mut stream).await;
+        }
+        let mut stream = crate::cache::tests::ingest_stream(&t.ndb, &member.pubkey);
+        set_emoji(&member, "🐛");
+        notedeck_testing::await_batch(&mut stream).await;
+        let view = board.view(&t).expect("board folded");
+        assert_eq!(
+            view.emoji.as_deref(),
+            Some("🚀"),
+            "a member's emoji stays out"
+        );
+
+        let card_ref = headway::wordid::card_ref(board.slug, card.bytes());
+        let registries = board.registries();
+        let txn = Transaction::new(&t.ndb).unwrap();
+        let ctx = notedeck::ReferenceResolveCtx {
+            ndb: &t.ndb,
+            txn: &txn,
+            selected_account: Some(t.kp.pubkey),
+        };
+        let outline = registries
+            .lookup_reference(&card_ref, &ctx, |note| {
+                registries.kind_renderers.outline(&t.ndb, &txn, note, None)
+            })
+            .value
+            .flatten()
+            .expect("a card on a folded board has an outline");
+        let group = outline.group.expect("grouped under its board");
+        assert_eq!(group.label, "Shared");
+        assert_eq!(group.emoji.as_deref(), Some("🚀"));
     }
 
     /// A ref to a card a member added to our own sealed board resolves: the

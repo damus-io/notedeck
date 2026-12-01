@@ -288,7 +288,10 @@ fn board_row_ui(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&board.title).color(theme.text_primary));
+                ui.label(
+                    egui::RichText::new(event::board_name(board.emoji.as_deref(), &board.title))
+                        .color(theme.text_primary),
+                );
                 ui.label(egui::RichText::new(&board.id).color(theme.text_muted));
                 if current {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -310,6 +313,7 @@ mod tests {
             owner: [owner; 32],
             id: id.to_owned(),
             title: title.to_owned(),
+            emoji: None,
         }
     }
 

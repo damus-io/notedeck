@@ -507,6 +507,7 @@ mod tests {
             }],
             archived: vec![],
             deleted: false,
+            emoji: None,
         }
     }
 

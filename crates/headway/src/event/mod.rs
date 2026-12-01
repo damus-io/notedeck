@@ -53,7 +53,7 @@ mod view;
 pub(crate) use attachment::tests::sample as sample_attachment;
 pub use attachment::{ATTACHMENT_ALGORITHM, Attachment, AttachmentNonce, Dims, note_attachments};
 pub use build::{
-    build_archive_placement, build_blockers, build_board, build_board_def, build_comment,
+    BoardDef, build_archive_placement, build_blockers, build_board, build_board_def, build_comment,
     build_cover_note, build_field, build_issue, build_labels, build_placement, build_related,
     build_relation, build_review, build_review_comment, build_review_source, build_sequence,
     build_subject_edit, build_view, build_view_tombstone,
@@ -94,5 +94,6 @@ pub use resolve::{
 pub use shared::{Applied, SharedFold};
 pub use view::{
     ActivityKind, ActivityView, ArchivedCard, BoardView, CardView, ColumnView, CommentView,
-    EdgeRef, ReviewCommentView, ReviewSourceView, ReviewView, SubissueView, subissues_all_done,
+    EdgeRef, ReviewCommentView, ReviewSourceView, ReviewView, SubissueView, board_name,
+    subissues_all_done,
 };

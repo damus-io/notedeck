@@ -65,6 +65,7 @@ pub fn tools() -> Vec<RegisteredTool> {
         RegisteredTool::new(RestoreCard),
         RegisteredTool::new(DeleteCard),
         RegisteredTool::new(RenameBoard),
+        RegisteredTool::new(SetBoardEmoji),
         RegisteredTool::new(board::SeedBoard),
         RegisteredTool::new(board::TombstoneTool(board::Tombstone::Delete)),
         RegisteredTool::new(board::TombstoneTool(board::Tombstone::Restore)),
@@ -2556,6 +2557,55 @@ impl AppTool for RenameBoard {
     }
 }
 
+/// `headway_set_board_emoji`: set or clear the emoji shown beside a board's
+/// name — `nd headway emoji`.
+struct SetBoardEmoji;
+
+/// Arguments for [`SetBoardEmoji`].
+#[derive(Deserialize)]
+struct SetBoardEmojiArgs {
+    /// One emoji, or `none` to clear it.
+    emoji: String,
+    #[serde(flatten)]
+    route: Route,
+}
+
+impl AppTool for SetBoardEmoji {
+    type Args = SetBoardEmojiArgs;
+    type Output = EditAck;
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::new(
+            "headway_set_board_emoji",
+            "Set the emoji shown beside a headway board's name wherever the board is named (the switcher, the header, `nd headway board`, Dave's grouped sidebar), so boards tell apart at a glance. `none` clears it. Republishes the board definition.",
+            vec![
+                ToolArg::new(
+                    "emoji",
+                    ToolArgType::String,
+                    "One emoji (e.g. 🚀), or `none` to clear it.",
+                )
+                .required(true)
+                .positional(),
+                board_arg(),
+                default_board_arg(),
+            ],
+        )
+        .titled("Set board emoji")
+        .command(&["headway", "emoji"])
+        .filed_under(crate::TOOL_CATEGORY)
+    }
+
+    fn call(&self, cx: &mut ToolContext, args: Self::Args) -> Result<Self::Output, String> {
+        let board = args.route.board([])?;
+        let emoji = edit::parse_emoji(&args.emoji)?;
+        mutate(cx, &board, |_view| Ok(BoardAction::SetBoardEmoji { emoji }))
+    }
+
+    fn render(&self, out: &Self::Output) -> Option<String> {
+        Some(out.render())
+    }
+}
+
 /// The selected account's signing key, for a write that isn't a board edit.
 fn account_secret(cx: &ToolContext) -> Result<[u8; 32], String> {
     cx.accounts
@@ -2982,7 +3032,12 @@ pub(crate) mod tests {
         let out = call_registered(&mut cx, "headway_list_boards", json!({})).unwrap();
         assert_eq!(
             out,
-            json!([{ "id": store::BOARD_ID, "title": "Headway", "card_count": 7 }])
+            json!([{
+                "id": store::BOARD_ID,
+                "title": "Headway",
+                "emoji": null,
+                "card_count": 7
+            }])
         );
     }
 

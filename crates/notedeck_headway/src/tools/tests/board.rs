@@ -111,6 +111,34 @@ fn rename_retitles_the_board() {
     assert_eq!(board["id"], store::BOARD_ID);
 }
 
+/// `emoji` sets the board's emoji, which the board's JSON and the board list
+/// both show, and `none` clears it; a phrase is refused before anything is
+/// written.
+#[test]
+fn emoji_sets_and_clears_the_board_emoji() {
+    let mut live = live();
+    let set = live.edit("headway_set_board_emoji", json!({ "emoji": "🚀" }));
+    assert_eq!(set.text, "ok (1 events)\n");
+    board_until(&mut live, store::BOARD_ID, "the emoji", |b| {
+        b["emoji"] == "🚀"
+    });
+    let list = boards_until(&mut live, "the emoji in the list", |list| {
+        listed(list, store::BOARD_ID).is_some_and(|b| b["emoji"] == "🚀")
+    });
+    assert!(list.text.contains("🚀 "), "{}", list.text);
+
+    let err = live
+        .call("headway_set_board_emoji", json!({ "emoji": "two words" }))
+        .unwrap_err();
+    assert!(err.contains("invalid emoji"), "{err}");
+
+    let cleared = live.edit("headway_set_board_emoji", json!({ "emoji": "none" }));
+    assert_eq!(cleared.text, "ok (1 events)\n");
+    board_until(&mut live, store::BOARD_ID, "no emoji", |b| {
+        b["emoji"].is_null()
+    });
+}
+
 /// The listing is what the app's switcher shows: own boards, then the ones
 /// shared with the account (with their owner), then the deleted ones. The
 /// retired `board <id>` switch says what to use instead.

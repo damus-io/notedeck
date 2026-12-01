@@ -533,6 +533,7 @@ mod tests {
             columns,
             archived: Vec::<ArchivedCard>::new(),
             deleted: false,
+            emoji: None,
         }
     }
 

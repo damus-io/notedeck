@@ -37,6 +37,8 @@
 //! own query rather than showing it; a saved view whose layout or query was
 //! changed offers Save, and "+ View" saves what the list shows as a new one.
 
+use std::borrow::Cow;
+
 use nostrdb_net::NoteId;
 use notedeck::ColorTheme;
 use notedeck::tokens::{
@@ -44,8 +46,8 @@ use notedeck::tokens::{
 };
 
 use super::widgets::{
-    DueUrgency, KeyedText, StatusIcon, label_color, pill_height, priority_icon_ui, priority_label,
-    short_date, status_icon_ui, text_pill, tinted_pill,
+    DueUrgency, KeyedText, StatusIcon, board_name_atoms, label_color, pill_height,
+    priority_icon_ui, priority_label, short_date, status_icon_ui, text_pill, tinted_pill,
 };
 use super::{Arrival, BoardEffect, BoardNav, BoardUiState, ViewEdit};
 use crate::cache::{BoardRef, BoardRevision};
@@ -1862,11 +1864,11 @@ fn scope_chip_ui(
     scope: &mut ListScope,
 ) -> bool {
     let name = match &*scope {
-        ListScope::All => "All boards",
+        ListScope::All => Cow::Borrowed("All boards"),
         ListScope::Board(coord) => sources
             .iter()
             .find(|b| scope.keeps(b))
-            .map_or(coord.slug.as_str(), |b| b.title.as_str()),
+            .map_or(Cow::Borrowed(coord.slug.as_str()), |b| b.name()),
     };
     let label = egui::RichText::new(format!("{name} ▾")).color(theme.text_secondary);
     let (_, open) = egui::containers::menu::MenuButton::new(label).ui(ui, |ui| {
@@ -1879,7 +1881,8 @@ fn scope_chip_ui(
         ui.separator();
         for board in sources {
             let on = matches!(scope, ListScope::Board(_)) && scope.keeps(board);
-            if ui.selectable_label(on, &board.title).clicked() {
+            let name = board_name_atoms(board.emoji.as_deref(), &board.title);
+            if ui.selectable_label(on, name).clicked() {
                 *scope = ListScope::of(board);
             }
         }
@@ -2528,7 +2531,11 @@ fn row_trail_ui(
         )
     };
     if display.contains(DisplayProp::Board) {
+        // Drawn right to left, so the title goes first to land after the emoji.
         muted(ui, &board.title);
+        if let Some(emoji) = &board.emoji {
+            muted(ui, emoji);
+        }
     }
     if display.contains(DisplayProp::Updated) {
         muted(ui, &text.updated).on_hover_text("Updated");

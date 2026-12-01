@@ -8207,6 +8207,84 @@ fn snapshot_headway_board_picker() {
     harness.snapshot("headway_board_picker");
 }
 
+/// The switcher's "Set emoji…" opens a field over the board's emoji; Enter
+/// sets what was typed, and the header then names the board by it. Opening it
+/// again shows the emoji, and an emptied field clears it. Behavioural
+/// (accesskit only), so it runs without lavapipe.
+#[test]
+fn switcher_sets_and_clears_the_board_emoji() {
+    let mut harness = behavioral_harness(egui::Vec2::new(1200.0, 800.0));
+    let open_field = |harness: &mut Harness<'static, HeadwayTestState>, switcher: &str| {
+        harness.get_by_label(switcher).click();
+        harness.run_ok();
+        harness.get_by_label("Set emoji…").click();
+        harness.run_ok();
+        focused_text_input(harness).focus();
+    };
+
+    open_field(&mut harness, SWITCHER_LABEL);
+    focused_text_input(&harness).type_text("🚀");
+    harness.run_ok();
+    focused_text_input(&harness).focus();
+    harness.key_press(egui::Key::Enter);
+    wait_for_label(&mut harness, "🚀 Headway  ▾");
+
+    open_field(&mut harness, "🚀 Headway  ▾");
+    assert_eq!(
+        focused_text_input(&harness).value().as_deref(),
+        Some("🚀"),
+        "the field opens over the current emoji"
+    );
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.key_press(egui::Key::Backspace);
+    harness.run_ok();
+    focused_text_input(&harness).focus();
+    harness.key_press(egui::Key::Enter);
+    wait_for_label(&mut harness, SWITCHER_LABEL);
+}
+
+/// Give the account's own board `slug` the emoji `emoji`, as `nd headway emoji`
+/// would, and wait for the switcher to name it by it.
+fn set_board_emoji(harness: &mut Harness<'static, HeadwayTestState>, slug: &str, emoji: &str) {
+    let state = harness.state_mut();
+    let author = state.account.pubkey;
+    let secret = state.account.secret_key.secret_bytes();
+    let app_ctx = &mut state.notedeck.app_context();
+    let txn = Transaction::new(app_ctx.ndb).expect("txn");
+    let reducer = headway::event::fold_board(app_ctx.ndb, &txn, &author).expect("folded");
+    let boards = reducer.finalize();
+    let view = headway::event::find_board(&boards, &author, slug).expect("own board");
+    store::apply(
+        app_ctx.ndb,
+        slug,
+        view,
+        &author,
+        &store::Signer::new(&secret, None),
+        store::BoardAction::SetBoardEmoji {
+            emoji: Some(emoji.to_owned()),
+        },
+        &mut store::NoPublish,
+    );
+}
+
+/// Snapshot: boards named by their emoji (headway:headway/maze-exclude-edit).
+/// The open board's header reads "🚀 Headway", and the `gb` picker lists it
+/// and the Side board each after its emoji, with colour emoji from notedeck's
+/// bundled Noto font.
+#[test]
+#[ignore] // requires lavapipe — run via scripts/snapshot-test
+fn snapshot_headway_board_emoji() {
+    let mut harness = headway_harness(egui::Vec2::new(1200.0, 800.0));
+    seed_side_board(&mut harness);
+    set_board_emoji(&mut harness, store::BOARD_ID, "🚀");
+    set_board_emoji(&mut harness, "side", "🧪");
+    wait_for_label(&mut harness, "🚀 Headway  ▾");
+    press_board_keys(&mut harness, &[egui::Key::G, egui::Key::B]);
+    wait_for_label(&mut harness, "🧪 Side");
+    harness.run_steps(3);
+    harness.snapshot("headway_board_emoji");
+}
+
 /// Snapshot: the board with the which-key strip pinned open under the columns,
 /// the cursor on Backlog's first card.
 #[test]

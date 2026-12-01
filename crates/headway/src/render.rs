@@ -72,6 +72,8 @@ pub struct BoardRow<'a> {
     pub mark: char,
     pub id: &'a str,
     pub title: &'a str,
+    /// The board's emoji, shown before its title.
+    pub emoji: Option<&'a str>,
     pub cards: usize,
     /// The owner's key, for a board shared with us.
     pub owner: Option<&'a [u8; 32]>,
@@ -84,15 +86,17 @@ impl<'a> BoardRow<'a> {
             mark: ' ',
             id: &view.id,
             title: &view.title,
+            emoji: view.emoji.as_deref(),
             cards: card_count(view),
             owner: None,
         }
     }
 }
 
-/// One board-list line: `<mark> <slug>  <title · n cards[ · owner …]>`.
+/// One board-list line: `<mark> <slug>  <[emoji ]title · n cards[ · owner …]>`.
 pub fn board_row(row: BoardRow, color: bool) -> String {
-    let mut detail = format!("{} · {} cards", row.title, row.cards);
+    let name = crate::event::board_name(row.emoji, row.title);
+    let mut detail = format!("{name} · {} cards", row.cards);
     if let Some(owner) = row.owner {
         detail.push_str(&format!(" · owner {}", short_owner(owner)));
     }
@@ -166,7 +170,7 @@ pub fn deleted_boards(deleted: &[BoardView], color: bool) -> String {
     let hint = t.dim("(`nd headway restore-board <board>` brings one back)");
     t.line(format!("\ndeleted {hint}"));
     for view in deleted {
-        let detail = t.dim(&format!("{} · {} cards", view.title, card_count(view)));
+        let detail = t.dim(&format!("{} · {} cards", view.name(), card_count(view)));
         t.line(format!("  {}  {detail}", view.id));
     }
     t.out
@@ -190,7 +194,7 @@ fn short_owner(owner: &[u8; 32]) -> String {
 /// listed when `show_archived`.
 pub fn board(view: &BoardView, show_archived: bool, color: bool) -> String {
     let mut t = Text::new(color);
-    t.line(&view.title);
+    t.line(view.name());
     if view.deleted {
         let hint = t.dim(&format!(
             "(deleted — `nd headway restore-board {}` brings it back)",
@@ -921,6 +925,7 @@ mod tests {
             ],
             archived: vec![],
             deleted: false,
+            emoji: None,
         }
     }
 
