@@ -1,5 +1,6 @@
 use crate::{
     error::EndpointError,
+    network::{is_public, public_url, HyperHttpClient},
     zaps::{
         cache::PayCache,
         invoice::{unix_now, ExpectedZapInvoice, VerifiedZapInvoice},
@@ -7,10 +8,11 @@ use crate::{
     },
     ZapError,
 };
+use hyper::Uri;
 use nostrdb::NoteBuilder;
 use nostrdb_net::{NoteId, Pubkey};
 use poll_promise::Promise;
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
 use tokio::task::JoinError;
 use url::Url;
 
@@ -28,27 +30,106 @@ pub struct FetchedInvoiceResponse {
 
 pub type FetchingInvoice = Promise<Result<FetchedInvoiceResponse, JoinError>>;
 
-pub(crate) async fn fetch_pay_req_async(url: &Url) -> Result<LNUrlPayResponseRaw, ZapError> {
-    let (sender, promise) = Promise::new();
+/// How zaps reach LNURL servers.
+///
+/// An LNURL server is named by someone else's profile, and zap receipt
+/// verification fetches from it with no click from the user, so a hostile
+/// profile must not be able to point notedeck at this machine or its
+/// network, or have it talk LNURL in cleartext where a man in the middle
+/// could rewrite it. Every URL, the first and each redirect, is held to
+/// LUD-01 and to public addresses:
+///
+/// - a clearnet host must be https and public as written ([`public_url`]),
+///   and is connected to only at public addresses as its name resolves
+///   ([`HyperHttpClient::with_addr_check`] with [`is_public`]);
+/// - a `.onion` host may be http, and every redirect must stay on `.onion`.
+///   Its address isn't checked: a transparent Tor proxy answers onion names
+///   with private addresses, and without Tor they don't resolve at all.
+///
+/// Building one loads the TLS roots, so it is made once per fetch task, off
+/// the UI thread.
+pub(crate) struct LnurlHttp {
+    clearnet: HyperHttpClient,
+    onion: HyperHttpClient,
+    clearnet_check: fn(&Uri) -> Result<(), String>,
+    onion_check: fn(&Uri) -> Result<(), String>,
+}
 
-    let on_done = move |response: Result<ehttp::Response, String>| {
-        let handle = response.map_err(ZapError::endpoint_error).and_then(|resp| {
-            if !resp.ok {
-                return Err(ZapError::endpoint_error(format!(
-                    "bad http response: {}",
-                    resp.status_text
-                )));
-            }
+impl LnurlHttp {
+    /// The client zaps use: the policy above.
+    pub(crate) fn new() -> Self {
+        Self {
+            clearnet: HyperHttpClient::with_addr_check(is_public),
+            onion: HyperHttpClient::new(),
+            clearnet_check: clearnet_lnurl,
+            onion_check: onion_lnurl,
+        }
+    }
 
-            serde_json::from_slice(&resp.bytes).map_err(|e| ZapError::Serialization(e.to_string()))
-        });
+    /// A client that fetches from any host over plain http, for tests
+    /// talking to an LNURL server on localhost.
+    #[cfg(test)]
+    pub(crate) fn any_host() -> Self {
+        Self {
+            clearnet: HyperHttpClient::new(),
+            onion: HyperHttpClient::new(),
+            clearnet_check: |_| Ok(()),
+            onion_check: |_| Ok(()),
+        }
+    }
 
-        sender.send(handle);
-    };
+    /// GET `url` and parse its 2xx JSON body as `T`.
+    async fn get_json<T: DeserializeOwned>(&self, url: &Url) -> Result<T, ZapError> {
+        let uri: Uri = url
+            .as_str()
+            .parse()
+            .map_err(|e| ZapError::endpoint_error(format!("invalid url {url}: {e}")))?;
+        let (client, check) = if uri.host().is_some_and(is_onion) {
+            (&self.onion, &self.onion_check)
+        } else {
+            (&self.clearnet, &self.clearnet_check)
+        };
+        let response = client
+            .req_guarded(url.as_str(), "application/json", check)
+            .await
+            .map_err(|e| ZapError::endpoint_error(e.with_causes()))?;
+        if !(200..300).contains(&response.status_code) {
+            return Err(ZapError::endpoint_error(format!(
+                "bad http response: {}",
+                response.status_code
+            )));
+        }
+        serde_json::from_slice(&response.bytes).map_err(|e| ZapError::Serialization(e.to_string()))
+    }
+}
 
-    let request = ehttp::Request::get(url);
-    ehttp::fetch(request, on_done);
-    tokio::task::block_in_place(|| promise.block_and_take())
+/// An LNURL URL on the clearnet must be https (LUD-01) and public.
+fn clearnet_lnurl(uri: &Uri) -> Result<(), String> {
+    if uri.scheme_str() != Some("https") {
+        return Err(format!("LNURL must use https, not {uri}"));
+    }
+    public_url(uri)
+}
+
+/// An onion LNURL URL may be http or https, but must stay on `.onion`.
+fn onion_lnurl(uri: &Uri) -> Result<(), String> {
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        return Err(format!("LNURL must use http(s), not {uri}"));
+    }
+    if !uri.host().is_some_and(is_onion) {
+        return Err(format!(
+            "an onion LNURL can't redirect off .onion, to {uri}"
+        ));
+    }
+    Ok(())
+}
+
+/// Fetch the LNURL-pay response (LUD-06) at `url`.
+pub(crate) async fn fetch_pay_req_async(
+    http: &LnurlHttp,
+    url: &Url,
+) -> Result<LNUrlPayResponseRaw, ZapError> {
+    http.get_json(url).await
 }
 
 static HRP_LNURL: bech32::Hrp = bech32::Hrp::parse_unchecked("lnurl");
@@ -208,6 +289,7 @@ pub fn fetch_invoice_promise(
             let response = endpoint_resp.clone();
             Ok(Promise::spawn_async(tokio::spawn(async move {
                 fetch_invoice_lnurl_async(
+                    &LnurlHttp::new(),
                     &lnurl,
                     PayEntry { url, response },
                     msats,
@@ -220,7 +302,8 @@ pub fn fetch_invoice_promise(
         }
         None => Ok(Promise::spawn_async(tokio::spawn(async move {
             tracing::info!("querying ln endpoint: {url}");
-            let pay_req = match fetch_pay_req_async(&url).await {
+            let http = LnurlHttp::new();
+            let pay_req = match fetch_pay_req_async(&http, &url).await {
                 Ok(p) => PayEntry {
                     url,
                     response: p.into(),
@@ -233,7 +316,8 @@ pub fn fetch_invoice_promise(
                 }
             };
 
-            fetch_invoice_lnurl_async(&lnurl, pay_req, msats, &sender_nsec, relays, target).await
+            fetch_invoice_lnurl_async(&http, &lnurl, pay_req, msats, &sender_nsec, relays, target)
+                .await
         }))),
     }
 }
@@ -249,6 +333,7 @@ pub(crate) fn convert_lnurl_to_endpoint_url(lnurl: &str) -> Result<Url, ZapError
 }
 
 async fn fetch_invoice_lnurl_async(
+    http: &LnurlHttp,
     lnurl: &str,
     pay_entry: PayEntry,
     msats: u64,
@@ -323,7 +408,7 @@ async fn fetch_invoice_lnurl_async(
         msats,
         zap_request_json: &zap_request_json,
     };
-    let invoice = fetch_ln_invoice(&query).await.and_then(|r| {
+    let invoice = fetch_ln_invoice(http, &query).await.and_then(|r| {
         VerifiedZapInvoice::verify(&r.invoice, &expected, unix_now())
             .map_err(ZapError::InvoiceRejected)
     });
@@ -336,27 +421,9 @@ async fn fetch_invoice_lnurl_async(
     }
 }
 
-async fn fetch_ln_invoice(req: &Url) -> Result<LNInvoice, ZapError> {
-    let request = ehttp::Request::get(req);
-    let (sender, promise) = Promise::new();
-    let on_done = move |response: Result<ehttp::Response, String>| {
-        let handle = response.map_err(ZapError::endpoint_error).and_then(|resp| {
-            if !resp.ok {
-                return Err(ZapError::endpoint_error(format!(
-                    "invalid http response: {}",
-                    resp.status_text
-                )));
-            }
-
-            serde_json::from_slice(&resp.bytes).map_err(|e| ZapError::Serialization(e.to_string()))
-        });
-
-        sender.send(handle);
-    };
-
-    ehttp::fetch(request, on_done);
-
-    tokio::task::block_in_place(|| promise.block_and_take())
+/// Ask the LNURL callback at `req` for an invoice.
+async fn fetch_ln_invoice(http: &LnurlHttp, req: &Url) -> Result<LNInvoice, ZapError> {
+    http.get_json(req).await
 }
 
 /// Turn a lightning address (LUD-16 `user@domain`) into its LNURL-pay
@@ -447,7 +514,10 @@ mod tests {
         tests::{sha256_of, TestInvoice},
         unix_now, InvoiceRejection,
     };
-    use crate::zaps::networking::{fetch_invoice_lnurl_async, LNUrlPayResponse, PayEntry};
+    use crate::zaps::networking::{
+        clearnet_lnurl, fetch_invoice_lnurl_async, onion_lnurl, LNUrlPayResponse, LnurlHttp,
+        PayEntry,
+    };
     use crate::ZapError;
 
     const MSATS: u64 = 21_000;
@@ -490,8 +560,17 @@ mod tests {
         Url::parse(&format!("http://{addr}/callback")).expect("callback url")
     }
 
-    /// Fetch a `MSATS` zap invoice from `callback` the way a zap does.
+    /// Fetch a `MSATS` zap invoice from the local `callback` the way a zap
+    /// does, with the localhost checks off.
     async fn zap_via(callback: Url) -> Result<super::FetchedInvoice, ZapError> {
+        zap_via_with(&LnurlHttp::any_host(), callback).await
+    }
+
+    /// Fetch a `MSATS` zap invoice from `callback` through `http`.
+    async fn zap_via_with(
+        http: &LnurlHttp,
+        callback: Url,
+    ) -> Result<super::FetchedInvoice, ZapError> {
         let recipient = FullKeypair::generate();
         let response = LNUrlPayResponse {
             allow_nostr: true,
@@ -501,6 +580,7 @@ mod tests {
             max_sendable: 100_000_000,
         };
         fetch_invoice_lnurl_async(
+            http,
             "lnurl1test",
             PayEntry {
                 url: callback,
@@ -570,7 +650,7 @@ mod tests {
         let url = generate_endpoint_url(lud16);
         assert!(url.is_ok());
 
-        let maybe_res = fetch_pay_req_async(&url.unwrap()).await;
+        let maybe_res = fetch_pay_req_async(&LnurlHttp::new(), &url.unwrap()).await;
 
         assert!(maybe_res.is_ok());
 
@@ -629,11 +709,64 @@ mod tests {
         let inner = maybe_invoice.unwrap();
         assert!(inner.is_ok());
         let inner = inner.unwrap().invoice;
-        assert!(inner.is_ok());
+        assert!(inner.is_ok(), "{:?}", inner.as_ref().err());
 
         let inner = inner.unwrap();
 
         assert!(inner.invoice.as_str().starts_with("lnbc"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_zap_never_reaches_a_local_lnurl_callback() {
+        // A pay response naming a callback on this machine (or in cleartext)
+        // is refused before anything connects.
+        let callback = lnurl_callback(honest_invoice);
+        let err = zap_via_with(&LnurlHttp::new(), callback)
+            .await
+            .err()
+            .expect("refused");
+        let ZapError::EndpointError(reason) = err else {
+            panic!("expected an endpoint error, got {err:?}");
+        };
+        assert!(reason.0.contains("https"), "{}", reason.0);
+    }
+
+    /// Whether `url` passes the check for its kind of host.
+    fn lnurl_allowed(url: &str) -> bool {
+        let uri: hyper::Uri = url.parse().expect(url);
+        if uri.host().is_some_and(super::is_onion) {
+            onion_lnurl(&uri).is_ok()
+        } else {
+            clearnet_lnurl(&uri).is_ok()
+        }
+    }
+
+    #[test]
+    fn lnurl_is_https_and_public_except_on_onion() {
+        for ok in [
+            "https://sendsats.lol/.well-known/lnurlp/jb55",
+            "https://getalby.com/lnurlp/me/callback?amount=1",
+            "http://pay.example.onion/.well-known/lnurlp/me",
+            "https://pay.example.onion/cb",
+        ] {
+            assert!(lnurl_allowed(ok), "{ok}");
+        }
+        for refused in [
+            "http://sendsats.lol/.well-known/lnurlp/jb55",
+            "http://x.onion.evil.com/",
+            "https://127.0.0.1/cb",
+            "https://localhost/cb",
+            "https://192.168.1.1/cb",
+            "https://[::1]/cb",
+            "https://169.254.169.254/latest/meta-data",
+            "https://printer.local/cb",
+            "ftp://example.com/cb",
+        ] {
+            assert!(!lnurl_allowed(refused), "{refused}");
+        }
+        // An onion server can't redirect a zap onto the clearnet.
+        let off_onion: hyper::Uri = "http://example.com/".parse().unwrap();
+        assert!(onion_lnurl(&off_onion).is_err());
     }
 
     #[test]
@@ -725,7 +858,7 @@ mod tests {
         let inner = maybe_invoice.unwrap();
         assert!(inner.is_ok());
         let inner = inner.unwrap().invoice;
-        assert!(inner.is_ok());
+        assert!(inner.is_ok(), "{:?}", inner.as_ref().err());
 
         let inner = inner.unwrap();
 

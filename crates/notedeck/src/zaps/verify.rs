@@ -7,6 +7,7 @@ use url::Url;
 
 use crate::zaps::networking::{
     convert_lnurl_to_endpoint_url, fetch_pay_req_async, generate_endpoint_url, LNUrlPayResponse,
+    LnurlHttp,
 };
 use crate::zaps::{get_users_zap_address, ZapAddress};
 use crate::ZapError;
@@ -117,7 +118,9 @@ impl ZapVerifier {
         let url = endpoint_url.clone();
 
         tokio::spawn(async move {
-            let result = fetch_pay_req_async(&url).await.map(|raw| raw.into());
+            let result = fetch_pay_req_async(&LnurlHttp::new(), &url)
+                .await
+                .map(|raw| raw.into());
             let _ = tx.send(ZapVerifyResult {
                 zap_note_id,
                 zap_note_pubkey,
