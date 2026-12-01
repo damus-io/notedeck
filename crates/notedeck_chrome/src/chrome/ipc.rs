@@ -61,6 +61,12 @@ use notedeck_ipc::{
 #[cfg(unix)]
 const SETTLE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long a request may wait on this notedeck before its timing is logged
+/// as a warning rather than at debug: past it, the tick that serves the
+/// socket came late, or a tool that should be quick wasn't.
+#[cfg(unix)]
+const SLOW_REQUEST: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// How many events a stream holds for a client that hasn't read them yet
 /// before a live event drops the client: a burst of a session's messages,
 /// with room. An opening history waits on it instead of dropping. A tail's
@@ -209,9 +215,7 @@ impl Chrome {
                         Ok(done) => self.ipc.running.push(RunningCall { done, connection }),
                         Err(err) => {
                             let response = Response::error(format!("no worker thread: {err}"));
-                            if let Err(err) = connection.reply(&response) {
-                                tracing::debug!("ipc: the client left before its answer: {err}");
-                            }
+                            answer(&mut connection, &response, Pace::Quick);
                         }
                     }
                     continue;
@@ -221,6 +225,7 @@ impl Chrome {
                     continue;
                 }
                 Served::Tail(tap) => {
+                    log_timing(&connection, Pace::Quick);
                     match connection.into_stream(STREAM_QUEUE, || {}, || {}) {
                         Ok(queue) => self.ipc.tailing.push(Tail { tap, queue }),
                         Err(err) => tracing::warn!("ipc: no writer thread for a tail: {err}"),
@@ -228,9 +233,7 @@ impl Chrome {
                     continue;
                 }
             };
-            if let Err(err) = connection.reply(&response) {
-                tracing::debug!("ipc: the client left before its answer: {err}");
-            }
+            answer(&mut connection, &response, Pace::Quick);
         }
         // After the requests, so an edit whose write already landed is
         // answered on the tick it arrived, and an event emitted this tick
@@ -296,9 +299,7 @@ impl Chrome {
             if let Some(sub) = call.sub.take() {
                 let _ = ndb.unsubscribe(sub);
             }
-            if let Err(err) = call.connection.reply(&call.response) {
-                tracing::debug!("ipc: the client left before its answer: {err}");
-            }
+            answer(&mut call.connection, &call.response, Pace::Quick);
             false
         });
         let next = self.ipc.settling.iter().map(|call| call.deadline).min();
@@ -321,9 +322,7 @@ impl Chrome {
                     Response::error("the tool's work stopped without an answer")
                 }
             };
-            if let Err(err) = call.connection.reply(&response) {
-                tracing::debug!("ipc: the client left before its answer: {err}");
-            }
+            answer(&mut call.connection, &response, Pace::Slow);
             false
         });
     }
@@ -344,9 +343,7 @@ impl Chrome {
             let applied = Response::ok(Reply::Intent {
                 intent: IntentStatus::Applied,
             });
-            if let Err(err) = connection.reply(&applied) {
-                tracing::debug!("ipc: the client left before its answer: {err}");
-            }
+            answer(&mut connection, &applied, Pace::Quick);
         }
     }
 }
@@ -446,6 +443,51 @@ fn tail_line(event: &notedeck::events::Event) -> Response {
     })
 }
 
+/// Whether a request is expected to take a while once taken up.
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pace {
+    /// Answered on the tick that takes it up, or soon after: its whole wait
+    /// counts against [`SLOW_REQUEST`].
+    Quick,
+    /// A [slow tool](notedeck::SlowTool), whose work runs on a worker
+    /// thread: only its wait for the tick counts.
+    Slow,
+}
+
+/// Answer `connection` with `response`, logging how long the request waited
+/// (see [`log_timing`]).
+#[cfg(unix)]
+fn answer(connection: &mut notedeck_ipc::Connection, response: &Response, pace: Pace) {
+    log_timing(connection, pace);
+    if let Err(err) = connection.reply(response) {
+        tracing::debug!("ipc: the client left before its answer: {err}");
+    }
+}
+
+/// Log how long the request on `connection` waited for the tick that took it
+/// up, and how long it has been served since: at debug, or as a warning past
+/// [`SLOW_REQUEST`]. The socket thread only queues a request; this
+/// notedeck's tick serves it, so a late tick is a slow `nd` call, and this
+/// line is what a slow spell leaves behind.
+#[cfg(unix)]
+fn log_timing(connection: &notedeck_ipc::Connection, pace: Pace) {
+    let timing = connection.timing();
+    let counted = match pace {
+        Pace::Quick => timing.total(),
+        Pace::Slow => timing.queued,
+    };
+    let what = connection.what();
+    let notedeck_ipc::Timing { queued, serving } = timing;
+    if counted > SLOW_REQUEST {
+        tracing::warn!(
+            "ipc: slow request: {what} waited {queued:?} for a tick, then {serving:?} served"
+        );
+    } else {
+        tracing::debug!("ipc: {what} waited {queued:?} for a tick, then {serving:?} served");
+    }
+}
+
 /// Run a stream's `job` as a tokio task, emitting into `connection` until
 /// the job ends or the client hangs up or falls behind. With no runtime to
 /// run it on (a test chrome off tokio), the client is told so.
@@ -453,11 +495,10 @@ fn tail_line(event: &notedeck::events::Event) -> Response {
 fn start_stream(job: StreamJob, mut connection: notedeck_ipc::Connection) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         let response = Response::error("this notedeck has no runtime to run a stream on");
-        if let Err(err) = connection.reply(&response) {
-            tracing::debug!("ipc: the client left before its answer: {err}");
-        }
+        answer(&mut connection, &response, Pace::Quick);
         return;
     };
+    log_timing(&connection, Pace::Quick);
     let (hang_up, gone) = tokio::sync::watch::channel(false);
     let room = std::sync::Arc::new(tokio::sync::Notify::new());
     let roomy = std::sync::Arc::clone(&room);

@@ -45,7 +45,7 @@ mod server;
 #[cfg(unix)]
 pub use client::{probe, Client};
 #[cfg(unix)]
-pub use server::{Connection, EventQueue, Incoming, Listener, Pushed, Watch, DROPPED};
+pub use server::{Connection, EventQueue, Incoming, Listener, Pushed, Timing, Watch, DROPPED};
 
 /// The newest protocol version this crate speaks. A request carries the
 /// oldest version that spells it ([`Request::version`]), and is answered in
@@ -269,6 +269,19 @@ pub struct Versioned {
 }
 
 impl Request {
+    /// What the request asks, in a few words for a log line: `call <tool>`,
+    /// `subscribe <tool>`, `tools`, `emit <source>`, `sources` or `tail`.
+    pub fn describe(&self) -> String {
+        match self {
+            Request::ListTools => "tools".to_owned(),
+            Request::CallTool { name, .. } => format!("call {name}"),
+            Request::Subscribe { name, .. } => format!("subscribe {name}"),
+            Request::EmitEvent { source, .. } => format!("emit {source}"),
+            Request::ListSources => "sources".to_owned(),
+            Request::TailEvents => "tail".to_owned(),
+        }
+    }
+
     /// The oldest protocol version that spells this request, which
     /// [`to_line`](Self::to_line) sends: 1 for a list or a call, so a
     /// notedeck that predates streams still answers them,

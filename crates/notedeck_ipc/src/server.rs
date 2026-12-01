@@ -124,9 +124,53 @@ pub struct Connection {
     stream: UnixStream,
     /// The version the request was spelled in, which every answer carries.
     version: u32,
+    /// What the request asked, for a log line: `call headway_show`.
+    what: String,
+    /// When the listener read the request and queued it for the host.
+    queued_at: Instant,
+    /// When the host took it off the queue ([`Listener::try_recv`]), or
+    /// `None` while it waits.
+    taken_at: Option<Instant>,
+}
+
+/// How long a request has been with the host, so a slow answer leaves
+/// evidence of where its time went (see [`Connection::timing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    /// From the listener queueing the request to the host taking it up: the
+    /// wait for the host's next tick, which the listener's wake brings on.
+    pub queued: Duration,
+    /// From the host taking it up to now: the tool's own work, and any wait
+    /// for a write to read back or for the window to render.
+    pub serving: Duration,
+}
+
+impl Timing {
+    /// Both waits together: how long the client has waited since its
+    /// request was read.
+    pub fn total(&self) -> Duration {
+        self.queued + self.serving
+    }
 }
 
 impl Connection {
+    /// What the request asked: `call <tool>`, `subscribe <tool>`, `tools`,
+    /// `emit <source>`, `sources` or `tail`.
+    pub fn what(&self) -> &str {
+        &self.what
+    }
+
+    /// How long the request waited to be taken up, and has been served
+    /// since. A request the host hasn't taken counts it all as queued.
+    pub fn timing(&self) -> Timing {
+        let now = Instant::now();
+        let taken = self.taken_at.unwrap_or(now);
+        Timing {
+            queued: taken.saturating_duration_since(self.queued_at),
+            serving: now.saturating_duration_since(taken),
+        }
+    }
+
     /// Answer the request with one line, in the version it was spelled in.
     /// The client reads one, so a second reply goes nowhere. A client that
     /// doesn't read it holds this up to [`WRITE_TIMEOUT`], then it fails.
@@ -364,9 +408,12 @@ impl Listener {
         self.watch.clone()
     }
 
-    /// The next request waiting to be served, if any. Never blocks.
+    /// The next request waiting to be served, if any, stamped as taken up
+    /// now (see [`Connection::timing`]). Never blocks.
     pub fn try_recv(&self) -> Option<Incoming> {
-        self.incoming.try_recv().ok()
+        let mut incoming = self.incoming.try_recv().ok()?;
+        incoming.connection.taken_at = Some(Instant::now());
+        Some(incoming)
     }
 }
 
@@ -394,7 +441,13 @@ fn accept_loop(
             eprintln!("notedeck ipc: no write timeout: {e}");
             continue;
         }
-        let mut connection = Connection { stream, version: 1 };
+        let mut connection = Connection {
+            stream,
+            version: 1,
+            what: String::new(),
+            queued_at: Instant::now(),
+            taken_at: None,
+        };
         let request = match read_request(&connection.stream) {
             Ok(versioned) => {
                 connection.version = versioned.v;
@@ -405,6 +458,8 @@ fn accept_loop(
                 continue;
             }
         };
+        connection.what = request.describe();
+        connection.queued_at = Instant::now();
         if sender
             .send(Incoming {
                 request,
@@ -450,6 +505,51 @@ mod tests {
             assert!(Instant::now() < deadline, "no request arrived");
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// A request the host is slow to take up shows its wait as queued, not
+    /// served, so a log line can tell a late tick from a slow tool.
+    #[test]
+    fn timing_splits_the_wait_for_the_tick_from_the_serving() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notedeck.sock");
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counted = wakes.clone();
+        let listener = Listener::bind(&path, move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+
+        let client = thread::spawn({
+            let path = path.clone();
+            move || {
+                Client::connect(&path).unwrap().request(&Request::CallTool {
+                    name: "headway_show".to_owned(),
+                    args: serde_json::Value::Null,
+                    signer: None,
+                })
+            }
+        });
+        // The wake runs once the request is queued; the host then sits on it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while wakes.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "no request arrived");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let late = Duration::from_millis(100);
+        thread::sleep(late);
+
+        let mut incoming = next(&listener);
+        let timing = incoming.connection.timing();
+        assert_eq!(incoming.connection.what(), "call headway_show");
+        assert!(timing.queued >= late, "{timing:?}");
+        assert!(timing.serving < late, "{timing:?}");
+        assert!(timing.total() >= timing.queued);
+        incoming
+            .connection
+            .reply(&Response::ok(Reply::Tools { tools: vec![] }))
+            .unwrap();
+        client.join().unwrap().unwrap();
     }
 
     #[test]
