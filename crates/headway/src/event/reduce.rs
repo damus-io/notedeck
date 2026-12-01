@@ -279,6 +279,42 @@ pub struct BoardReducer {
     /// nostrdb keeps every superseded event, so the fold sees them all and this
     /// set remembers them. Value-deduped, so re-ingesting stays idempotent.
     history: HashMap<[u8; 32], std::collections::BTreeSet<ActivityRecord>>,
+    /// Reverse indexes over the edge and placement slots, kept at ingest so a
+    /// read asking "which slots name this card" visits those slots alone
+    /// instead of scanning every slot in the reducer, which is quadratic once
+    /// many boards fold into one reducer. See [`Reverse`].
+    reverse: Reverse,
+}
+
+/// [`BoardReducer`]'s reverse indexes. Each entry is filled from every
+/// candidate a slot was offered, authorised or not, and never shrinks, so it
+/// is a superset: a read still takes each slot's authorised winner and checks
+/// that the winner names the card. Sets, so re-ingesting stays idempotent.
+#[derive(Default)]
+struct Reverse {
+    /// Parent id → the child ids whose relation slot named it.
+    children: HashMap<[u8; 32], HashSet<[u8; 32]>>,
+    /// Blocker id → the blocked ids whose blocker slot named it.
+    blocking: HashMap<[u8; 32], HashSet<[u8; 32]>>,
+    /// Card id → the ids whose related-to slot named it.
+    relating: HashMap<[u8; 32], HashSet<[u8; 32]>>,
+    /// Issue id → the keys of its placement slots, one per board.
+    placed: HashMap<[u8; 32], HashSet<PlacementKey>>,
+}
+
+impl Reverse {
+    /// Record that slot `from` named `to` in `index`.
+    fn note(index: &mut HashMap<[u8; 32], HashSet<[u8; 32]>>, to: [u8; 32], from: [u8; 32]) {
+        index.entry(to).or_default().insert(from);
+    }
+
+    /// The ids `index` records as naming `to`.
+    fn named_by<'a>(
+        index: &'a HashMap<[u8; 32], HashSet<[u8; 32]>>,
+        to: &[u8; 32],
+    ) -> impl Iterator<Item = &'a [u8; 32]> + 'a {
+        index.get(to).into_iter().flatten()
+    }
 }
 
 impl BoardReducer {
@@ -387,6 +423,11 @@ impl BoardReducer {
                     board_id: p.board_id.clone(),
                     issue_id: p.issue_id,
                 };
+                self.reverse
+                    .placed
+                    .entry(p.issue_id)
+                    .or_default()
+                    .insert(key.clone());
                 offer(&mut self.placements, key, p);
             }
             HeadwayEvent::Subject(s) => {
@@ -425,6 +466,9 @@ impl BoardReducer {
             }
             HeadwayEvent::Relation(r) => {
                 self.remember(r.child_id, ActivityRecord::Relation(r.clone()));
+                if let Some(parent) = r.parent_id {
+                    Reverse::note(&mut self.reverse.children, parent, r.child_id);
+                }
                 offer(&mut self.relations, r.child_id, r);
             }
             HeadwayEvent::Sequence(s) => {
@@ -439,12 +483,18 @@ impl BoardReducer {
                 // are lower-signal than moves/renames and the timeline has no
                 // blocker row yet. (A future `blocked-by changed` row can add it,
                 // mirroring the labels diff.)
+                for blocker in &b.blockers {
+                    Reverse::note(&mut self.reverse.blocking, *blocker, b.blocked_id);
+                }
                 offer(&mut self.blockers, b.blocked_id, b);
             }
             HeadwayEvent::Related(r) => {
                 // Not remembered into activity history for now: like blocker
                 // edits, related-to edits are lower-signal than moves/renames and
                 // the timeline has no related row yet.
+                for other in &r.related {
+                    Reverse::note(&mut self.reverse.relating, *other, r.card_id);
+                }
                 offer(&mut self.related, r.card_id, r);
             }
         }
@@ -731,8 +781,8 @@ impl BoardReducer {
         parent: &'a [u8; 32],
         board_author: &'a [u8; 32],
     ) -> impl Iterator<Item = &'a RelationEvent> + 'a {
-        self.relations
-            .values()
+        Reverse::named_by(&self.reverse.children, parent)
+            .filter_map(move |child| self.relations.get(child))
             .filter_map(move |slot| slot.winner(|r| self.relation_authorised(r, board_author)))
             .filter(move |r| r.parent_id.as_ref() == Some(parent))
     }
@@ -750,11 +800,13 @@ impl BoardReducer {
         let mut archived_somewhere = false;
         let mut live: Vec<LivePlacement> = Vec::new();
 
-        for (key, slot) in &self.placements {
-            if &key.issue_id != child_id {
-                continue;
-            }
-            let Some(p) = slot.winner(|p| self.places(p, child)) else {
+        let keys = self.reverse.placed.get(child_id).into_iter().flatten();
+        for key in keys {
+            let Some(p) = self
+                .placements
+                .get(key)
+                .and_then(|slot| slot.winner(|p| self.places(p, child)))
+            else {
                 continue;
             };
             placed += 1;
@@ -1155,9 +1207,8 @@ impl BoardReducer {
 
         // This card as a blocker: the reverse edges — every authorised set that
         // names it — sorted by id so the order doesn't churn with hash iteration.
-        let mut blocks: Vec<EdgeRef> = self
-            .blockers
-            .values()
+        let mut blocks: Vec<EdgeRef> = Reverse::named_by(&self.reverse.blocking, &issue.id)
+            .filter_map(|blocked| self.blockers.get(blocked))
             .filter_map(|slot| slot.winner(|b| self.blocker_authorised(b, board_author)))
             .filter(|b| b.blockers.contains(&issue.id))
             .filter_map(|b| edge(&b.blocked_id))
@@ -1178,7 +1229,8 @@ impl BoardReducer {
         {
             partner_ids.extend(set.related.iter().copied());
         }
-        for slot in self.related.values() {
+        let storers = Reverse::named_by(&self.reverse.relating, &issue.id);
+        for slot in storers.filter_map(|storer| self.related.get(storer)) {
             let Some(set) = slot.winner(|r| self.related_authorised(r, board_author)) else {
                 continue;
             };
@@ -1232,8 +1284,7 @@ impl BoardReducer {
         // placement-less orphan (e.g. its placement event never reached us) and
         // is shown via its origin board's `a` tag below; one that was explicitly
         // moved/deleted has a placement and so is governed purely by placements.
-        let placed_anywhere: HashSet<[u8; 32]> =
-            self.placements.keys().map(|k| k.issue_id).collect();
+        let placed_anywhere = &self.reverse.placed;
 
         for ((author, board_id), board) in &self.boards {
             // Group this board's cards by resolved column id.
@@ -1290,7 +1341,7 @@ impl BoardReducer {
             for issue in self.issues.values() {
                 if issue.board_author.as_slice() != author.as_slice()
                     || &issue.board_id != board_id
-                    || placed_anywhere.contains(&issue.id)
+                    || placed_anywhere.contains_key(&issue.id)
                 {
                     continue;
                 }
@@ -3402,5 +3453,62 @@ mod tests {
             kb2,
         );
         assert_eq!(boards.board("b").card(legacy).unwrap().title, "sealed edit");
+    }
+
+    /// How long finalizing every board of one merged reducer takes at the
+    /// size of jb55's roster (33 boards, about 3,300 cards with an overlay
+    /// each and a parent edge for one card in five): the cost a merged fold
+    /// pays per change if every board's memo is invalidated. Run with
+    /// `cargo test -p headway --release finalize_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn finalize_cost_at_roster_scale() {
+        let owner = FullKeypair::generate();
+        let cols = vec![
+            ColumnDef::new("todo", "Todo"),
+            ColumnDef::new("done", "Done"),
+        ];
+        let parse_owned = |b: NoteBuilder| {
+            let note = b.sign(&owner.secret_key.secret_bytes()).build().unwrap();
+            parse(&note).unwrap()
+        };
+        let mut reducer = BoardReducer::default();
+        for board in 0..33u64 {
+            let slug = format!("b{board}");
+            let addr = board_address(&owner.pubkey, &slug);
+            reducer.ingest(parse_owned(build_board(&slug, "Board", "", &cols)));
+            let mut epic = None;
+            for card in 0..100u64 {
+                let at = 1_000 + board * 1_000 + card;
+                let title = format!("card {board}/{card}");
+                let id = note_id(&owner, build_issue(&addr, &title, "body").created_at(at));
+                reducer.ingest(parse_owned(
+                    build_issue(&addr, &title, "body").created_at(at),
+                ));
+                let col = if card % 3 == 0 { "done" } else { "todo" };
+                reducer.ingest(parse_owned(
+                    build_placement(&slug, &addr, &id, col, "m").created_at(at + 1),
+                ));
+                reducer.ingest(parse_owned(
+                    build_labels(&id, &["x".to_string()]).created_at(at + 2),
+                ));
+                match epic {
+                    Some(e) if card % 5 == 0 => reducer.ingest(parse_owned(
+                        build_relation(&id, Some(&e)).created_at(at + 3),
+                    )),
+                    None => epic = Some(id),
+                    _ => {}
+                }
+            }
+        }
+        let start = std::time::Instant::now();
+        let runs = 5;
+        for _ in 0..runs {
+            assert_eq!(reducer.finalize().len(), 33);
+        }
+        eprintln!(
+            "finalize of 33 boards / 3300 cards: {:?} per run",
+            start.elapsed() / runs
+        );
     }
 }
