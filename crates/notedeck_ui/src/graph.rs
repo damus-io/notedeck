@@ -658,7 +658,7 @@ mod tests {
     /// snapshots, so `#[ignore]`d under plain `cargo test` and run via
     /// `scripts/snapshot-test`.
     #[test]
-    #[ignore]
+    #[ignore] // requires lavapipe — run via scripts/snapshot-test
     fn draw_edge_rasterizes_without_panicking() {
         let from_rect = Rect::from_min_size(Pos2::new(20.0, 20.0), vec2(120.0, 80.0));
         let to_rect = Rect::from_min_size(Pos2::new(20.0, 320.0), vec2(120.0, 80.0));

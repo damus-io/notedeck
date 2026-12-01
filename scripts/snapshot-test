@@ -18,6 +18,9 @@
 # re-records those pngs in the same commit, so the next card's `--update`
 # rewrites only its own.
 #
+# A suite is every snapshot test a crate has, found by its #[ignore] line (see
+# `snapshot_ignore` below), so a new test file or crate needs no entry here.
+#
 # --changed picks the suites through scripts/changed-crates: the crates the diff
 # touches and every crate that depends on them. With no base it is the
 # uncommitted work, which is what to run before committing.
@@ -184,36 +187,39 @@ ${update:+export UPDATE_SNAPSHOTS=1}
 # single crate only re-codegens what changed instead of the whole crate.
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-1}"
 
-# Each crate's snapshot suite:
+# A snapshot test is an #[ignore]d test whose #[ignore] line names lavapipe or
+# this script, e.g. `#[ignore] // requires lavapipe — run via
+# scripts/snapshot-test`. The script finds each crate's suite by that line (see
+# `snapshot_targets`), so a new test file, or a new crate, runs without being
+# listed here, and a test without it is never swept in.
+snapshot_ignore='#\[ignore.*(lavapipe|scripts/snapshot-test)'
+
+# What a crate's suite needs beyond the targets found for it:
 #   "<crate>|<extra cargo args>|<extra harness args>"
-# Running only the crate you're working on (scripts/snapshot-test
-# -p=notedeck_headway) skips the four unrelated release builds, which dominate
-# wall-clock time.
+# A crate that needs neither isn't listed.
 #
-# The harness args field is for `--skip`ping #[ignore]d tests that are not
-# lavapipe snapshot tests. `--ignored` with an empty filter sweeps in every
-# ignored test in the listed binaries, and a test that skips itself at runtime
-# is still reported as a pass — so anything ignored for a reason other than
-# lavapipe has to be excluded here or CI claims to have run it.
+# The harness args are for `--skip`ping #[ignore]d tests that are not lavapipe
+# snapshot tests but share a target with some. `--ignored` sweeps in every
+# ignored test in the targets it runs, and a test that skips itself at runtime
+# is still reported as a pass, so the script refuses to run a suite that would
+# sweep one in unskipped (see `unskipped_ignores`).
+#
+# Running only the crate you're working on (scripts/snapshot-test
+# -p=notedeck_headway) skips the unrelated builds, which dominate wall-clock
+# time.
 #
 # Each suite's `cargo test -p` resolves the crates it shares with the others
 # (chrome, columns, notedeck) with its own features, so each gets its own build
 # of them. They coexist, and a second run compiles nothing, only because none
 # of them is a cdylib: cargo keeps a single build of a path crate's cdylib, and
 # the suites took turns evicting it (crates/bin_testing/tests/cdylibs.rs).
-suites=(
-    "notedeck_chrome|--features auto-update,snapshot-testing --test ui_tests --test command_bar --test shot|"
-    "notedeck_ui|--test widget_tests --test chart_tests|"
+suite_args=(
+    "notedeck_chrome|--features auto-update,snapshot-testing|"
     # test_real_codex_*: live-backend tests gated on CODEX_LIVE_TEST, which CI
     # never sets. Swept in they returned early and counted as passes.
-    "notedeck_dave|--lib --test dave_button_tests --test ask_question_wrap_tests --test markdown_table_tests --test reference_chip_tests --test diff_view_tests --test chip_click_tests|--skip test_real_codex"
-    # nostrverse disabled for now (headway:notedeck/jaguar-deliver-margin): the
-    # crate is deprioritized, and snapshot_demo_scene downloads wall.glb from
-    # jb55.com at test time, so a dead cert or server fails CI. Re-enable once
-    # the test loads an offline fixture or a placeholder mesh instead.
-    # "notedeck_nostrverse|--test snapshot_tests|"
+    "notedeck_dave||--skip test_real_codex"
     # Not a snapshot: renders a model view on lavapipe and compares pixels.
-    "renderbud|--features egui,test-util --lib|"
+    "renderbud|--features egui,test-util|"
     # --test-threads=1 --nocapture: this suite intermittently dies with SIGILL
     # on CI's x86_64 lavapipe (headway:notedeck/man-eight-damp), taking the
     # run's real result with it.
@@ -233,13 +239,69 @@ suites=(
     # Keep until the fault is understood; it has never reproduced locally,
     # including 100+ runs on aarch64 lavapipe both pinned to two cores and
     # unpinned across 18.
-    "notedeck_headway|--test snapshot_tests|--test-threads=1 --nocapture"
-    "notedeck_notebook|--test snapshot_tests|"
-    "notedeck_horizon|--test snapshot_tests|"
-    "notedeck_cashflow|--test snapshot_tests --test hud_gallery --test categories --test trends --test overview --test journal --test projects --test transactions --test settings --test goals --test adventure --test detail|"
-    # dashboard disabled for now: can't seem to regenerate its snapshots
-    # "notedeck_dashboard|--features snapshot-testing --test snapshot_tests|"
+    "notedeck_headway||--test-threads=1 --nocapture"
 )
+
+# Crates whose snapshot tests are switched off, each with why.
+disabled=(
+    # nostrverse (headway:notedeck/jaguar-deliver-margin): the crate is
+    # deprioritized, and snapshot_demo_scene downloads wall.glb from jb55.com
+    # at test time, so a dead cert or server fails CI. Re-enable once the test
+    # loads an offline fixture or a placeholder mesh instead.
+    notedeck_nostrverse
+    # dashboard: can't seem to regenerate its snapshots.
+    notedeck_dashboard
+)
+
+# The cargo target args that run a crate's snapshot tests: `--lib` when src/
+# holds one, and `--test <name>` for each tests/<name>.rs or
+# tests/<name>/main.rs that does. Empty when the crate has none.
+snapshot_targets() {
+    local dir="$1" file name targets=""
+    if grep -rqE --include='*.rs' "$snapshot_ignore" "$dir/src" 2>/dev/null; then
+        targets=" --lib"
+    fi
+    for file in "$dir"/tests/*.rs "$dir"/tests/*/main.rs; do
+        [[ -f "$file" ]] || continue
+        grep -qE "$snapshot_ignore" "$file" || continue
+        name="${file#"$dir/tests/"}"
+        name="${name%.rs}"
+        name="${name%/main}"
+        targets="$targets --test $name"
+    done
+    echo "$targets"
+}
+
+# The #[ignore]d tests in a crate's snapshot targets that aren't snapshot tests
+# and that no `--skip` in its harness args names, one per line: `--ignored`
+# would run them as if they were.
+unskipped_ignores() {
+    local dir="$1" targets="$2" harness_args="$3" files=() file test skip arg next=""
+    [[ " $targets " == *" --lib "* ]] && while IFS= read -r file; do
+        files+=("$file")
+    done < <(grep -rlE --include='*.rs' '#\[ignore' "$dir/src")
+    for arg in $targets; do
+        [[ "$next" == 1 ]] && for file in "$dir/tests/$arg.rs" "$dir/tests/$arg/main.rs"; do
+            [[ -f "$file" ]] && files+=("$file")
+        done
+        next=""
+        [[ "$arg" == --test ]] && next=1
+    done
+    [[ ${#files[@]} -gt 0 ]] || return 0
+    # the fn after each #[ignore] line that names neither lavapipe nor this script
+    awk '/^[ \t]*#\[ignore/ { pending = ($0 !~ /lavapipe|scripts\/snapshot-test/) }
+         pending && match($0, /fn [A-Za-z0-9_]+/) {
+             print substr($0, RSTART + 3, RLENGTH - 3); pending = 0 }' "${files[@]}" |
+        while IFS= read -r test; do
+            next="" skip=""
+            for arg in $harness_args; do
+                [[ "$next" == 1 && "$test" == *"$arg"* ]] && skip=1
+                next=""
+                [[ "$arg" == --skip ]] && next=1
+            done
+            [[ -n "$skip" ]] || echo "$test"
+        done
+}
 
 # Snapshot tests are #[ignore]d by default so they don't run during
 # normal `cargo test`. The --ignored flag runs only those tests.
@@ -298,12 +360,32 @@ preview_suite() {
 failed=()
 stale=()
 previews=()
-for suite in "${suites[@]}"; do
-    IFS='|' read -r crate cargo_args harness_args <<< "$suite"
+ran=()
+refused=()
+for dir in "$repo"/crates/*/; do
+    dir="${dir%/}"
+    crate="${dir##*/}"
     if [[ -n "${only// /}" && " $only " != *" $crate "* ]]; then
         continue
     fi
-    dir="$repo/crates/$crate"
+    case " ${disabled[*]} " in *" $crate "*) continue ;; esac
+    targets="$(snapshot_targets "$dir")"
+    [[ -n "$targets" ]] || continue
+    cargo_args="" harness_args=""
+    for suite in "${suite_args[@]}"; do
+        [[ "${suite%%|*}" == "$crate" ]] && IFS='|' read -r _ cargo_args harness_args <<< "$suite"
+    done
+    sweeps="$(unskipped_ignores "$dir" "$targets" "$harness_args")"
+    if [[ -n "$sweeps" ]]; then
+        refused+=("$crate")
+        echo "error: $crate: --ignored would run these as snapshot tests:" >&2
+        sed 's/^/  /' <<< "$sweeps" >&2
+        echo "  name lavapipe on their #[ignore] line if they are, or --skip them in suite_args" >&2
+        continue
+    fi
+    ran+=("$crate")
+    cargo_args="$cargo_args$targets"
+    echo "== $crate:$targets" >&2
     if [[ -n "$preview" ]]; then
         preview_suite "$crate" "$release" "$cargo_args" "$harness_args" "$dir" || failed+=("$crate")
         continue
@@ -322,6 +404,19 @@ for suite in "${suites[@]}"; do
     done < <(find "$dir" -path '*/snapshots/*' -name '*.new.png' | sort)
 done
 
+# A crate named with -p that has no snapshot test (a typo, or one switched off
+# above) would otherwise pass having run nothing.
+if [[ -z "$changed" ]]; then
+    for crate in $only; do
+        case " ${ran[*]-} ${refused[*]-} " in *" $crate "*) continue ;; esac
+        case " ${disabled[*]} " in
+            *" $crate "*) echo "error: $crate's snapshot tests are switched off (see \`disabled\`)" >&2 ;;
+            *) echo "error: $crate has no snapshot test (an #[ignore] naming lavapipe)" >&2 ;;
+        esac
+        refused+=("$crate")
+    done
+fi
+
 if [[ -n "$preview" ]]; then
     echo >&2
     echo "${#previews[@]} preview pngs (host GPU, not lavapipe: look, don't commit):" >&2
@@ -332,10 +427,12 @@ if [[ -n "$preview" ]]; then
         echo "suites with a failing test (a preview never fails on pixels): ${failed[*]}" >&2
         exit 1
     fi
+    [[ ${#refused[@]} -eq 0 ]] || exit 1
     exit 0
 fi
 
 if [[ ${#failed[@]} -eq 0 ]]; then
+    [[ ${#refused[@]} -eq 0 ]] || exit 1
     exit 0
 fi
 
