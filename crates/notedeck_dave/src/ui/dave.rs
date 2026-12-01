@@ -33,6 +33,7 @@ use bitflags::bitflags;
 use claude_agent_sdk_rs::PermissionMode;
 use egui::{Align, Key, KeyboardShortcut, Layout, Modifiers};
 use nostrdb::Transaction;
+use notedeck::tokens::COPY_BUTTON_SIZE;
 use notedeck::{tr, AppContext, Localization, NoteAction, NoteContext};
 use notedeck_ui::{icons::search_icon, NoteOptions};
 use std::collections::HashMap;
@@ -104,6 +105,9 @@ pub struct DaveUi<'a> {
     git_status: Option<&'a mut GitStatusCache>,
     /// Session details for header display
     details: Option<&'a SessionDetails>,
+    /// The session's `agentium:<word-id>` ref, which the header's copy button
+    /// copies. `None` (a plain chat) draws no button.
+    session_ref: Option<&'a str>,
     /// Color for the notification dot on the mobile hamburger icon,
     /// derived from FocusPriority of the next focus queue entry.
     status_dot_color: Option<egui::Color32>,
@@ -357,6 +361,7 @@ impl<'a> DaveUi<'a> {
             ai_mode,
             git_status: None,
             details: None,
+            session_ref: None,
             status_dot_color: None,
             composer_block: None,
             context_window: crate::messages::context_window_for_model(None),
@@ -541,6 +546,12 @@ impl<'a> DaveUi<'a> {
 
     pub fn details(mut self, details: &'a SessionDetails) -> Self {
         self.details = Some(details);
+        self
+    }
+
+    /// The session's `agentium:<word-id>` ref, for the header's copy button.
+    pub fn session_ref(mut self, session_ref: &'a str) -> Self {
+        self.session_ref = Some(session_ref);
         self
     }
 
@@ -740,10 +751,13 @@ impl<'a> DaveUi<'a> {
                         ui.set_clip_rect(details_rect);
                         session_header_ui(
                             ui,
-                            details,
-                            self.backend_type,
-                            self.profile_label,
-                            self.flags.contains(DaveUiFlags::IsSubagent),
+                            HeaderSession {
+                                details,
+                                backend_type: self.backend_type,
+                                profile_label: self.profile_label,
+                                is_subagent: self.flags.contains(DaveUiFlags::IsSubagent),
+                                session_ref: self.session_ref,
+                            },
                             refs.as_mut(),
                             walltime.as_ref().map(|w| w.text.clone()),
                         )
@@ -752,17 +766,21 @@ impl<'a> DaveUi<'a> {
 
                 // One hover over the whole header, so the title's chip keeps
                 // its own: the walltime's where the pointer is over it, else
-                // the full cwd.
+                // the full cwd, and nothing over the copy button, whose own
+                // hover names the ref it copies.
                 let hover_resp = ui.interact(
                     details_rect,
                     egui::Id::unique("session_header_hover"),
                     egui::Sense::hover(),
                 );
-                let over_walltime = truncation
-                    .walltime_rect
-                    .zip(hover_resp.hover_pos())
-                    .is_some_and(|(rect, pos)| rect.contains(pos));
-                if let (true, Some(walltime)) = (over_walltime, walltime) {
+                let over = |rect: Option<egui::Rect>| {
+                    rect.zip(hover_resp.hover_pos())
+                        .is_some_and(|(rect, pos)| rect.contains(pos))
+                };
+                let over_walltime = over(truncation.walltime_rect);
+                if over(truncation.copy_rect) {
+                    // The button's tooltip is the only one.
+                } else if let (true, Some(walltime)) = (over_walltime, walltime) {
                     hover_resp.on_hover_text_at_pointer(walltime.hover);
                 } else if let Some(cwd) = &truncation.full {
                     hover_resp.on_hover_text_at_pointer(cwd);
@@ -4646,11 +4664,12 @@ fn toggle_badges_ui(
     action
 }
 
-/// What the session header drew that its hover reads: the full cwd, and
-/// where the walltime is.
+/// What the session header drew that its hover reads: the full cwd, where
+/// the walltime is, and where the copy button is (which has its own hover).
 pub(crate) struct HeaderCwd {
     full: Option<String>,
     walltime_rect: Option<egui::Rect>,
+    copy_rect: Option<egui::Rect>,
 }
 
 /// What a subagent's header adds to its subtitle: the model, cwd and mode
@@ -4659,6 +4678,21 @@ const SUBAGENT_INHERITS: &str = "inherited from its parent";
 
 /// Font of the header's title line.
 const HEADER_TITLE_SIZE: f32 = 13.0;
+
+/// The session the chat header draws: its details and what the header shows
+/// beside them.
+#[derive(Clone, Copy)]
+pub(crate) struct HeaderSession<'a> {
+    pub details: &'a SessionDetails,
+    pub backend_type: BackendType,
+    /// The label of the backend profile the session runs under, if any.
+    pub profile_label: Option<&'a str>,
+    /// A Claude subagent's virtual session: the subtitle says what it inherits.
+    pub is_subagent: bool,
+    /// The session's `agentium:<word-id>` ref, copied by the button after the
+    /// title. `None` (a plain chat) draws no button.
+    pub session_ref: Option<&'a str>,
+}
 
 /// Draw the chat header: the backend icon, the session's title, and a
 /// subtitle of its agent spec's slug (`details.agent_spec`), backend
@@ -4669,18 +4703,26 @@ const HEADER_TITLE_SIZE: f32 = 13.0;
 /// chip, through the session list's [`title_with_refs_ui`], so the header
 /// shows the card's live status and title rather than the raw ref. A click
 /// on the chip opens the card in headway.
+///
+/// With a `session_ref`, the title is followed by its
+/// [`copy_ref_button`](notedeck_ui::copy_ref_button).
 pub(crate) fn session_header_ui(
     ui: &mut egui::Ui,
-    details: &SessionDetails,
-    backend_type: BackendType,
-    profile_label: Option<&str>,
-    is_subagent: bool,
+    session: HeaderSession<'_>,
     refs: Option<&mut TitleRefs<'_, '_>>,
     walltime: Option<egui::WidgetText>,
 ) -> HeaderCwd {
+    let HeaderSession {
+        details,
+        backend_type,
+        profile_label,
+        is_subagent,
+        session_ref,
+    } = session;
     let mut header_cwd = HeaderCwd {
         full: None,
         walltime_rect: None,
+        copy_rect: None,
     };
 
     ui.horizontal(|ui| {
@@ -4693,7 +4735,7 @@ pub(crate) fn session_header_ui(
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
 
-            header_title_ui(ui, details.display_title(), refs);
+            header_cwd.copy_rect = header_title_ui(ui, details.display_title(), refs, session_ref);
 
             // Subtitle line: model + cwd
             let model_text = details.display_model();
@@ -4775,10 +4817,36 @@ fn subtitle_ui(
     .into()
 }
 
-/// The header's title line: `title` with its references drawn as their
+/// The header's title line: `title`, then the copy button for the session's
+/// `session_ref` when it has one. Returns where the button went.
+fn header_title_ui(
+    ui: &mut egui::Ui,
+    title: &str,
+    refs: Option<&mut TitleRefs<'_, '_>>,
+    session_ref: Option<&str>,
+) -> Option<egui::Rect> {
+    let Some(session_ref) = session_ref else {
+        header_title_text_ui(ui, title, refs);
+        return None;
+    };
+    let row = ui.horizontal(|ui| {
+        // The title gives up the button's room, so a long one truncates
+        // before the button rather than pushing it out of the header.
+        let gap = ui.spacing().item_spacing.x;
+        let room = (ui.available_width() - COPY_BUTTON_SIZE - gap).max(0.0);
+        ui.scope(|ui| {
+            ui.set_max_width(room);
+            header_title_text_ui(ui, title, refs);
+        });
+        notedeck_ui::copy_ref_button(ui, session_ref).rect
+    });
+    Some(row.inner)
+}
+
+/// The header title's text: `title` with its references drawn as their
 /// chips when `refs` is given and the title holds one, else plain text,
 /// end-truncated.
-fn header_title_ui(ui: &mut egui::Ui, title: &str, refs: Option<&mut TitleRefs<'_, '_>>) {
+fn header_title_text_ui(ui: &mut egui::Ui, title: &str, refs: Option<&mut TitleRefs<'_, '_>>) {
     let refs = refs.filter(|refs| {
         refs.note
             .registries
@@ -6355,11 +6423,121 @@ mod tests {
         let details = &session.details;
 
         let harness = Harness::new_ui(|ui| {
-            super::session_header_ui(ui, details, BackendType::OpenAI, None, false, None, None);
+            super::session_header_ui(
+                ui,
+                super::HeaderSession {
+                    details,
+                    backend_type: BackendType::OpenAI,
+                    profile_label: None,
+                    is_subagent: false,
+                    session_ref: None,
+                },
+                None,
+                None,
+            );
         });
         // The spec leads, then the rest of the subtitle after a "·".
         assert!(harness
             .query_by_label_contains("butler \u{00B7} ")
             .is_some());
+    }
+
+    /// A session with an agentium ref gets the header's copy button, and a
+    /// click copies the full `agentium:<word-id>`, never the bare word-id.
+    #[test]
+    fn the_header_copies_the_sessions_agentium_ref() {
+        use crate::backend::BackendType;
+        use crate::session::SessionManager;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut sessions = SessionManager::new();
+        let id = sessions.new_session(
+            std::path::PathBuf::from("/tmp/project"),
+            AiMode::Agentic,
+            BackendType::Claude,
+        );
+        let session_ref = sessions
+            .get(id)
+            .and_then(|session| session.agentic.as_ref())
+            .expect("agentic")
+            .session_ref()
+            .to_owned();
+        assert!(session_ref.starts_with("agentium:"));
+        let copied: Rc<RefCell<Vec<String>>> = Rc::default();
+
+        let mut harness = Harness::new_ui({
+            let session_ref = session_ref.clone();
+            let copied = copied.clone();
+            move |ui| {
+                super::session_header_ui(
+                    ui,
+                    super::HeaderSession {
+                        details: &sessions.get(id).expect("session").details,
+                        backend_type: BackendType::Claude,
+                        profile_label: None,
+                        is_subagent: false,
+                        session_ref: Some(&session_ref),
+                    },
+                    None,
+                    None,
+                );
+                copied.borrow_mut().extend(ui.ctx().output(|out| {
+                    out.commands
+                        .iter()
+                        .filter_map(|cmd| match cmd {
+                            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                }));
+            }
+        });
+        harness.run();
+        let label = format!("Copy {session_ref}");
+        harness.get_by_label(&label).click();
+        harness.run();
+        assert_eq!(*copied.borrow(), vec![session_ref]);
+    }
+
+    /// The chat view's header with the session's ref copy button after its
+    /// title.
+    #[test]
+    #[ignore] // requires lavapipe — run via scripts/snapshot-test
+    fn snapshot_session_header_copy_ref() {
+        use crate::backend::BackendType;
+        use crate::session::SessionManager;
+
+        let mut sessions = SessionManager::new();
+        let id = sessions.new_session(
+            std::path::PathBuf::from("/tmp/project"),
+            AiMode::Agentic,
+            BackendType::Claude,
+        );
+        let session = sessions.get_mut(id).expect("session");
+        session.details.title = "refactor auth module".to_owned();
+        session.details.hostname = "monad".to_owned();
+
+        let mut harness = notedeck::test_harness::with_notedeck_style(
+            Harness::builder()
+                .with_size(egui::vec2(360.0, 44.0))
+                .renderer(notedeck::software_renderer())
+                .build_ui(move |ui| {
+                    super::session_header_ui(
+                        ui,
+                        super::HeaderSession {
+                            details: &sessions.get(id).expect("session").details,
+                            backend_type: BackendType::Claude,
+                            profile_label: None,
+                            is_subagent: false,
+                            session_ref: Some("agentium:maple-river-canyon"),
+                        },
+                        None,
+                        None,
+                    );
+                }),
+        );
+        harness.run();
+        harness.snapshot("dave_session_header_copy_ref");
     }
 }

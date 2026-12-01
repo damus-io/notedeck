@@ -1954,7 +1954,11 @@ mod tests {
             AiMode::Agentic,
             BackendType::Claude,
         );
-        session.agentic.as_mut().unwrap().event_id = "subagent-publish".to_string();
+        session
+            .agentic
+            .as_mut()
+            .unwrap()
+            .set_event_id("subagent-publish".to_string());
 
         handle_subagent_spawned(
             &mut session,

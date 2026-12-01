@@ -243,6 +243,7 @@ fn build_dave_ui<'a>(session: &'a mut ChatSession, chat: &ChatViewContext<'a>) -
         let is_compacting = agentic.is_compacting();
         ui_builder = ui_builder
             .permission_message_state(agentic.permission_message_state)
+            .session_ref(&agentic.session_ref)
             .question_answers(&mut agentic.question_answers)
             .question_index(&mut agentic.question_index)
             .is_compacting(is_compacting)
@@ -2195,7 +2196,7 @@ mod tests {
             .get_mut(id)
             .and_then(|session| session.agentic.as_mut())
             .unwrap()
-            .event_id = "inspector-test-session".into();
+            .set_event_id("inspector-test-session".into());
         SessionViewState {
             host: notedeck_testing::TestHost::new(),
             session_manager,

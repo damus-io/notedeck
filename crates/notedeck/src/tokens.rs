@@ -54,6 +54,16 @@ pub const CLOSE_BUTTON_SIZE: f32 = 18.0;
 /// The x glyph inside it (8px across), drawn at [`STROKE_MEDIUM`]
 pub const CLOSE_GLYPH_SIZE: f32 = 8.0;
 
+// --- Copy Button ---
+
+/// A copy-ref button's square (18px), the same as a [`CLOSE_BUTTON_SIZE`] so
+/// the two sit together in a row
+pub const COPY_BUTTON_SIZE: f32 = 18.0;
+/// The share-style glyph inside it (12px tall), drawn at [`STROKE_MEDIUM`]
+pub const COPY_GLYPH_SIZE: f32 = 12.0;
+/// How long a copy button shows its check mark after a copy, in seconds
+pub const COPIED_ACK_SECS: f64 = 1.5;
+
 // --- Profile Picture Sizes ---
 
 /// Small profile pic (24px) — inline mentions, compact lists

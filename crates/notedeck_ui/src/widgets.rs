@@ -2,8 +2,9 @@ use crate::anim::{AnimationHelper, ICON_EXPANSION_MULTIPLE};
 use crate::icons::search_icon;
 use egui::{emath::GuiRounding, Align, CornerRadius, Label, Pos2, RichText, Stroke, TextEdit};
 use notedeck::tokens::{
-    CLOSE_BUTTON_SIZE, CLOSE_GLYPH_SIZE, EYEBROW_SIZE, EYEBROW_TRACKING, RADIUS_MD, RADIUS_PILL,
-    RADIUS_SM, SPACING_SM, SPACING_XS, STROKE_MEDIUM, STROKE_THIN,
+    CLOSE_BUTTON_SIZE, CLOSE_GLYPH_SIZE, COPIED_ACK_SECS, COPY_BUTTON_SIZE, COPY_GLYPH_SIZE,
+    EYEBROW_SIZE, EYEBROW_TRACKING, RADIUS_MD, RADIUS_PILL, RADIUS_SM, SPACING_SM, SPACING_XS,
+    STROKE_MEDIUM, STROKE_THIN,
 };
 use notedeck::{ColorTheme, InlineChrome, NotedeckTextStyle};
 
@@ -510,4 +511,130 @@ pub fn close_button(ui: &mut egui::Ui) -> egui::Response {
     );
 
     response
+}
+
+/// When a [`copy_ref_button`] last copied, in `egui` input time, kept in the
+/// button's temp data while its check mark shows.
+#[derive(Clone, Copy)]
+struct CopiedAt(f64);
+
+/// The standard button for copying a reference (`agentium:<word-id>`,
+/// `headway:<board>/<word-id>`, a `nostr:` URI) to the clipboard, laid out in
+/// the current row: a painted share-style glyph, a box with an arrow out of its
+/// top, in a [`COPY_BUTTON_SIZE`] square.
+///
+/// Quiet at rest like [`close_button`]: the glyph in the weak text colour with
+/// nothing behind it; hovered, the full text colour over a rounded
+/// `weak_bg_fill`. A click copies `text` and, for [`COPIED_ACK_SECS`], draws a
+/// check mark in the theme's success colour instead of the glyph, so the copy
+/// is acknowledged where the pointer is. Hovering shows `text` itself, so what
+/// will be copied is never a guess. Its accessible name is "Copy `text`".
+///
+/// Copy `text` once and lend it every frame: the button takes `&str` and only
+/// allocates on the click that copies (and in the tooltip and accessibility
+/// tree, which are built only when shown).
+pub fn copy_ref_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let (_, rect) = ui.allocate_space(egui::Vec2::splat(COPY_BUTTON_SIZE));
+    copy_ref_button_at(ui, rect, text)
+}
+
+/// [`copy_ref_button`] drawn at `rect` (a [`COPY_BUTTON_SIZE`] square) rather
+/// than laid out in the row: for a button that comes and goes over something
+/// already drawn, like a hovered list row's. It takes no layout room and no
+/// auto id, so the widgets after it keep their ids whether it shows or not.
+pub fn copy_ref_button_at(ui: &mut egui::Ui, rect: egui::Rect, text: &str) -> egui::Response {
+    // Keyed by what it copies rather than by its place in the layout, so the
+    // check mark stays with its reference when the widgets around it come and
+    // go (a row's hover-only button).
+    let id = ui.scope_id().with(("copy_ref_button", text));
+    let response = ui
+        .interact(rect, id, egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let now = ui.input(|i| i.time);
+    if response.clicked() {
+        ui.ctx().copy_text(text.to_owned());
+        ui.data_mut(|d| d.insert_temp(id, CopiedAt(now)));
+    }
+    let copied_at = ui.data(|d| d.get_temp::<CopiedAt>(id));
+    let copied_for = copied_at
+        .map(|CopiedAt(at)| now - at)
+        .filter(|age| *age < COPIED_ACK_SECS);
+    match copied_for {
+        Some(age) => ui
+            .ctx()
+            .request_repaint_after_secs((COPIED_ACK_SECS - age) as f32),
+        None if copied_at.is_some() => ui.data_mut(|d| d.remove::<CopiedAt>(id)),
+        None => {}
+    }
+
+    ui.ctx().accesskit_node_builder(id, |node| {
+        node.set_role(egui::accesskit::Role::Button);
+        node.set_label(format!("Copy {text}"));
+    });
+    let response = response.on_hover_ui(|ui| {
+        ui.label(RichText::new(text).monospace());
+    });
+
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let visuals = ui.visuals();
+    let backdrop = if response.is_pointer_button_down_on() {
+        Some(visuals.widgets.active.weak_bg_fill)
+    } else if response.hovered() {
+        Some(visuals.widgets.hovered.weak_bg_fill)
+    } else {
+        None
+    };
+    let painter = ui.painter();
+    if let Some(fill) = backdrop {
+        painter.rect_filled(rect, RADIUS_SM, fill);
+    }
+    let center = rect
+        .center()
+        .round_to_pixel_center(ui.ctx().pixels_per_point());
+    if copied_for.is_some() {
+        let color = ColorTheme::current(ui.ctx()).success;
+        paint_check_mark(painter, center, COPY_GLYPH_SIZE, color);
+    } else {
+        let color = if backdrop.is_some() {
+            visuals.text_color()
+        } else {
+            visuals.weak_text_color()
+        };
+        paint_share_glyph(painter, center, COPY_GLYPH_SIZE, color);
+    }
+
+    response
+}
+
+/// Paint the share-style glyph [`copy_ref_button`] draws, `size` tall and
+/// centered on `center`: an open-topped box with an arrow rising out of its
+/// middle. Straight segments rather than a path, so it allocates nothing.
+pub fn paint_share_glyph(painter: &egui::Painter, center: Pos2, size: f32, color: egui::Color32) {
+    let s = size / 12.0;
+    let p = |x: f32, y: f32| center + egui::vec2(x * s, y * s);
+    let stroke = Stroke::new(STROKE_MEDIUM, color);
+    // The box: its top edge broken around the arrow's shaft.
+    let (left, right, top, bottom) = (-4.5, 4.5, -1.0, 6.0);
+    painter.line_segment([p(-1.75, top), p(left, top)], stroke);
+    painter.line_segment([p(left, top), p(left, bottom)], stroke);
+    painter.line_segment([p(left, bottom), p(right, bottom)], stroke);
+    painter.line_segment([p(right, bottom), p(right, top)], stroke);
+    painter.line_segment([p(right, top), p(1.75, top)], stroke);
+    // The arrow: a shaft from the box's middle up past its top, and its head.
+    painter.line_segment([p(0.0, 2.5), p(0.0, -6.0)], stroke);
+    painter.line_segment([p(-2.5, -3.5), p(0.0, -6.0)], stroke);
+    painter.line_segment([p(2.5, -3.5), p(0.0, -6.0)], stroke);
+}
+
+/// Paint a check mark `size` across centered on `center`: a copy button's
+/// acknowledgement.
+fn paint_check_mark(painter: &egui::Painter, center: Pos2, size: f32, color: egui::Color32) {
+    let s = size / 12.0;
+    let p = |x: f32, y: f32| center + egui::vec2(x * s, y * s);
+    let stroke = Stroke::new(STROKE_MEDIUM * 1.25, color);
+    painter.line_segment([p(-4.5, 0.5), p(-1.5, 3.5)], stroke);
+    painter.line_segment([p(-1.5, 3.5), p(4.5, -3.5)], stroke);
 }

@@ -1074,7 +1074,7 @@ impl Dave {
             return;
         };
         if let Some(agentic) = &mut session.agentic {
-            agentic.event_id = claude_sid.to_string();
+            agentic.set_event_id(claude_sid.to_string());
             if let (Some(root), Some(last)) = (loaded.root_note_id, loaded.last_note_id) {
                 agentic.live_threading.seed(root, last);
             }
@@ -1218,7 +1218,7 @@ fn is_session_remote(hostname: &str, cwd: &str, local_hostname: &str) -> bool {
 /// This is the single place that turns "a state event + its conversation" into a
 /// live [`ChatSession`], shared by startup restore, relay discovery, the session
 /// picker resume, and `agentium resume`. Getting it right in one spot is what
-/// keeps a resumed session's Nostr **identity** intact — `agentic.event_id` is
+/// keeps a resumed session's Nostr **identity** intact — `agentic.event_session_id()` is
 /// repointed at the d-tag so future state events keep the same `agentium:` ref
 /// (and, for a tombstoned session, a later active publish revives it) — and its
 /// **history** present (chat, threading seed, permission state, delivered set).
@@ -1304,7 +1304,7 @@ fn hydrate_session_from_state(
     if let Some(agentic) = &mut session.agentic {
         // Restore the event_id from the d-tag so published state events keep
         // using the same Nostr identity.
-        agentic.event_id = state.claude_session_id.clone();
+        agentic.set_event_id(state.claude_session_id.clone());
 
         // The cli_session tag holds the real CLI id for `claude --resume`. An
         // empty value means the backend never started (nothing to resume, so we
@@ -1449,13 +1449,18 @@ mod tests {
         };
 
         let session = manager.get_mut(sid).unwrap();
-        let fresh_event_id = session.agentic.as_ref().unwrap().event_id.clone();
+        let fresh_event_id = session
+            .agentic
+            .as_ref()
+            .unwrap()
+            .event_session_id()
+            .to_owned();
         hydrate_session_from_state(session, &state, loaded, "my-host");
 
         let agentic = manager.get_mut(sid).unwrap().agentic.as_ref().unwrap();
         // Identity is repointed off the fresh UUID onto the persisted d-tag.
-        assert_ne!(agentic.event_id, fresh_event_id);
-        assert_eq!(agentic.event_id, "dead-dtag");
+        assert_ne!(agentic.event_session_id(), fresh_event_id);
+        assert_eq!(agentic.event_session_id(), "dead-dtag");
         // The real CLI id is what `claude --resume` needs.
         assert_eq!(agentic.resume_session_id.as_deref(), Some("cli-uuid-123"));
         // History installed as delivered so live polling won't double-append it.
@@ -1515,7 +1520,7 @@ mod tests {
         hydrate_session_from_state(session, &state, loaded, "my-host");
 
         let agentic = manager.get_mut(sid).unwrap().agentic.as_ref().unwrap();
-        assert_eq!(agentic.event_id, "dead-dtag");
+        assert_eq!(agentic.event_session_id(), "dead-dtag");
         assert_eq!(agentic.resume_session_id, None);
     }
 
@@ -1931,7 +1936,8 @@ mod tests {
             .expect("session materialized");
         let agentic = session.agentic.as_ref().unwrap();
         assert_eq!(
-            agentic.event_id, sid,
+            agentic.event_session_id(),
+            sid,
             "keeps the original d-tag identity (revive in place)"
         );
         assert_eq!(

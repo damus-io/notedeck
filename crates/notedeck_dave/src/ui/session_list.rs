@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use egui::{Align, Color32, Layout, Pos2, Sense};
 use nostrdb::Transaction;
+use notedeck::tokens::COPY_BUTTON_SIZE;
 use notedeck::NoteContext;
 
 use crate::agent_status::{paint_status_bar, stale_color, AgentStatus, STATUS_BAR_WIDTH};
@@ -327,6 +328,7 @@ impl<'a, 'n> SessionListUi<'a, 'n> {
                     git_lines: place.cwd.and_then(|_| git_lines(session)),
                     own_bar: place.own_bar,
                     spec: session.details.agent_spec.as_deref(),
+                    session_ref: session.agentic.as_ref().map(|a| a.session_ref()),
                 },
             ),
             _ => self.chat_row_ui(
@@ -559,7 +561,28 @@ impl<'a, 'n> SessionListUi<'a, 'n> {
                 egui::pos2(rect.right() - title_right, title_top + title_height / 2.0);
             paint_spec_tag(ui, spec, right_center) + SPEC_TAG_GAP
         });
-        let title_max_width = rect.width() - text_start_x - title_right - spec_width;
+        // A hovered row offers its ref's copy button at the end of the title
+        // line; the title gives up the room it takes while it shows.
+        let copy_width = row
+            .session_ref
+            .filter(|_| response.contains_pointer())
+            .map_or(0.0, |session_ref| {
+                let right = rect.right() - title_right - spec_width;
+                let button = egui::Rect::from_min_size(
+                    egui::pos2(
+                        right - COPY_BUTTON_SIZE,
+                        title_top + (title_height - COPY_BUTTON_SIZE) / 2.0,
+                    ),
+                    egui::Vec2::splat(COPY_BUTTON_SIZE),
+                );
+                // Placed, not laid out: it takes no room in the list and no
+                // auto id, so rows below keep their ids whether or not this
+                // one is hovered (a shifted id turns a click into its
+                // neighbour's).
+                notedeck_ui::widgets::copy_ref_button_at(ui, button, session_ref);
+                COPY_BUTTON_SIZE + SPEC_TAG_GAP
+            });
+        let title_max_width = rect.width() - text_start_x - title_right - spec_width - copy_width;
         self.title_ui(
             ui,
             row.title,
@@ -881,6 +904,9 @@ struct AgentRow<'s> {
     /// The agent spec the session runs under (its slug, e.g. `butler`),
     /// drawn as a tag at the end of the title line.
     spec: Option<&'s str>,
+    /// The session's `agentium:<word-id>` ref, copied by the button the row
+    /// shows at the end of its title line while hovered.
+    session_ref: Option<&'s str>,
 }
 
 /// Left padding of a row's text, past the status bar.
@@ -3167,6 +3193,7 @@ mod tests {
             git_lines: None,
             own_bar: true,
             spec: None,
+            session_ref: None,
         }
     }
 
@@ -3204,6 +3231,74 @@ mod tests {
         let mut harness = agent_row_harness(None, None);
         harness.run();
         harness.snapshot("agent_row_clean");
+    }
+
+    /// The ref the copy-button row tests give their row.
+    const ROW_REF: &str = "agentium:maple-river-canyon";
+
+    /// A standalone agentic row with a ref to copy, its dot and git +/-
+    /// showing so the button is seen to fit beside them. `render` gives it the
+    /// software renderer a snapshot needs.
+    fn copy_ref_row_harness(render: bool) -> Harness<'static> {
+        let builder = Harness::builder().with_size(egui::Vec2::new(260.0, 56.0));
+        let builder = if render {
+            builder.renderer(notedeck::software_renderer())
+        } else {
+            builder
+        };
+        notedeck::test_harness::with_notedeck_style(builder.build_ui(|ui| {
+            let mut session_manager = SessionManager::new();
+            let id = session_manager.new_session(
+                PathBuf::from("/tmp/project"),
+                AiMode::Agentic,
+                BackendType::Claude,
+            );
+            let focus_queue = FocusQueue::new();
+            let collapse_state = CollapseState::new();
+            let list =
+                SessionListUi::new(&mut session_manager, &focus_queue, &collapse_state, false);
+            list.agent_row_ui(
+                ui,
+                AgentRow {
+                    cwd_display: Some("~/src/notedeck-wt"),
+                    queue_priority: Some(FocusPriority::NeedsInput),
+                    git_lines: Some(GitLines {
+                        added: 142,
+                        deleted: 37,
+                    }),
+                    session_ref: Some(ROW_REF),
+                    ..test_row(id, "refactor auth module", AgentStatus::NeedsInput)
+                },
+            );
+        }))
+    }
+
+    /// A row offers its session's ref copy button only while the pointer is
+    /// over it, so the sidebar stays quiet at rest.
+    #[test]
+    fn a_hovered_row_offers_its_ref_copy_button() {
+        let mut harness = copy_ref_row_harness(false);
+        harness.run();
+        let label = format!("Copy {ROW_REF}");
+        assert!(
+            harness.query_by_label(&label).is_none(),
+            "a row at rest shows no copy button"
+        );
+        harness.hover_at(egui::pos2(60.0, 20.0));
+        harness.run();
+        assert!(
+            harness.query_by_label(&label).is_some(),
+            "a hovered row offers its ref's copy button"
+        );
+    }
+
+    #[test]
+    #[ignore] // requires lavapipe — run via scripts/snapshot-test
+    fn snapshot_agent_row_copy_ref_hovered() {
+        let mut harness = copy_ref_row_harness(true);
+        harness.hover_at(egui::pos2(60.0, 20.0));
+        harness.run();
+        harness.snapshot("agent_row_copy_ref_hovered");
     }
 
     /// Render a grouped agentic row with a given status/title in isolation, so the
@@ -3759,10 +3854,13 @@ mod tests {
             };
             crate::ui::dave::session_header_ui(
                 ui,
-                details,
-                BackendType::Claude,
-                None,
-                false,
+                crate::ui::dave::HeaderSession {
+                    details,
+                    backend_type: BackendType::Claude,
+                    profile_label: None,
+                    is_subagent: false,
+                    session_ref: None,
+                },
                 Some(&mut refs),
                 None,
             );

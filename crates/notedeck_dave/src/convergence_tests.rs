@@ -168,7 +168,7 @@ impl Host {
             .agentic
             .as_mut()
             .unwrap()
-            .event_id = SESSION.to_string();
+            .set_event_id(SESSION.to_string());
         Host {
             sessions,
             sid,
@@ -707,7 +707,11 @@ impl Observer {
             BackendType::Claude,
         );
         session.source = SessionSource::Remote;
-        session.agentic.as_mut().unwrap().event_id = SESSION.to_string();
+        session
+            .agentic
+            .as_mut()
+            .unwrap()
+            .set_event_id(SESSION.to_string());
         Observer {
             session,
             appended_batches: 0,

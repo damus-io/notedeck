@@ -541,3 +541,72 @@ fn snapshot_text_selection() {
     h.run();
     h.snapshot("text_selection");
 }
+
+// ---------------------------------------------------------------------------
+// Copy-ref button
+// ---------------------------------------------------------------------------
+
+/// The ref the copy-button tests copy.
+const COPY_REF: &str = "agentium:maple-river-canyon";
+
+/// Every `CopyText` command `ctx` emitted this frame.
+fn copied_texts(ctx: &egui::Context) -> Vec<String> {
+    ctx.output(|out| {
+        out.commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+/// A click copies the whole text the button was given, and the button
+/// carries "Copy <text>" as its accessible name.
+#[test]
+fn copy_ref_button_copies_its_text() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let copied: Rc<RefCell<Vec<String>>> = Rc::default();
+    let sink = copied.clone();
+    let mut harness = Harness::new_ui(move |ui| {
+        notedeck_ui::copy_ref_button(ui, COPY_REF);
+        sink.borrow_mut().extend(copied_texts(ui.ctx()));
+    });
+    harness.run();
+    assert!(
+        copied.borrow().is_empty(),
+        "nothing is copied before a click"
+    );
+
+    let label = format!("Copy {COPY_REF}");
+    let button = harness.get_by_label(&label);
+    assert_eq!(button.accesskit_node().role(), Role::Button);
+    button.click();
+    harness.run();
+    assert_eq!(*copied.borrow(), vec![COPY_REF.to_owned()]);
+}
+
+/// The button at rest (left) and just after a copy, still hovered (right):
+/// the share glyph, then the check mark that acknowledges the copy.
+#[test]
+#[ignore] // requires lavapipe — run via scripts/snapshot-test
+fn snapshot_copy_ref_button() {
+    let mut h = notedeck::test_harness::with_notedeck_style(
+        Harness::builder()
+            .with_size(egui::Vec2::new(64.0, 32.0))
+            .renderer(notedeck::software_renderer())
+            .build_ui(|ui| {
+                ui.horizontal(|ui| {
+                    notedeck_ui::copy_ref_button(ui, "agentium:a-b-c");
+                    notedeck_ui::copy_ref_button(ui, COPY_REF);
+                });
+            }),
+    );
+    h.run();
+    h.get_by_label(&format!("Copy {COPY_REF}")).click();
+    h.run();
+    h.snapshot("copy_ref_button");
+}

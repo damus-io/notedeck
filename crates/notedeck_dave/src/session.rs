@@ -457,9 +457,20 @@ pub struct AgenticSessionData {
     /// remote viewer) has its own.
     pub runtime_allows: BTreeSet<RuntimeAllow>,
     /// Stable Nostr event identity for this session (d-tag for kind-31988
-    /// and kind-1988 events).  Generated at creation, never changes.
-    /// Separate from the Claude CLI session ID used for `--resume`.
-    pub event_id: String,
+    /// and kind-1988 events). Generated at creation; a restore or resume
+    /// replaces it with the identity it brings back (see
+    /// [`set_event_id`](Self::set_event_id)). Separate from the Claude CLI
+    /// session ID used for `--resume`.
+    event_id: String,
+    /// The session's sayable `agentium:<word-id>` ref, derived from
+    /// [`event_id`](Self::event_id) whenever that is set, so the header and
+    /// the sidebar can lend it to a copy button without formatting it each
+    /// frame. Read it, never write it: only
+    /// [`set_event_id`](Self::set_event_id) does, which keeps it in step with
+    /// the identity. Crate-visible (rather than only through
+    /// [`session_ref()`](Self::session_ref)) so a borrow of it can sit beside
+    /// `&mut` borrows of the other fields, as the chat view's builder needs.
+    pub(crate) session_ref: String,
     /// The last turn this session, as a `--child`, reported to its parent
     /// (see [`crate::child_report`]); `None` before its first report. A turn
     /// reports once, and only text written after the reported turn ended, so
@@ -519,7 +530,7 @@ impl AgenticSessionData {
     pub fn new(cwd: PathBuf) -> Self {
         let git_status = GitStatusCache::new(cwd.clone());
 
-        AgenticSessionData {
+        let mut data = AgenticSessionData {
             permissions: PermissionTracker::new(),
             permission_mode: PermissionMode::Auto,
             permission_message_state: PermissionMessageState::None,
@@ -538,9 +549,12 @@ impl AgenticSessionData {
             tail_order: None,
             fold_dirty: false,
             runtime_allows: BTreeSet::new(),
-            event_id: uuid::Uuid::new_v4().to_string(),
+            event_id: String::new(),
+            session_ref: String::new(),
             reported_turn: None,
-        }
+        };
+        data.set_event_id(uuid::Uuid::new_v4().to_string());
+        data
     }
 
     /// Check if a permission request should be auto-accepted this session:
@@ -607,6 +621,20 @@ impl AgenticSessionData {
     /// It is independent of the Claude CLI session ID.
     pub fn event_session_id(&self) -> &str {
         &self.event_id
+    }
+
+    /// Give the session the Nostr identity `event_id` (its kind-31988 /
+    /// kind-1988 d-tag) and derive its `agentium:` ref from it. The one way
+    /// the identity changes, so the ref never goes stale.
+    pub fn set_event_id(&mut self, event_id: String) {
+        self.session_ref = agentium_core::wordid::session_ref(&event_id);
+        self.event_id = event_id;
+    }
+
+    /// The session's sayable `agentium:<word-id>` ref, as `nd agentium id`
+    /// prints it: what a person pastes to name this session.
+    pub fn session_ref(&self) -> &str {
+        &self.session_ref
     }
 
     /// Whether a compaction operation is currently in-flight.

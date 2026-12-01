@@ -243,7 +243,11 @@ mod tests {
     fn add_session(dave: &mut TestDave, source: SessionSource) -> SessionId {
         let [sid] = dave.add_sessions(["/tmp/inspector-snapshot"], BackendType::Claude);
         let session = dave.dave.session_manager.get_mut(sid).unwrap();
-        session.agentic.as_mut().unwrap().event_id = SESSION.to_string();
+        session
+            .agentic
+            .as_mut()
+            .unwrap()
+            .set_event_id(SESSION.to_string());
         session.source = source;
         sid
     }

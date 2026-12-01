@@ -1054,7 +1054,7 @@ mod tests {
         session.details.custom_title = Some("My Title".to_string());
         {
             let a = session.agentic.as_mut().unwrap();
-            a.event_id = sid.to_string();
+            a.set_event_id(sid.to_string());
             a.remote_status = Some(AgentStatus::Working);
         }
 
@@ -1090,7 +1090,11 @@ mod tests {
             AiMode::Agentic,
             BackendType::Claude,
         );
-        local.agentic.as_mut().unwrap().event_id = "local-sid".to_string();
+        local
+            .agentic
+            .as_mut()
+            .unwrap()
+            .set_event_id("local-sid".to_string());
         let lp = session_state_publish_params(&local, "local-sid", "phone-host", &ndb, &account)
             .expect("a local session publishes on any dirty");
         assert_eq!(lp.hostname, "phone-host", "local publish uses this machine");

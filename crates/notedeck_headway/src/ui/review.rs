@@ -1429,12 +1429,11 @@ fn title_row_ui(
             {
                 acted = Some(TopbarClick::SendComments);
             }
-            if icon(
-                ui,
-                notedeck_ui::app_images::copy_to_clipboard_image(),
-                "Copy card ref",
-                "Copy the card ref",
-            ) {
+            // The standard copy glyph, in the round face its neighbours share.
+            if round_icon_button(ui, theme, IconFace::Share, ICON_BUTTON, "Copy card ref")
+                .on_hover_text("Copy the card ref")
+                .clicked()
+            {
                 ui.ctx().copy_text(card_ref.to_owned());
             }
         });
@@ -1444,8 +1443,7 @@ fn title_row_ui(
 
 /// The card's `headway:<board>/<word-id>`, small and muted, elided when the
 /// breadcrumb bar runs short; a click copies it. A frameless button, not a
-/// Label, so a click copies rather than starting a text selection (as the
-/// detail topbar's ref).
+/// Label, so a click copies rather than starting a text selection.
 fn card_ref_ui(ui: &mut egui::Ui, theme: &ColorTheme, card_ref: &str) {
     let button = egui::Button::new(
         egui::RichText::new(card_ref)

@@ -1147,7 +1147,11 @@ mod tests {
         let session_id = "fan-out-own";
         let (ndb, sk, author) = (test.ndb.clone(), test.sk, test.account);
         let session = test.dave.session_manager.get_mut(sid).unwrap();
-        session.agentic.as_mut().unwrap().event_id = session_id.to_string();
+        session
+            .agentic
+            .as_mut()
+            .unwrap()
+            .set_event_id(session_id.to_string());
 
         let sub = ndb
             .subscribe(&[nostrdb::Filter::new()
@@ -1374,7 +1378,11 @@ mod tests {
             BackendType::Claude,
         );
         session.source = SessionSource::Remote;
-        session.agentic.as_mut().unwrap().event_id = session_id_str.to_string();
+        session
+            .agentic
+            .as_mut()
+            .unwrap()
+            .set_event_id(session_id_str.to_string());
 
         // First poll: process the batch (side effects + rebuild flag), then
         // rebuild the chat from ndb exactly as the caller does.
@@ -1526,7 +1534,11 @@ mod tests {
             BackendType::Claude,
         );
         session.source = SessionSource::Remote;
-        session.agentic.as_mut().unwrap().event_id = session_id_str.to_string();
+        session
+            .agentic
+            .as_mut()
+            .unwrap()
+            .set_event_id(session_id_str.to_string());
 
         // Initial load populates the chat with what's present so far: [B, C].
         {
@@ -1627,7 +1639,11 @@ mod tests {
             BackendType::Claude,
         );
         session.source = SessionSource::Remote;
-        session.agentic.as_mut().unwrap().event_id = session_id_str.to_string();
+        session
+            .agentic
+            .as_mut()
+            .unwrap()
+            .set_event_id(session_id_str.to_string());
 
         // Initial load with A only (seeds tail_order at A).
         {
@@ -1714,7 +1730,11 @@ mod tests {
             BackendType::Claude,
         );
         session.source = SessionSource::Remote;
-        session.agentic.as_mut().unwrap().event_id = session_id_str.to_string();
+        session
+            .agentic
+            .as_mut()
+            .unwrap()
+            .set_event_id(session_id_str.to_string());
 
         // Ingest one note, hand it to the poll as its own batch, and rebuild
         // when asked. Returns whether the batch asked.
@@ -1832,7 +1852,11 @@ mod tests {
             AiMode::Agentic,
             BackendType::Claude,
         );
-        session.agentic.as_mut().unwrap().event_id = session_id_str.to_string();
+        session
+            .agentic
+            .as_mut()
+            .unwrap()
+            .set_event_id(session_id_str.to_string());
         session.chat.push(Message::User("first".into()));
         session.mark_dispatched();
 
@@ -1914,7 +1938,11 @@ mod tests {
             AiMode::Agentic,
             BackendType::Claude,
         );
-        session.agentic.as_mut().unwrap().event_id = session_id_str.to_string();
+        session
+            .agentic
+            .as_mut()
+            .unwrap()
+            .set_event_id(session_id_str.to_string());
 
         let sub = ndb.subscribe(std::slice::from_ref(&filter)).unwrap();
         ndb.process_event_with(&remote.to_event_json(), IngestMetadata::new().client(true))
@@ -2001,7 +2029,11 @@ mod tests {
             BackendType::Claude,
         );
         session.source = SessionSource::Remote;
-        session.agentic.as_mut().unwrap().event_id = session_id_str.to_string();
+        session
+            .agentic
+            .as_mut()
+            .unwrap()
+            .set_event_id(session_id_str.to_string());
 
         {
             let sub = ingest(&ndb, &first);
@@ -2087,7 +2119,11 @@ mod tests {
             BackendType::Claude,
         );
         session.source = SessionSource::Remote;
-        session.agentic.as_mut().unwrap().event_id = session_id_str.to_string();
+        session
+            .agentic
+            .as_mut()
+            .unwrap()
+            .set_event_id(session_id_str.to_string());
 
         // Seed the tail with the assistant note, then poll each subagent note
         // in order, the way `poll_remote_conversation_events` would.
@@ -2234,7 +2270,11 @@ mod tests {
             BackendType::Claude,
         );
         session.source = SessionSource::Remote;
-        session.agentic.as_mut().unwrap().event_id = session_id.to_string();
+        session
+            .agentic
+            .as_mut()
+            .unwrap()
+            .set_event_id(session_id.to_string());
 
         let filter = nostrdb::Filter::new()
             .kinds([session_events::AI_CONVERSATION_KIND as u64])
@@ -2263,7 +2303,11 @@ mod tests {
             AiMode::Agentic,
             BackendType::Claude,
         );
-        session.agentic.as_mut().unwrap().event_id = "set-issue".to_string();
+        session
+            .agentic
+            .as_mut()
+            .unwrap()
+            .set_event_id("set-issue".to_string());
         session.state_dirty = false;
 
         let mut threading = ThreadingState::new();
@@ -2573,7 +2617,11 @@ mod tests {
             BackendType::Remote,
         );
         session.source = SessionSource::Remote;
-        session.agentic.as_mut().unwrap().event_id = session_id_str.to_string();
+        session
+            .agentic
+            .as_mut()
+            .unwrap()
+            .set_event_id(session_id_str.to_string());
 
         // Pass 1: ingest and process only the permission_request, then rebuild
         // the chat from ndb so it holds a pending PermissionRequest
@@ -2720,7 +2768,11 @@ mod tests {
             BackendType::Remote,
         );
         session.source = SessionSource::Remote;
-        session.agentic.as_mut().unwrap().event_id = session_id_str.to_string();
+        session
+            .agentic
+            .as_mut()
+            .unwrap()
+            .set_event_id(session_id_str.to_string());
 
         // Process all events in one batch, then rebuild the chat from ndb.
         {
@@ -2826,7 +2878,11 @@ mod tests {
             BackendType::Remote,
         );
         session.source = SessionSource::Remote;
-        session.agentic.as_mut().unwrap().event_id = session_id_str.to_string();
+        session
+            .agentic
+            .as_mut()
+            .unwrap()
+            .set_event_id(session_id_str.to_string());
 
         {
             let txn = Transaction::new(&ndb).unwrap();
@@ -2914,7 +2970,7 @@ mod tests {
         );
         session.source = SessionSource::Remote;
         let agentic = session.agentic.as_mut().unwrap();
-        agentic.event_id = session_id_str.to_string();
+        agentic.set_event_id(session_id_str.to_string());
         agentic.add_runtime_allow("Bash", &tool_input).unwrap();
 
         let txn = Transaction::new(&ndb).unwrap();

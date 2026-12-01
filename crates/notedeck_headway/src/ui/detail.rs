@@ -284,8 +284,8 @@ pub(super) fn card_detail_pane_ui(
 }
 
 /// The full-pane detail top bar, a Linear-style breadcrumb: a back affordance,
-/// then the card's word-id reference (click to copy — the GUI mirror of what
-/// the CLI prints, a stable handle for commits/chat), and a trailing ✕ that
+/// then the card's word-id reference (the GUI mirror of what the CLI prints, a
+/// stable handle for commits/chat) and its copy button, and a trailing ✕ that
 /// also dismisses, with a key's short-lived notice ahead of it.
 ///
 /// The back button steps one entry back in the chrome global history (the same
@@ -308,19 +308,12 @@ fn detail_pane_topbar_ui(
             *outcome = DetailOutcome::Close;
         }
         ui.label(egui::RichText::new("›").color(theme.text_muted));
-        // A frameless button, not a Label: labels are selectable by default, so
-        // a click would start a text selection instead of a one-click copy.
-        // NB: `Button::fill()` silently re-enables the frame, so it must not
-        // follow `.frame(false)` — a transparent fill still paints the border.
-        let card_ref = egui::Button::new(
+        ui.label(
             egui::RichText::new(&ctx.card_ref)
                 .color(theme.text_muted)
                 .small(),
-        )
-        .frame(false);
-        if ui.add(card_ref).on_hover_text("Click to copy").clicked() {
-            ui.ctx().copy_text(ctx.card_ref.clone());
-        }
+        );
+        notedeck_ui::copy_ref_button(ui, &ctx.card_ref);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let x = egui::Button::new(egui::RichText::new("✕").color(theme.text_muted))
                 .fill(egui::Color32::TRANSPARENT)

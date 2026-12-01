@@ -227,6 +227,9 @@ pub(super) enum IconFace {
     Image(egui::Image<'static>),
     /// A chevron, painted as two strokes so no font needs to carry it.
     Chevron(ChevronDir),
+    /// The share-style copy glyph of [`notedeck_ui::copy_ref_button`], for a
+    /// copy button that sits in a row of round ones.
+    Share,
 }
 
 /// Which way an [`IconFace::Chevron`] points.
@@ -286,6 +289,12 @@ pub(super) fn round_icon_button(
             painter.line_segment([egui::pos2(c.x - half, c.y - rise / 2.0), tip], stroke);
             painter.line_segment([egui::pos2(c.x + half, c.y - rise / 2.0), tip], stroke);
         }
+        IconFace::Share => notedeck_ui::widgets::paint_share_glyph(
+            painter,
+            face_rect.center(),
+            face_rect.height(),
+            color,
+        ),
     }
     response
 }
