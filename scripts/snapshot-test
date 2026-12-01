@@ -359,6 +359,8 @@ preview_suite() {
 
 failed=()
 stale=()
+unrecorded=()
+untracked=()
 previews=()
 ran=()
 refused=()
@@ -398,10 +400,22 @@ for dir in "$repo"/crates/*/; do
     if ! cargo test --no-fail-fast $release -p "$crate" $cargo_args -- --ignored $harness_args ${filter:+"$filter"}; then
         failed+=("$crate")
     fi
-    # a png that differs from its render, or a snapshot never recorded
+    # a png that differs from its render, or a snapshot with no png at all
     while IFS= read -r new; do
-        stale+=("${new#"$repo"/}")
+        if [[ -f "${new%.new.png}.png" ]]; then
+            stale+=("${new#"$repo"/}")
+        else
+            unrecorded+=("${new#"$repo"/}")
+        fi
     done < <(find "$dir" -path '*/snapshots/*' -name '*.new.png' | sort)
+    # a png on disk that git doesn't track: a commit without it lands the
+    # snapshot with no png. Skipped where git can't read the checkout (the
+    # macOS docker container).
+    if git -C "$repo" rev-parse --git-dir >/dev/null 2>&1; then
+        while IFS= read -r png; do
+            untracked+=("$png")
+        done < <(git -C "$repo" ls-files --others --exclude-standard -- "crates/$crate/tests/snapshots")
+    fi
 done
 
 # A crate named with -p that has no snapshot test (a typo, or one switched off
@@ -431,6 +445,14 @@ if [[ -n "$preview" ]]; then
     exit 0
 fi
 
+if [[ ${#untracked[@]} -gt 0 ]]; then
+    echo >&2
+    echo "these pngs are recorded but not in git; git add them with the snapshot that takes them:" >&2
+    for png in "${untracked[@]}"; do
+        echo "  $png" >&2
+    done
+fi
+
 if [[ ${#failed[@]} -eq 0 ]]; then
     [[ ${#refused[@]} -eq 0 ]] || exit 1
     exit 0
@@ -446,5 +468,13 @@ if [[ ${#stale[@]} -gt 0 && -z "$update" ]]; then
     echo "If your change restyled them on purpose, re-record them in this commit:" >&2
     echo "  scripts/snapshot-test --update -p=<crate> <test name>" >&2
     echo "If it didn't, the render has regressed." >&2
+fi
+if [[ ${#unrecorded[@]} -gt 0 && -z "$update" ]]; then
+    echo "these snapshots have no png at all: a test takes them and nothing recorded them" >&2
+    echo "(cargo test -p bin_testing --test snapshot_pngs finds these without lavapipe):" >&2
+    for new in "${unrecorded[@]}"; do
+        echo "  ${new%.new.png}.png" >&2
+    done
+    echo "Record them with --update and git add them in the commit that adds the snapshot." >&2
 fi
 exit 1
