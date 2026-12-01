@@ -13,7 +13,7 @@
 //! alone (see [`shared_fold_admits`]): every board, sealed or not, folds by
 //! coordinate.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use nostrdb::{Filter, Ndb, Note, NoteKey, Transaction};
 use nostrdb_net::Pubkey;
@@ -56,8 +56,35 @@ const MAX_UNMATCHED_WRAPS: usize = 4096;
 /// reports afterwards. The result is the reducer a full re-fold would have
 /// built: [`BoardReducer::ingest`] is commutative and idempotent, and
 /// [`apply`](Self::apply) admits exactly the notes the three phases would.
+///
+/// [`MergedFold`] is the same thing for several boards folding into one
+/// reducer.
 pub struct SharedFold {
     reducer: BoardReducer,
+    gather: Gather,
+}
+
+/// Several boards folded into one [`BoardReducer`], so an edge between cards
+/// on two of them resolves: each board is gathered exactly as a
+/// [`SharedFold`] gathers it, by its own coordinate and over its own
+/// channels, and the reducer's per-card authority keeps one board's members
+/// from amending another board's cards (see
+/// `crates/notedeck_headway/docs/cross-board-design.md`).
+///
+/// Boards are added one at a time ([`add`](Self::add)) and fed deltas by
+/// coordinate ([`apply`](Self::apply)). Ingest only adds, so a board can't be
+/// taken back out: a caller that drops a board or a channel builds a new one.
+#[derive(Default)]
+pub struct MergedFold {
+    reducer: BoardReducer,
+    boards: HashMap<String, Gather>,
+}
+
+/// What makes a note one board's, for one board in a fold: its coordinate,
+/// its channels, and the ids its walk has admitted so far. A [`SharedFold`]
+/// holds one, a [`MergedFold`] one per board, and both feed what they admit to
+/// a reducer they pass in.
+struct Gather {
     /// The board coordinate, `30619:<owner>:<slug>`.
     addr: String,
     /// The board's owner and slug, parsed out of [`addr`](Self::addr).
@@ -78,7 +105,7 @@ pub struct SharedFold {
     /// whose envelope it hasn't seen yet. Each envelope should find its rumor
     /// here; one that doesn't carried a note nostrdb wrote without notifying any
     /// subscription (a plaintext note promoted to a sealed rumor in place, which
-    /// may now be admitted), and so reseeds the fold.
+    /// may now be admitted), and so reseeds the board.
     wraps: HashSet<[u8; 32]>,
 }
 
@@ -88,8 +115,8 @@ pub struct Applied {
     /// How many notes it folded in as deltas (including the overlays a newly
     /// known card caught up on).
     pub folded: usize,
-    /// Whether it threw the fold away and walked the board's whole history
-    /// again, because an envelope arrived whose rumor never did.
+    /// Whether it walked the board's whole history again, because an envelope
+    /// arrived whose rumor never did.
     pub reseeded: bool,
     /// Keys `txn` couldn't read yet, because they committed after it opened:
     /// hand them to a later [`apply`](SharedFold::apply) with a fresher txn.
@@ -103,8 +130,15 @@ impl Applied {
     }
 }
 
+/// What one [`Gather::apply`] pass found: what it folded, and whether the
+/// board must be walked again because an envelope came without its rumor.
+struct Pass {
+    applied: Applied,
+    unmatched: bool,
+}
+
 /// Ids a walk admitted for the first time, whose own overlays still have to be
-/// gathered (see [`SharedFold::catch_up`]).
+/// gathered (see [`Gather::catch_up`]).
 #[derive(Default)]
 struct Found {
     /// New cards: gather their overlays and comments.
@@ -132,25 +166,9 @@ impl SharedFold {
         board_addr: &str,
         team_pubkeys: &[Pubkey],
     ) -> Option<Self> {
-        let phase_a = board_scoped_filters(board_addr)?;
-        let coord = BoardCoord::parse(board_addr)?;
-        let teams: Vec<[u8; 32]> = team_pubkeys.iter().map(|k| *k.bytes()).collect();
         let mut reducer = BoardReducer::default();
-        reducer.admit_channels(&coord, &teams);
-        let mut fold = SharedFold {
-            reducer,
-            addr: board_addr.to_owned(),
-            coord,
-            teams,
-            cards: HashSet::new(),
-            records: HashSet::new(),
-            placed: HashSet::new(),
-            wraps: HashSet::new(),
-        };
-        let mut found = Found::default();
-        fold.walk(ndb, txn, &phase_a, &mut found)?;
-        fold.catch_up(ndb, txn, found)?;
-        Some(fold)
+        let gather = Gather::seed(ndb, txn, board_addr, team_pubkeys, &mut reducer)?;
+        Some(SharedFold { reducer, gather })
     }
 
     /// The filters a subscription feeding [`apply`](Self::apply) needs, so
@@ -214,12 +232,7 @@ impl SharedFold {
     /// board whose channels changed has to be [`seed`](Self::seed)ed again:
     /// notes sealed under a new channel were refused until now.
     pub fn sealed_under(&self, team_pubkeys: &[Pubkey]) -> bool {
-        self.teams.len() == team_pubkeys.len()
-            && self
-                .teams
-                .iter()
-                .zip(team_pubkeys)
-                .all(|(held, given)| held == given.bytes())
+        self.gather.sealed_under(team_pubkeys)
     }
 
     /// Fold the notes at `keys` (what a subscription over
@@ -230,10 +243,168 @@ impl SharedFold {
     /// it, and a card or review record seen for the first time catches up on
     /// the overlays that reached nostrdb before it did. Envelopes fold nothing
     /// themselves; one whose rumor never arrived reseeds the whole fold (see
-    /// [`wraps`](Self::wraps)), which is the only time this walks the history.
+    /// [`Gather::wraps`]), which is the only time this walks the history.
     #[must_use = "deferred keys must be retried with a fresher txn, not dropped"]
     #[profiling::function]
     pub fn apply(&mut self, ndb: &Ndb, txn: &Transaction, keys: &[NoteKey]) -> Applied {
+        let Pass {
+            mut applied,
+            unmatched,
+        } = self.gather.apply(ndb, txn, &mut self.reducer, keys);
+        if unmatched
+            && let Some(fresh) = Self::seed_over(ndb, txn, &self.gather.addr, &self.gather.teams)
+        {
+            *self = fresh;
+            applied.reseeded = true;
+        }
+        applied
+    }
+
+    /// [`seed`](Self::seed) over team pubkeys already in byte form.
+    fn seed_over(
+        ndb: &Ndb,
+        txn: &Transaction,
+        board_addr: &str,
+        teams: &[[u8; 32]],
+    ) -> Option<Self> {
+        let pubkeys: Vec<Pubkey> = teams.iter().copied().map(Pubkey::new).collect();
+        Self::seed(ndb, txn, board_addr, &pubkeys)
+    }
+}
+
+impl MergedFold {
+    /// An empty fold, holding no board yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fold the board at `board_addr` over `team_pubkeys` into this fold,
+    /// walking its history the way [`SharedFold::seed`] does. A board already
+    /// here is walked again over the new channels, which only adds: notes a
+    /// dropped channel admitted stay, so a caller dropping one builds a new
+    /// fold instead. Returns whether the walk succeeded.
+    #[profiling::function]
+    pub fn add(
+        &mut self,
+        ndb: &Ndb,
+        txn: &Transaction,
+        board_addr: &str,
+        team_pubkeys: &[Pubkey],
+    ) -> bool {
+        let Some(gather) = Gather::seed(ndb, txn, board_addr, team_pubkeys, &mut self.reducer)
+        else {
+            return false;
+        };
+        self.boards.insert(board_addr.to_owned(), gather);
+        true
+    }
+
+    /// Whether the board at `board_addr` is in this fold over exactly
+    /// `team_pubkeys` (see [`SharedFold::sealed_under`]). `false` for a board
+    /// not added yet.
+    pub fn holds(&self, board_addr: &str, team_pubkeys: &[Pubkey]) -> bool {
+        self.boards
+            .get(board_addr)
+            .is_some_and(|g| g.sealed_under(team_pubkeys))
+    }
+
+    /// Whether moving the board at `board_addr` to `team_pubkeys` only adds
+    /// channels, so [`add`](Self::add) can walk it again into this fold. A
+    /// board that would lose a channel needs a fresh fold, since what that
+    /// channel admitted can't be taken back out. `true` for a board not here.
+    pub fn keeps_channels(&self, board_addr: &str, team_pubkeys: &[Pubkey]) -> bool {
+        self.boards.get(board_addr).is_none_or(|g| {
+            g.teams
+                .iter()
+                .all(|held| team_pubkeys.iter().any(|k| k.bytes() == held))
+        })
+    }
+
+    /// Fold the notes at `keys`, which the subscription of the board at
+    /// `board_addr` reported, into this fold, admitting them as that board
+    /// would (see [`SharedFold::apply`]). An envelope whose rumor never arrived
+    /// walks that board again, into the same reducer. A board not added yet
+    /// folds nothing.
+    #[must_use = "deferred keys must be retried with a fresher txn, not dropped"]
+    #[profiling::function]
+    pub fn apply(
+        &mut self,
+        ndb: &Ndb,
+        txn: &Transaction,
+        board_addr: &str,
+        keys: &[NoteKey],
+    ) -> Applied {
+        let Some(gather) = self.boards.get_mut(board_addr) else {
+            return Applied::default();
+        };
+        let Pass {
+            mut applied,
+            unmatched,
+        } = gather.apply(ndb, txn, &mut self.reducer, keys);
+        if unmatched {
+            let teams: Vec<Pubkey> = gather.teams.iter().copied().map(Pubkey::new).collect();
+            applied.reseeded = self.add(ndb, txn, board_addr, &teams);
+        }
+        applied
+    }
+
+    /// The folded reducer, holding every board added.
+    pub fn reducer(&self) -> &BoardReducer {
+        &self.reducer
+    }
+}
+
+impl Gather {
+    /// Gather the board at `board_addr` over `team_pubkeys` from scratch into
+    /// `reducer`, registering its channels there: the three-phase walk
+    /// [`fold_shared_board`](super::fold_shared_board) documents. `None` if
+    /// `board_addr` isn't a board coordinate or the index walk fails.
+    fn seed(
+        ndb: &Ndb,
+        txn: &Transaction,
+        board_addr: &str,
+        team_pubkeys: &[Pubkey],
+        reducer: &mut BoardReducer,
+    ) -> Option<Self> {
+        let phase_a = board_scoped_filters(board_addr)?;
+        let coord = BoardCoord::parse(board_addr)?;
+        let teams: Vec<[u8; 32]> = team_pubkeys.iter().map(|k| *k.bytes()).collect();
+        reducer.admit_channels(&coord, &teams);
+        let mut gather = Gather {
+            addr: board_addr.to_owned(),
+            coord,
+            teams,
+            cards: HashSet::new(),
+            records: HashSet::new(),
+            placed: HashSet::new(),
+            wraps: HashSet::new(),
+        };
+        let mut found = Found::default();
+        gather.walk(ndb, txn, reducer, &phase_a, &mut found)?;
+        gather.catch_up(ndb, txn, reducer, found)?;
+        Some(gather)
+    }
+
+    /// Whether this board is gathered over exactly `team_pubkeys`.
+    fn sealed_under(&self, team_pubkeys: &[Pubkey]) -> bool {
+        self.teams.len() == team_pubkeys.len()
+            && self
+                .teams
+                .iter()
+                .zip(team_pubkeys)
+                .all(|(held, given)| held == given.bytes())
+    }
+
+    /// Fold the notes at `keys` into `reducer` as this board admits them, and
+    /// say whether an envelope arrived whose rumor never did (the caller then
+    /// walks the board again).
+    fn apply(
+        &mut self,
+        ndb: &Ndb,
+        txn: &Transaction,
+        reducer: &mut BoardReducer,
+        keys: &[NoteKey],
+    ) -> Pass {
         let mut applied = Applied::default();
         let mut found = Found::default();
         // Envelopes are checked after every rumor in the batch is in `wraps`:
@@ -253,46 +424,33 @@ impl SharedFold {
             {
                 self.wraps.insert(*wrap);
             }
-            if self.admit(&note, &mut found) {
+            if self.admit(reducer, &note, &mut found) {
                 applied.folded += 1;
             }
         }
-        applied.folded += self.catch_up(ndb, txn, found).unwrap_or(0);
+        applied.folded += self.catch_up(ndb, txn, reducer, found).unwrap_or(0);
 
         let unmatched = envelopes.iter().any(|id| !self.wraps.remove(id));
         if self.wraps.len() > MAX_UNMATCHED_WRAPS {
             self.wraps.clear();
         }
-        if unmatched && let Some(fresh) = Self::seed_over(ndb, txn, &self.addr, &self.teams) {
-            *self = fresh;
-            applied.reseeded = true;
-        }
-        applied
+        Pass { applied, unmatched }
     }
 
-    /// [`seed`](Self::seed) over team pubkeys already in byte form.
-    fn seed_over(
-        ndb: &Ndb,
-        txn: &Transaction,
-        board_addr: &str,
-        teams: &[[u8; 32]],
-    ) -> Option<Self> {
-        let pubkeys: Vec<Pubkey> = teams.iter().copied().map(Pubkey::new).collect();
-        Self::seed(ndb, txn, board_addr, &pubkeys)
-    }
-
-    /// Fold every note `filters` match into the board, collecting the cards
-    /// and review records admitted for the first time into `found`. Returns
-    /// how many notes it folded, or `None` if the index walk failed.
+    /// Fold every note `filters` match into `reducer` as this board admits
+    /// it, collecting the cards and review records admitted for the first time
+    /// into `found`. Returns how many notes it folded, or `None` if the index
+    /// walk failed.
     fn walk(
         &mut self,
         ndb: &Ndb,
         txn: &Transaction,
+        reducer: &mut BoardReducer,
         filters: &[Filter],
         found: &mut Found,
     ) -> Option<usize> {
         ndb.fold(txn, filters, 0, |folded, note| {
-            folded + usize::from(self.admit(&note, found))
+            folded + usize::from(self.admit(reducer, &note, found))
         })
         .ok()
     }
@@ -302,7 +460,13 @@ impl SharedFold {
     /// name, and the same for whatever those turn up, until nothing new is
     /// found. Returns how many notes it folded, or `None`
     /// if an index walk failed.
-    fn catch_up(&mut self, ndb: &Ndb, txn: &Transaction, mut found: Found) -> Option<usize> {
+    fn catch_up(
+        &mut self,
+        ndb: &Ndb,
+        txn: &Transaction,
+        reducer: &mut BoardReducer,
+        mut found: Found,
+    ) -> Option<usize> {
         let mut folded = 0;
         while !found.is_empty() {
             let mut filters = Vec::with_capacity(4);
@@ -322,17 +486,17 @@ impl SharedFold {
                 filters.push(comment_filter(&found.records));
             }
             let mut next = Found::default();
-            folded += self.walk(ndb, txn, &filters, &mut next)?;
+            folded += self.walk(ndb, txn, reducer, &filters, &mut next)?;
             found = next;
         }
         Some(folded)
     }
 
-    /// Fold `note` in if it belongs to this board and the board trusts its
-    /// author (see [`shared_fold_admits`]). A card or review record seen for
-    /// the first time goes into `found`, so its own overlays get gathered.
-    /// Returns whether it folded.
-    fn admit(&mut self, note: &Note, found: &mut Found) -> bool {
+    /// Fold `note` into `reducer` if it belongs to this board and the board
+    /// trusts its author (see [`shared_fold_admits`]). A card or review record
+    /// seen for the first time goes into `found`, so its own overlays get
+    /// gathered. Returns whether it folded.
+    fn admit(&mut self, reducer: &mut BoardReducer, note: &Note, found: &mut Found) -> bool {
         if !shared_fold_admits(note, &self.coord.owner, &self.teams) || !self.belongs(note) {
             return false;
         }
@@ -341,14 +505,14 @@ impl SharedFold {
             KIND_REVIEW => (&mut self.records, &mut found.records),
             KIND_PLACEMENT => {
                 self.note_placed(note, found);
-                return self.ingest(note);
+                return ingest(reducer, note);
             }
-            _ => return self.ingest(note),
+            _ => return ingest(reducer, note),
         };
         if known.insert(*note.id()) {
             new.push(*note.id());
         }
-        self.ingest(note)
+        ingest(reducer, note)
     }
 
     /// Remember the card an admitted `placement` names, and put it in `found`
@@ -366,15 +530,6 @@ impl SharedFold {
         if !self.cards.contains(&card) && self.placed.insert(card) {
             found.placed.push(card);
         }
-    }
-
-    /// Parse `note` and fold it into the reducer. Returns whether it folded.
-    fn ingest(&mut self, note: &Note) -> bool {
-        let Some(event) = parse(note) else {
-            return false;
-        };
-        self.reducer.ingest(event);
-        true
     }
 
     /// Whether `note` is one of this board's, by the rule the walk's filters
@@ -403,6 +558,15 @@ impl SharedFold {
             _ => false,
         }
     }
+}
+
+/// Parse `note` and fold it into `reducer`. Returns whether it folded.
+fn ingest(reducer: &mut BoardReducer, note: &Note) -> bool {
+    let Some(event) = parse(note) else {
+        return false;
+    };
+    reducer.ingest(event);
+    true
 }
 
 /// Whether `note` has a tag named `name` that `matches`.
@@ -600,6 +764,82 @@ mod tests {
         assert_eq!(titles(&view(&fold)), ["Moved"]);
         settle(&|| full(&b).is_some_and(|v| card_count(&v) == 1));
         assert_eq!(titles(&full(&b).unwrap()), ["Moved"], "and by a seed");
+    }
+
+    /// Two boards in one [`MergedFold`]: a parent edge and a blocker edge
+    /// whose ends sit on different boards resolve there, while each board on
+    /// its own [`SharedFold`] can't see the other end. Each board is still
+    /// gathered by its own coordinate, so the merged fold holds each board
+    /// once with the same cards.
+    #[test]
+    fn a_merged_fold_resolves_edges_between_its_boards() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ndb = Ndb::new(dir.path().to_str().unwrap(), &test_config()).unwrap();
+        let owner = FullKeypair::generate();
+        let plain = |b: NoteBuilder| {
+            store::ingest_signed(
+                &ndb,
+                b,
+                &Signer::new(&owner.secret_key.secret_bytes(), None),
+                &mut NoPublish,
+            )
+            .expect("plaintext ingest")
+        };
+        let a = board_address(&owner.pubkey, "a");
+        let b = board_address(&owner.pubkey, "b");
+        let cols = vec![ColumnDef::new("todo", "Todo")];
+        plain(build_board("a", "A", "", &cols));
+        plain(build_board("b", "B", "", &cols));
+        let epic = plain(build_issue(&a, "Epic on A", ""));
+        plain(build_placement("a", &a, &epic, "todo", "m"));
+        let sub = plain(build_issue(&b, "Subissue on B", ""));
+        plain(build_placement("b", &b, &sub, "todo", "m"));
+        // Both edges are stored on the card they amend, on B.
+        plain(crate::event::build::build_relation(&sub, Some(&epic)));
+        plain(crate::event::build::build_blockers(&sub, &[epic]));
+
+        let merged = || {
+            let txn = Transaction::new(&ndb).unwrap();
+            let mut fold = MergedFold::new();
+            assert!(fold.add(&ndb, &txn, &a, &[]));
+            assert!(fold.add(&ndb, &txn, &b, &[]));
+            fold
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let boards = loop {
+            let boards = merged().reducer().finalize();
+            let landed = boards
+                .iter()
+                .find(|v| v.id == "b")
+                .and_then(|v| v.card(sub))
+                .is_some_and(|c| !c.blocked_by.is_empty());
+            if landed {
+                break boards;
+            }
+            assert!(Instant::now() < deadline, "the notes never landed");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(boards.len(), 2);
+        let on = |slug: &str| boards.iter().find(|v| v.id == slug).unwrap();
+        let epic_card = on("a").card(epic).unwrap();
+        assert_eq!(
+            epic_card.subissues.iter().map(|s| s.id).collect::<Vec<_>>(),
+            [sub],
+            "A's epic lists its subissue on B"
+        );
+        assert_eq!(
+            epic_card.blocks.iter().map(|e| e.id).collect::<Vec<_>>(),
+            [sub]
+        );
+        let sub_card = on("b").card(sub).unwrap();
+        assert_eq!(sub_card.parent, Some(epic));
+        assert_eq!(sub_card.blocked_by[0].title, "Epic on A");
+
+        // Board A folded alone never gathers B's edges.
+        let txn = Transaction::new(&ndb).unwrap();
+        let alone = SharedFold::seed(&ndb, &txn, &a, &[]).unwrap();
+        let alone = alone.reducer().finalize();
+        assert!(alone[0].card(epic).unwrap().subissues.is_empty());
     }
 
     /// A plaintext board is public: a stranger's comment on a card, and on a

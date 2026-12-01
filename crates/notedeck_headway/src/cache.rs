@@ -1,7 +1,9 @@
-//! The board-data engine: [`BoardCache`], one multi-writer fold per board
-//! *coordinate* (`30619:<owner>:<slug>`), whoever owns the board and however it
-//! is stored. The foreground board, the switcher and every inline widget read
-//! it.
+//! The board-data engine: [`BoardCache`], one multi-writer fold holding every
+//! board it has touched, each gathered by its *coordinate*
+//! (`30619:<owner>:<slug>`), whoever owns the board and however it is stored.
+//! The foreground board, the switcher and every inline widget read it. All
+//! boards share one reducer so an edge between cards on two boards resolves
+//! (`docs/cross-board-design.md`).
 //!
 //! An account's own board is a team-of-one shared board: it folds through the
 //! same [`event::SharedFold`] as a board someone shared with us, over the
@@ -30,21 +32,46 @@ use crate::teams;
 /// per-frame [`poll`](Self::poll) folds in is immediately visible to an inline
 /// chip drawn in another app, not just to the open board.
 ///
-/// Every board folds by coordinate ([`folds`](Self::folds)), so there is one
-/// fold of a board however many surfaces read it, and a teammate's card on a
-/// board we own is in the same fold that draws it.
+/// Every board is gathered by coordinate into one [`event::MergedFold`]
+/// ([`merged`](Self::merged)), so there is one fold of a board however many
+/// surfaces read it, a teammate's card on a board we own is in the same fold
+/// that draws it, and a subissue or blocker on another board resolves.
+///
+/// Any change to the merged fold invalidates every board's memo
+/// ([`generation`](Self::generation)), since a card's change can change how
+/// another board draws an edge to it. Each board re-finalizes lazily, when it
+/// is next read, out of the shared reducer
+/// ([`BoardReducer::finalize_board`](event::BoardReducer::finalize_board)).
 #[derive(Default)]
 pub(crate) struct BoardCache {
     /// Every board folded so far, keyed by board coordinate
-    /// (`30619:owner:slug`). Each folds through an [`event::SharedFold`] so every
-    /// member's events are gathered: seeded once by walking the board's
-    /// history, then fed what its subscription reports as deltas.
+    /// (`30619:owner:slug`): its subscription and memo. The fold itself is
+    /// [`merged`](Self::merged).
     folds: HashMap<String, BoardFold>,
-    /// The last revision handed to a fold (see [`BoardFold::revision`]): one
-    /// counter for every board. Also moved when the [`roster`](Self::roster)
-    /// changes, so it moves whenever any lookup by coordinate could answer
-    /// differently (see [`ref_revision`](Self::ref_revision)).
+    /// One fold holding every board in [`folds`](Self::folds), so an edge
+    /// between cards on two boards resolves (see
+    /// `docs/cross-board-design.md`). Each board is gathered by its own
+    /// coordinate, as an [`event::SharedFold`] would gather it: walked once,
+    /// then fed what its subscription reports as deltas.
+    merged: event::MergedFold,
+    /// Which state of [`merged`](Self::merged) the memos were finalized at:
+    /// moved on every change to it, since a change to one board's card can
+    /// change how another board draws an edge to it.
+    generation: u64,
+    /// Which build of [`merged`](Self::merged) this is: moved when it is
+    /// rebuilt from nothing, so every board is walked into the new one (see
+    /// [`BoardFold::walked`]).
+    epoch: u64,
+    /// Moved on each change to the merged fold and each
+    /// [`roster`](Self::roster) change, so it moves whenever any lookup by
+    /// coordinate could answer differently, and only then (see
+    /// [`ref_revision`](Self::ref_revision)): a read never moves it.
     revisions: u64,
+    /// The last revision handed to a board's memo (see
+    /// [`BoardFold::revision`]): one counter for every board, so no two memos
+    /// share one. Kept apart from [`revisions`](Self::revisions) because a memo
+    /// is rebuilt lazily on a read.
+    memos: u64,
     /// The account whose boards the [`roster`](Self::roster) lists.
     account: Option<Account>,
     /// Every board the account can open, one entry per coordinate: each board
@@ -149,22 +176,26 @@ impl LocatedIssue {
     }
 }
 
-/// One board within [`BoardCache`]: its multi-writer fold by coordinate, plus
-/// the subscription that feeds it deltas.
+/// One board within [`BoardCache`]: the subscription that feeds its deltas
+/// into [`BoardCache::merged`], and its memoized finalize.
 #[derive(Default)]
 struct BoardFold {
-    /// The board's fold, `None` until seeded (and again whenever it has to be
-    /// re-seeded: its channels changed, or its subscription was just opened).
-    fold: Option<event::SharedFold>,
-    /// Memoized finalize of `fold`, rebuilt lazily after a re-fold. Shared so
-    /// [`BoardRef`] can hand it out without copying.
-    finalized: Option<Rc<[BoardView]>>,
-    /// Which fold `fold` is at: moved by [`changed`](Self::changed) on every
-    /// seed and every delta that folded something.
+    /// The [`BoardCache::epoch`] of the merged fold this board was last walked
+    /// into, `None` until it is, and again once its subscription opens (see
+    /// [`BoardCache::poll`]): a walk from before the subscription could miss a
+    /// note that committed in between, so it is walked again, which only adds.
+    walked: Option<u64>,
+    /// Memoized finalize of this board out of the merged fold, with the
+    /// [`BoardCache::generation`] it was built at. Shared so [`BoardRef`] can
+    /// hand it out without copying.
+    finalized: Option<Memo>,
+    /// Which fold the memo is: a fresh value of [`BoardCache::memos`] each
+    /// time the memo is rebuilt, so no two boards, and no two states of one
+    /// board, share one.
     revision: u64,
     /// Subscription over [`event::SharedFold::subscription_filters`]: the
     /// channels' envelopes and every note the board could come to hold, which
-    /// [`event::SharedFold::apply`] sorts into this board's or not.
+    /// [`event::MergedFold::apply`] sorts into this board's or not.
     sub: Option<Subscription>,
     /// The channels [`sub`](Self::sub) was opened over. When the roster's
     /// channels for the board stop matching, the subscription is replaced.
@@ -172,68 +203,136 @@ struct BoardFold {
     /// Keys the subscription reported that the last pass's snapshot couldn't
     /// read yet, retried on the next pass (see [`event::Applied::deferred`]).
     pending: Vec<NoteKey>,
-    /// How many times this board's fold was seeded by walking its history
-    /// here, the cost the delta path exists to avoid. Reseeds inside
-    /// [`event::SharedFold::apply`] aren't counted.
+    /// How many times this board was walked into the fold here, the cost the
+    /// delta path exists to avoid. Walks inside [`event::MergedFold::apply`]
+    /// aren't counted.
     seeds: u32,
 }
 
-impl BoardFold {
-    /// The fold, (re)seeded by walking the board's history when it has none or
-    /// it admits a different set of channels. A seed moves the revision.
-    fn seeded(
+/// A board's memoized finalize, and the [`BoardCache::generation`] it holds
+/// for.
+struct Memo {
+    generation: u64,
+    boards: Rc<[BoardView]>,
+}
+
+/// The parts of [`BoardCache`] every board's fold shares, borrowed apart
+/// from [`BoardCache::folds`] and [`BoardCache::roster`] so a caller can hold
+/// one board's entry and channels borrowed from the roster at the same time.
+struct Folding<'c> {
+    merged: &'c mut event::MergedFold,
+    generation: &'c mut u64,
+    epoch: &'c mut u64,
+    revisions: &'c mut u64,
+    memos: &'c mut u64,
+}
+
+impl Folding<'_> {
+    /// Make sure the board at `board_addr` (whose entry is `entry`) is in the
+    /// merged fold over exactly `channels`, walking it in when it isn't: first
+    /// touch, a new channel, or a subscription opened since. A board that lost
+    /// a channel rebuilds the whole fold, since ingest can't take notes back
+    /// out. Returns whether the board is in the fold.
+    fn ensure(
         &mut self,
         ndb: &Ndb,
         txn: &Transaction,
         board_addr: &str,
         channels: &[Pubkey],
-        next: &mut u64,
-    ) -> Option<&mut event::SharedFold> {
-        if !self.fold.as_ref().is_some_and(|f| f.sealed_under(channels)) {
-            self.fold = event::SharedFold::seed(ndb, txn, board_addr, channels);
-            self.seeds += 1;
-            self.changed(next);
+        entry: &mut BoardFold,
+    ) -> bool {
+        if entry.walked == Some(*self.epoch) && self.merged.holds(board_addr, channels) {
+            return true;
         }
-        self.fold.as_mut()
+        if !self.merged.keeps_channels(board_addr, channels) {
+            *self.merged = event::MergedFold::new();
+            *self.epoch += 1;
+        }
+        if !self.merged.add(ndb, txn, board_addr, channels) {
+            return false;
+        }
+        entry.walked = Some(*self.epoch);
+        entry.seeds += 1;
+        self.changed();
+        true
     }
 
-    /// Fold what the subscription reported (`polled`), plus whatever an earlier
-    /// pass deferred, into the board, seeding it first if need be. Keys `txn`
-    /// can't read yet wait in [`pending`](Self::pending). Returns whether the
-    /// board changed.
+    /// The merged fold changed: every memo is stale, and lookups by
+    /// coordinate may answer differently.
+    fn changed(&mut self) {
+        *self.revisions += 1;
+        *self.generation = *self.revisions;
+    }
+
+    /// Fold what the board's subscription reported (`polled`), plus whatever
+    /// an earlier pass deferred, into the merged fold, walking the board in
+    /// first if need be. Keys `txn` can't read yet wait in
+    /// [`BoardFold::pending`]. Returns whether the fold changed.
     fn advance(
         &mut self,
         ndb: &Ndb,
         txn: &Transaction,
         board_addr: &str,
         channels: &[Pubkey],
+        entry: &mut BoardFold,
         polled: Vec<NoteKey>,
-        next: &mut u64,
     ) -> bool {
-        let before = self.revision;
-        let mut keys = std::mem::take(&mut self.pending);
+        let before = *self.generation;
+        let mut keys = std::mem::take(&mut entry.pending);
         keys.extend(polled);
-        let Some(fold) = self.seeded(ndb, txn, board_addr, channels, next) else {
-            self.pending = keys;
-            return self.revision != before;
-        };
+        if !self.ensure(ndb, txn, board_addr, channels, entry) {
+            entry.pending = keys;
+            return *self.generation != before;
+        }
         if keys.is_empty() {
-            return self.revision != before;
+            return *self.generation != before;
         }
-        let applied = fold.apply(ndb, txn, &keys);
+        let applied = self.merged.apply(ndb, txn, board_addr, &keys);
         if applied.changed() {
-            self.changed(next);
+            self.changed();
         }
-        self.pending = applied.deferred;
-        self.revision != before
+        entry.pending = applied.deferred;
+        *self.generation != before
     }
 
-    /// The fold changed: drop the memo and move [`revision`](Self::revision)
-    /// to `next`, the cache's next unused revision.
-    fn changed(&mut self, next: &mut u64) {
-        self.finalized = None;
-        *next += 1;
-        self.revision = *next;
+    /// The board at `board_addr` over `channels` (whose entry is `entry`),
+    /// walked into the fold on first touch and finalized out of it, memoized
+    /// until the fold next changes.
+    fn board(
+        &mut self,
+        ndb: &Ndb,
+        txn: &Transaction,
+        board_addr: &str,
+        channels: &[Pubkey],
+        entry: &mut BoardFold,
+    ) -> Option<BoardRef> {
+        if !self.ensure(ndb, txn, board_addr, channels, entry) {
+            return None;
+        }
+        let generation = *self.generation;
+        let fresh = entry
+            .finalized
+            .as_ref()
+            .is_some_and(|m| m.generation == generation);
+        if !fresh {
+            let coord = event::BoardCoord::parse(board_addr)?;
+            let board = self
+                .merged
+                .reducer()
+                .finalize_board(&coord.owner, &coord.slug);
+            *self.memos += 1;
+            entry.revision = *self.memos;
+            entry.finalized = Some(Memo {
+                generation,
+                boards: board.into_iter().collect(),
+            });
+        }
+        // A coordinate names a single board, so its memo holds that one board
+        // (empty until the board definition has arrived).
+        BoardRef::first(Boards {
+            boards: Rc::clone(&entry.finalized.as_ref()?.boards),
+            revision: FoldRevision(entry.revision),
+        })
     }
 }
 
@@ -498,14 +597,21 @@ impl BoardCache {
                     // this frame's render) seeds with a transaction opened
                     // after this one is dropped, so its snapshot postdates the
                     // subscribe.
-                    entry.fold = None;
+                    entry.walked = None;
                     entry.sub_channels = channels.to_vec();
                     poll.subscribed = true;
                     continue;
                 }
             }
             let polled = entry.sub.map(|sub| drain(ndb, sub)).unwrap_or_default();
-            poll.changed |= entry.advance(ndb, txn, addr, channels, polled, &mut self.revisions);
+            let mut folding = Folding {
+                merged: &mut self.merged,
+                generation: &mut self.generation,
+                epoch: &mut self.epoch,
+                revisions: &mut self.revisions,
+                memos: &mut self.memos,
+            };
+            poll.changed |= folding.advance(ndb, txn, addr, channels, entry, polled);
         }
         poll
     }
@@ -529,9 +635,16 @@ impl BoardCache {
     /// Fold (memoized) the roster's `index`th board by coordinate.
     fn roster_fold(&mut self, ndb: &Ndb, txn: &Transaction, index: usize) -> Option<BoardRef> {
         let board = self.roster.get(index)?;
+        let mut folding = Folding {
+            merged: &mut self.merged,
+            generation: &mut self.generation,
+            epoch: &mut self.epoch,
+            revisions: &mut self.revisions,
+            memos: &mut self.memos,
+        };
         fold_board(
             &mut self.folds,
-            &mut self.revisions,
+            &mut folding,
             ndb,
             txn,
             &board.addr,
@@ -556,7 +669,14 @@ impl BoardCache {
             return self.roster_fold(ndb, txn, index);
         }
         let addr = event::board_address(&Pubkey::new(*owner), slug);
-        fold_board(&mut self.folds, &mut self.revisions, ndb, txn, &addr, &[])
+        let mut folding = Folding {
+            merged: &mut self.merged,
+            generation: &mut self.generation,
+            epoch: &mut self.epoch,
+            revisions: &mut self.revisions,
+            memos: &mut self.memos,
+        };
+        fold_board(&mut self.folds, &mut folding, ndb, txn, &addr, &[])
     }
 
     /// Resolve a `headway:<slug>/<words>` ref, read by `me`, to its card's
@@ -717,13 +837,14 @@ fn drain(ndb: &Ndb, sub: Subscription) -> Vec<NoteKey> {
     keys
 }
 
-/// Fold (memoized) the board at `board_addr` over `channels`, seeding it on
-/// first touch, over the two fields of [`BoardCache`] it touches so a caller
-/// can pass channels borrowed from another field (the roster) of the same
-/// cache. Allocates the map key only on a board's first touch.
+/// Fold (memoized) the board at `board_addr` over `channels` into the merged
+/// fold, walking it in on first touch, over the parts of [`BoardCache`] it
+/// touches so a caller can pass channels borrowed from another field (the
+/// roster) of the same cache. Allocates the map key only on a board's first
+/// touch.
 fn fold_board(
     folds: &mut HashMap<String, BoardFold>,
-    revisions: &mut u64,
+    folding: &mut Folding,
     ndb: &Ndb,
     txn: &Transaction,
     board_addr: &str,
@@ -733,16 +854,7 @@ fn fold_board(
         folds.insert(board_addr.to_owned(), BoardFold::default());
     }
     let entry = folds.get_mut(board_addr)?;
-    entry.seeded(ndb, txn, board_addr, channels, revisions)?;
-    if entry.finalized.is_none() {
-        entry.finalized = Some(entry.fold.as_ref()?.reducer().finalize().into());
-    }
-    // A coordinate fold folds a single board, so its finalize yields that one
-    // board (empty until the board definition has arrived).
-    BoardRef::first(Boards {
-        boards: Rc::clone(entry.finalized.as_ref()?),
-        revision: FoldRevision(entry.revision),
-    })
+    folding.board(ndb, txn, board_addr, channels, entry)
 }
 
 #[cfg(test)]
@@ -969,6 +1081,68 @@ pub(crate) mod tests {
             ["Backlog", "Todo", "In Progress", "In Review", "Done"]
         );
         assert_eq!(view.columns[0].cards.len(), 3);
+    }
+
+    /// Every board folds into one reducer, so a subissue on one of the
+    /// account's boards shows under its epic on another, and the epic shows
+    /// as what blocks it; each board still lists only its own cards. A new
+    /// edge folded in as a delta re-finalizes the other board too.
+    #[tokio::test]
+    async fn a_board_shows_its_subissue_on_another_board() {
+        use crate::event::{
+            ColumnDef, build_blockers, build_board, build_issue, build_placement, build_relation,
+        };
+        let mut t = TestSync::new();
+        let a = event::board_address(&t.kp.pubkey, "a");
+        let b = event::board_address(&t.kp.pubkey, "b");
+        let cols = vec![ColumnDef::new("todo", "Todo")];
+        let secret = t.secret();
+        let plain = |ndb: &Ndb, b: nostrdb::NoteBuilder| {
+            store::ingest_signed(
+                ndb,
+                b,
+                &store::Signer::new(&secret, None),
+                &mut store::NoPublish,
+            )
+            .expect("ingest")
+        };
+        let mut stream = ingest_stream(&t.ndb, &t.kp.pubkey);
+        plain(&t.ndb, build_board("a", "A", "", &cols));
+        plain(&t.ndb, build_board("b", "B", "", &cols));
+        let epic = plain(&t.ndb, build_issue(&a, "Epic on A", ""));
+        plain(&t.ndb, build_placement("a", &a, &epic, "todo", "m"));
+        let sub = plain(&t.ndb, build_issue(&b, "Subissue on B", ""));
+        plain(&t.ndb, build_placement("b", &b, &sub, "todo", "m"));
+        await_ingested(&mut stream, 6).await;
+        t.settle();
+        assert!(
+            t.board("a")
+                .unwrap()
+                .card(epic)
+                .unwrap()
+                .subissues
+                .is_empty()
+        );
+
+        // The edges are written on the card they amend, on B, and arrive as
+        // deltas to B's subscription.
+        plain(&t.ndb, build_relation(&sub, Some(&epic)));
+        plain(&t.ndb, build_blockers(&sub, &[epic]));
+        t.wait_until(|t| {
+            t.board("a")
+                .is_some_and(|v| !v.card(epic).unwrap().subissues.is_empty())
+        })
+        .await;
+        let board_a = t.board("a").unwrap();
+        let epic_card = board_a.card(epic).unwrap();
+        assert_eq!(epic_card.subissues[0].title, "Subissue on B");
+        assert_eq!(total_cards(&board_a), 1, "A lists only its own card");
+        t.wait_until(|t| {
+            t.board("b")
+                .is_some_and(|v| !v.card(sub).unwrap().blocked_by.is_empty())
+        })
+        .await;
+        assert_eq!(t.board("b").unwrap().card(sub).unwrap().parent, Some(epic));
     }
 
     /// An edit ingested after the initial load is picked up on a later poll —

@@ -1272,132 +1272,148 @@ impl BoardReducer {
         }
     }
 
-    /// Assemble the accumulated events into board views.
-    /// Resolve the accumulated events into the boards they describe. Takes
-    /// `&self` so a cached reducer can be re-finalized after a delta without
-    /// being consumed.
+    /// Resolve the accumulated events into every board they describe, sorted
+    /// by board id. Takes `&self` so a cached reducer can be re-finalized after
+    /// a delta without being consumed.
     #[profiling::function]
     pub fn finalize(&self) -> Vec<BoardView> {
-        let mut views: Vec<BoardView> = Vec::new();
+        let mut views: Vec<BoardView> = self
+            .boards
+            .iter()
+            .map(|((author, board_id), board)| self.board_view(author, board_id, board))
+            .collect();
+        // Stable output order: by board id.
+        views.sort_by(|a, b| a.id.cmp(&b.id));
+        views
+    }
 
+    /// Resolve the one board `board_id` that `owner` defined, if its
+    /// definition has folded in: what [`finalize`](Self::finalize) yields for
+    /// it, without resolving every other board the reducer holds. A reducer
+    /// holding many boards (a [`MergedFold`](super::MergedFold)) finalizes the
+    /// ones being drawn this way.
+    #[profiling::function]
+    pub fn finalize_board(&self, owner: &[u8; 32], board_id: &str) -> Option<BoardView> {
+        let key = (owner.to_vec(), board_id.to_owned());
+        let board = self.boards.get(&key)?;
+        Some(self.board_view(&key.0, board_id, board))
+    }
+
+    /// Resolve the board `board_id` defined by `author` (`board`, its winning
+    /// definition) into its view.
+    fn board_view(&self, author: &[u8], board_id: &str, board: &BoardEvent) -> BoardView {
         // Issues with a live placement on *some* board. An issue with none is a
         // placement-less orphan (e.g. its placement event never reached us) and
         // is shown via its origin board's `a` tag below; one that was explicitly
         // moved/deleted has a placement and so is governed purely by placements.
         let placed_anywhere = &self.reverse.placed;
 
-        for ((author, board_id), board) in &self.boards {
-            // Group this board's cards by resolved column id.
-            let mut by_col: HashMap<String, Vec<CardView>> = HashMap::new();
-            let mut fallback: Vec<(u64, CardView)> = Vec::new();
-            let mut archived: Vec<ArchivedCard> = Vec::new();
-            let col_ids: Vec<&str> = board.columns.iter().map(|c| c.id.as_str()).collect();
-            // Rolled-up doneness depends on this board's author (it authorises the
-            // relations walked), so the cache lives for one board only.
-            let mut done_memo = DoneMemo::new();
+        // Group this board's cards by resolved column id.
+        let mut by_col: HashMap<String, Vec<CardView>> = HashMap::new();
+        let mut fallback: Vec<(u64, CardView)> = Vec::new();
+        let mut archived: Vec<ArchivedCard> = Vec::new();
+        let col_ids: Vec<&str> = board.columns.iter().map(|c| c.id.as_str()).collect();
+        // Rolled-up doneness depends on this board's author (it authorises the
+        // relations walked), so the cache lives for one board only.
+        let mut done_memo = DoneMemo::new();
 
-            // Placement-driven membership: each live placement targeting this
-            // board puts its issue on the board, in the placement's column.
-            for (key, slot) in &self.placements {
-                if key.board_author.as_slice() != author.as_slice() || &key.board_id != board_id {
-                    continue;
-                }
-                let Some(issue) = self.issues.get(&key.issue_id) else {
-                    continue;
-                };
-                // The target board authorises a placement (see `places`).
-                let Some(placement) = slot.winner(|p| self.places(p, issue)) else {
-                    continue;
-                };
-
-                let card = self.card_view(
-                    issue,
-                    &board.author,
-                    board_id,
-                    placement.rank.clone(),
-                    placement.created_at,
-                    &mut done_memo,
-                );
-
-                match placement.col.as_str() {
-                    // A tombstone placement removes the card from the board.
-                    COL_DELETED => continue,
-                    // Archived: kept off the columns but recoverable, with its
-                    // origin column so a restore lands it back where it was.
-                    COL_ARCHIVED => archived.push(ArchivedCard {
-                        card,
-                        from: placement.from.clone(),
-                    }),
-                    col if col_ids.contains(&col) => {
-                        by_col.entry(col.to_string()).or_default().push(card);
-                    }
-                    _ => fallback.push((issue.created_at, card)),
-                }
+        // Placement-driven membership: each live placement targeting this
+        // board puts its issue on the board, in the placement's column.
+        for (key, slot) in &self.placements {
+            if key.board_author.as_slice() != author || key.board_id != board_id {
+                continue;
             }
+            let Some(issue) = self.issues.get(&key.issue_id) else {
+                continue;
+            };
+            // The target board authorises a placement (see `places`).
+            let Some(placement) = slot.winner(|p| self.places(p, issue)) else {
+                continue;
+            };
 
-            // Orphan fallback: issues anchored to this board by their `a` tag but
-            // with no placement on any board (a lost placement event). Show them
-            // so a card never vanishes just because its placement didn't arrive.
-            for issue in self.issues.values() {
-                if issue.board_author.as_slice() != author.as_slice()
-                    || &issue.board_id != board_id
-                    || placed_anywhere.contains_key(&issue.id)
-                {
-                    continue;
+            let card = self.card_view(
+                issue,
+                &board.author,
+                board_id,
+                placement.rank.clone(),
+                placement.created_at,
+                &mut done_memo,
+            );
+
+            match placement.col.as_str() {
+                // A tombstone placement removes the card from the board.
+                COL_DELETED => continue,
+                // Archived: kept off the columns but recoverable, with its
+                // origin column so a restore lands it back where it was.
+                COL_ARCHIVED => archived.push(ArchivedCard {
+                    card,
+                    from: placement.from.clone(),
+                }),
+                col if col_ids.contains(&col) => {
+                    by_col.entry(col.to_string()).or_default().push(card);
                 }
-                let card = self.card_view(
-                    issue,
-                    &board.author,
-                    board_id,
-                    String::new(),
-                    0,
-                    &mut done_memo,
-                );
-                fallback.push((issue.created_at, card));
+                _ => fallback.push((issue.created_at, card)),
             }
-
-            let mut columns: Vec<ColumnView> = board
-                .columns
-                .iter()
-                .map(|def| {
-                    let mut cards = by_col.remove(&def.id).unwrap_or_default();
-                    cards.sort_by(|a, b| a.rank.cmp(&b.rank));
-                    ColumnView {
-                        id: def.id.clone(),
-                        name: def.name.clone(),
-                        terminal: def.terminal,
-                        cards,
-                    }
-                })
-                .collect();
-
-            // Unplaced cards fall into the first column, oldest first.
-            if let Some(first) = columns.first_mut() {
-                fallback.sort_by_key(|(created, _)| *created);
-                first
-                    .cards
-                    .extend(fallback.into_iter().map(|(_, card)| card));
-            }
-
-            // Stable order so the archived view and snapshots don't churn.
-            archived.sort_by(|a, b| a.card.id.bytes().cmp(b.card.id.bytes()));
-
-            views.push(BoardView {
-                id: board_id.clone(),
-                author: board.author,
-                title: board.title.clone(),
-                description: board.description.clone(),
-                created_at: board.created_at,
-                columns,
-                archived,
-                deleted: board.deleted,
-                emoji: board.emoji.clone(),
-            });
         }
 
-        // Stable output order: by board id.
-        views.sort_by(|a, b| a.id.cmp(&b.id));
-        views
+        // Orphan fallback: issues anchored to this board by their `a` tag but
+        // with no placement on any board (a lost placement event). Show them
+        // so a card never vanishes just because its placement didn't arrive.
+        for issue in self.issues.values() {
+            if issue.board_author.as_slice() != author
+                || issue.board_id != board_id
+                || placed_anywhere.contains_key(&issue.id)
+            {
+                continue;
+            }
+            let card = self.card_view(
+                issue,
+                &board.author,
+                board_id,
+                String::new(),
+                0,
+                &mut done_memo,
+            );
+            fallback.push((issue.created_at, card));
+        }
+
+        let mut columns: Vec<ColumnView> = board
+            .columns
+            .iter()
+            .map(|def| {
+                let mut cards = by_col.remove(&def.id).unwrap_or_default();
+                cards.sort_by(|a, b| a.rank.cmp(&b.rank));
+                ColumnView {
+                    id: def.id.clone(),
+                    name: def.name.clone(),
+                    terminal: def.terminal,
+                    cards,
+                }
+            })
+            .collect();
+
+        // Unplaced cards fall into the first column, oldest first.
+        if let Some(first) = columns.first_mut() {
+            fallback.sort_by_key(|(created, _)| *created);
+            first
+                .cards
+                .extend(fallback.into_iter().map(|(_, card)| card));
+        }
+
+        // Stable order so the archived view and snapshots don't churn.
+        archived.sort_by(|a, b| a.card.id.bytes().cmp(b.card.id.bytes()));
+
+        BoardView {
+            id: board_id.to_owned(),
+            author: board.author,
+            title: board.title.clone(),
+            description: board.description.clone(),
+            created_at: board.created_at,
+            columns,
+            archived,
+            deleted: board.deleted,
+            emoji: board.emoji.clone(),
+        }
     }
 }
 
