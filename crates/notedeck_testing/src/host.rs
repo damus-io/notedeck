@@ -72,7 +72,7 @@ impl TestHost {
             return false;
         }
         self.notedeck.setup(ctx);
-        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        notedeck::test_harness::hold_still(ctx);
         self.set_up = true;
         true
     }

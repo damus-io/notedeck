@@ -484,7 +484,7 @@ fn render_cashflow(ui: &mut egui::Ui, state: &mut CashflowTestState) {
         if !state.setup_done {
             let ctx = ui.ctx().clone();
             state.notedeck.setup(&ctx);
-            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            notedeck::test_harness::hold_still(&ctx);
             state.setup_done = true;
             // Fonts installed during a frame apply from the next one.
             ctx.request_repaint();

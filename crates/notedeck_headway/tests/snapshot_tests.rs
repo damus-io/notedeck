@@ -212,7 +212,7 @@ fn render_headway(ui: &mut egui::Ui, state: &mut HeadwayTestState) {
         // and take the same first frame to inject a signing account.
         if !state.fonts_installed {
             state.notedeck.setup(ctx);
-            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            notedeck::test_harness::hold_still(ctx);
 
             let secret = state.account.secret_key.clone();
             let pubkey = state.account.pubkey;
@@ -959,7 +959,7 @@ fn snapshot_headway_graph_nodes() {
         .build_ui(move |ui| {
             if !installed {
                 notedeck.setup(ui.ctx());
-                ui.ctx().global_style_mut(|s| s.animation_time = 0.0);
+                notedeck::test_harness::hold_still(ui.ctx());
                 installed = true;
             }
             let theme = notedeck::ColorTheme::current(ui.ctx());
@@ -2563,7 +2563,7 @@ fn inline_card_snapshot(name: &str, title: &str, label: &str) {
         .build_ui(move |ui| {
             if !installed {
                 notedeck.setup(ui.ctx());
-                ui.ctx().global_style_mut(|s| s.animation_time = 0.0);
+                notedeck::test_harness::hold_still(ui.ctx());
                 installed = true;
             }
             let theme = notedeck::ColorTheme::current(ui.ctx());
@@ -2615,7 +2615,7 @@ fn snapshot_inline_chip_row_wrapping() {
         .build_ui(move |ui| {
             if !installed {
                 notedeck.setup(ui.ctx());
-                ui.ctx().global_style_mut(|s| s.animation_time = 0.0);
+                notedeck::test_harness::hold_still(ui.ctx());
                 installed = true;
             }
             let theme = notedeck::ColorTheme::current(ui.ctx());
@@ -2676,7 +2676,7 @@ fn snapshot_inline_chip() {
         .build_ui(move |ui| {
             if !installed {
                 notedeck.setup(ui.ctx());
-                ui.ctx().global_style_mut(|s| s.animation_time = 0.0);
+                notedeck::test_harness::hold_still(ui.ctx());
                 installed = true;
             }
             let theme = notedeck::ColorTheme::current(ui.ctx());

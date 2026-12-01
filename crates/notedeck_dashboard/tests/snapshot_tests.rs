@@ -23,7 +23,7 @@ fn render_dashboard(ui: &mut egui::Ui, state: &mut DashTestState) {
         let ctx = &ui.ctx().clone();
         if !state.fonts_installed {
             state.notedeck.setup(ctx);
-            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            notedeck::test_harness::hold_still(ctx);
             state.fonts_installed = true;
             return;
         }

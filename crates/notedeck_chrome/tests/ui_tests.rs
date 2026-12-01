@@ -174,7 +174,7 @@ fn render_damus_frame_with_update(ui: &mut egui::Ui, state: &mut TestState) {
         let ctx = &ui.ctx().clone();
         if !state.fonts_installed {
             state.notedeck.setup(ctx);
-            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            notedeck::test_harness::hold_still(ctx);
             state.fonts_installed = true;
             return;
         }
@@ -243,7 +243,7 @@ fn render_notedeck_tick(ui: &mut egui::Ui, state: &mut TickTestState) {
         let ctx = &ui.ctx().clone();
         if !state.fonts_installed {
             state.notedeck.setup(ctx);
-            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            notedeck::test_harness::hold_still(ctx);
             state.fonts_installed = true;
             return;
         }
@@ -437,7 +437,7 @@ fn render_notedeck_tick_no_anim(ui: &mut egui::Ui, state: &mut TickTestState) {
         let ctx = &ui.ctx().clone();
         if !state.fonts_installed {
             state.notedeck.setup(ctx);
-            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            notedeck::test_harness::hold_still(ctx);
             {
                 let app_ctx = state.notedeck.app_context();
                 // Completing welcome is what gates the desktop tab strip / header.
@@ -667,7 +667,7 @@ fn tab_strip_frame(ui: &mut egui::Ui, state: &mut TabStripState) {
         if !state.fonts_installed {
             let ctx = ui.ctx().clone();
             state.notedeck.setup(&ctx);
-            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            notedeck::test_harness::hold_still(&ctx);
             state.fonts_installed = true;
             return;
         }
