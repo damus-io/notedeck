@@ -380,7 +380,12 @@ impl Host {
     /// Each publish records its note as own.
     fn published_note_ids(&mut self) -> HashSet<[u8; 32]> {
         let session = self.sessions.get(self.sid).unwrap();
-        let own = session.agentic.as_ref().unwrap().ledger.own();
+        let own = session
+            .agentic
+            .as_ref()
+            .unwrap()
+            .ledger
+            .published_ids(&self.ndb);
         own.union(&self.published_before).copied().collect()
     }
 
@@ -481,12 +486,19 @@ impl Host {
             .expect("the session was restored")
             .id;
         assert!(!self.session().is_remote(), "it is restored as this host's");
+        let published_keys: HashSet<NoteKey> = {
+            let txn = Transaction::new(&self.ndb).unwrap();
+            published
+                .iter()
+                .map(|id| self.ndb.get_notekey_by_id(&txn, id).unwrap())
+                .collect()
+        };
         let ledger = &self.session().agentic.as_ref().unwrap().ledger;
         assert!(
-            ledger.delivered().is_superset(&published),
+            ledger.delivered().is_superset(&published_keys),
             "the restored session has every note it published as history"
         );
-        assert!(ledger.own().is_empty(), "and none of them as its own");
+        assert_eq!(ledger.published(), 0, "and none of them as its own");
         self.published_before = published;
     }
 
@@ -2118,7 +2130,7 @@ async fn assert_rest_gate(gate: &str, hold: Vec<Step>, release: Vec<Step>) {
     host.poll_own_notes();
     let agentic = host.session().agentic.as_mut().unwrap();
     assert!(
-        agentic.ledger.all_indexed(),
+        agentic.ledger.all_settled(),
         "{gate}: every note the host published is back"
     );
     agentic.fold_dirty = true;
@@ -2593,9 +2605,9 @@ async fn poll_delivery_reconciles_a_local_session() {
     let mut host = driven(script).await;
     let sk = host.secret_key.unwrap();
     let keys: Vec<NoteKey> = {
+        let ids = host.published_note_ids();
         let txn = Transaction::new(&host.ndb).unwrap();
-        host.published_note_ids()
-            .iter()
+        ids.iter()
             .map(|id| host.ndb.get_notekey_by_id(&txn, id).unwrap())
             .collect()
     };
@@ -2605,7 +2617,7 @@ async fn poll_delivery_reconciles_a_local_session() {
 
     assert!(remote.is_empty(), "the batch is the host's own notes");
     let agentic = host.session().agentic.as_ref().unwrap();
-    assert!(agentic.ledger.all_indexed());
+    assert!(agentic.ledger.all_settled());
     assert!(!agentic.fold_dirty, "the delivery reconciled the session");
     assert_eq!(
         view_signature(&host.session().chat),
@@ -2713,6 +2725,10 @@ async fn remote_rebuild_leaves_a_late_note_to_the_next_poll() {
         .unwrap()
         .permissions
         .request_note_ids[&id];
+    let request_key = {
+        let txn = Transaction::new(&host.ndb).unwrap();
+        host.ndb.get_notekey_by_id(&txn, &request_note).unwrap()
+    };
 
     let author = host.author();
     host.observer.rebuild(&host.ndb, &author);
@@ -2730,7 +2746,7 @@ async fn remote_rebuild_leaves_a_late_note_to_the_next_poll() {
         .unwrap()
         .ledger
         .delivered()
-        .contains(&request_note));
+        .contains(&request_key));
 
     let keys = std::mem::take(&mut host.unobserved);
     let sk = host.secret_key.unwrap();

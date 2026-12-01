@@ -111,6 +111,10 @@ pub struct LoadedSession {
     pub permissions: PermissionTracker,
     /// All note IDs found, for seeding dedup in live polling.
     pub note_ids: HashSet<[u8; 32]>,
+    /// Where nostrdb stored each loaded note, for a reader that keys the
+    /// notes it has processed by [`NoteKey`] (Dave's note ledger installs
+    /// these as history).
+    pub note_keys: HashSet<NoteKey>,
     /// Highest [`EventOrder`] among the loaded notes, for seeding the live
     /// poll-merge tail so it knows what's already displayed. `None` when empty.
     ///
@@ -281,12 +285,12 @@ pub fn load_session_messages_through(
 }
 
 /// Like [`load_session_messages_through`], but also folds a note stored after
-/// `through` when `seen` already holds its id.
+/// `through` when `seen` already holds its key.
 ///
 /// A subscriber that has already processed a note, or published it itself,
 /// has nothing left to do when the subscription delivers it, so folding it
 /// early swallows no side effect. Leaving it out would: a subscriber that
-/// marks its own notes seen when it publishes them would drop a message it
+/// marks its own notes seen once nostrdb commits them would drop a message it
 /// just sent from the view, and skip it again when it arrives.
 ///
 /// Such a note does not advance [`LoadedSession::max_key`], which still says
@@ -297,7 +301,7 @@ pub fn load_session_messages_seen_through(
     author: &nostrdb_net::Pubkey,
     session_id: &str,
     through: NoteKey,
-    seen: &HashSet<[u8; 32]>,
+    seen: &HashSet<NoteKey>,
 ) -> LoadedSession {
     load_session_messages_with_author(
         ndb,
@@ -316,11 +320,11 @@ pub fn load_session_messages_seen_through(
 enum StoreBound<'a> {
     /// Every note stored.
     Everything,
-    /// The notes stored at or before `through`, plus any later one whose id is
-    /// in `seen`.
+    /// The notes stored at or before `through`, plus any later one whose key
+    /// is in `seen`.
     Through {
         through: NoteKey,
-        seen: Option<&'a HashSet<[u8; 32]>>,
+        seen: Option<&'a HashSet<NoteKey>>,
     },
 }
 
@@ -339,7 +343,8 @@ impl StoreBound<'_> {
         match self {
             StoreBound::Everything => true,
             StoreBound::Through { seen, .. } => {
-                self.stored_by(note) || seen.is_some_and(|seen| seen.contains(note.id()))
+                self.stored_by(note)
+                    || seen.is_some_and(|seen| note.key().is_some_and(|key| seen.contains(&key)))
             }
         }
     }
@@ -406,6 +411,7 @@ fn load_session_messages_with_author(
                 last_note_id: None,
                 permissions: PermissionTracker::new(),
                 note_ids: HashSet::new(),
+                note_keys: HashSet::new(),
                 max_order: None,
                 max_key: None,
                 turns: Vec::new(),
@@ -421,6 +427,7 @@ fn load_session_messages_with_author(
     notes.sort_by_key(|note| EventOrder::from_note(note));
 
     let note_ids: HashSet<[u8; 32]> = notes.iter().map(|n| *n.id()).collect();
+    let note_keys: HashSet<NoteKey> = notes.iter().filter_map(nostrdb::Note::key).collect();
 
     // Find the first conversation note (skip metadata like queue-operation)
     // so the threading root is a real message.
@@ -526,6 +533,7 @@ fn load_session_messages_with_author(
         last_note_id,
         permissions,
         note_ids,
+        note_keys,
         max_order,
         max_key,
         turns,
@@ -3445,8 +3453,8 @@ mod tests {
         let (marker, reply) = (id_of(&events[3]), id_of(&events[4]));
 
         // Seen: the marker, not the reply after it.
-        let seen = HashSet::from([marker]);
         let txn = Transaction::new(&ndb).unwrap();
+        let seen = HashSet::from([ndb.get_notekey_by_id(&txn, &marker).unwrap()]);
         let loaded =
             load_session_messages_seen_through(&ndb, &txn, &author, session_id, through, &seen);
         assert_eq!(

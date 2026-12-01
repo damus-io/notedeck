@@ -267,7 +267,7 @@ impl Dave {
             // Collect the wrapping envelope for the caller's outbound fan-out
             // (see the doc on this fn), but only for a note we did not publish
             // ourselves. Notes dave builds ride `pending_relay_events` and are
-            // recorded as own in the ledger at build time, so skipping them avoids a
+            // recorded in the ledger at build time, so skipping them avoids a
             // second, redundant envelope on the relay; a note that isn't own
             // reached ndb some other way — chiefly an agentium-CLI injection into
             // the local embedded relay, which nothing else propagates. A note
@@ -276,7 +276,8 @@ impl Dave {
             let self_published = session_id
                 .and_then(|sid| self.session_manager.get(sid))
                 .and_then(|s| s.agentic.as_ref())
-                .is_some_and(|a| a.ledger.is_own(note.id()));
+                .zip(Delivered::of(&note))
+                .is_some_and(|(a, delivered)| a.ledger.is_own(delivered));
             if !self_published {
                 if let Some(gw_id) = note.rumor_giftwrap_id() {
                     if let Ok(gw_key) = ndb.get_notekey_by_id(&txn, gw_id) {
@@ -798,12 +799,14 @@ pub(crate) fn process_conversation_notes<'a>(
 /// by the poll.
 ///
 /// This device's own notes are the exception, both ways:
-/// - one stored past the cap is folded anyway. It is own (see
-///   `record_self_note`), so it has no side effect left for the poll to run.
+/// - one stored past the cap is folded anyway once nostrdb committed it. It is
+///   own then (see `record_self_note`), so it has no side effect left for the
+///   poll to run.
 ///   Capping it out would drop a message the user just sent to a remote
 ///   session from the chat until some later rebuild;
-/// - one nostrdb hasn't stored yet can't be folded, so the ledger records it
-///   as unshown: the poll then treats it as new when it arrives and shows it.
+/// - one still in flight, which nostrdb may not have stored yet, isn't
+///   folded, so the ledger records it as unshown: the poll then treats it as
+///   new when it arrives and shows it.
 ///
 /// The fold is O(session) and runs on the UI thread: once per turn for a local
 /// session, and on each out-of-order batch for a remote one.
@@ -833,7 +836,7 @@ pub(crate) fn rebuild_chat_from_fold(
         // Only a test rebuilds a session the poll never fed.
         None => session_loader::load_session_messages_for_author(ndb, txn, author, claude_sid),
     };
-    agentic.ledger.unshow_unfolded(&loaded.note_ids);
+    agentic.ledger.unshow_unfolded(&loaded);
     apply_loaded_chat(session, loaded);
 }
 
@@ -2204,7 +2207,8 @@ mod tests {
 
     /// Hand the session the stored conversation note whose content is `text`
     /// through the poll, and rebuild when the batch asks for it, as
-    /// `poll_remote_conversation_events` does. Returns whether it rebuilt.
+    /// `poll_remote_conversation_events` does, after settling the session's
+    /// publishes as the frame does first. Returns whether it rebuilt.
     fn deliver(
         ndb: &Ndb,
         session: &mut session::ChatSession,
@@ -2212,6 +2216,9 @@ mod tests {
         author: &nostrdb_net::Pubkey,
         text: &str,
     ) -> bool {
+        if let Some(agentic) = session.agentic.as_mut() {
+            agentic.ledger.settle(ndb, std::time::Instant::now());
+        }
         let filter = nostrdb::Filter::new()
             .kinds([session_events::AI_CONVERSATION_KIND as u64])
             .build();
@@ -2391,11 +2398,11 @@ mod tests {
         assert_eq!(chat_texts(&session.chat), ["H", "A", "M"]);
 
         let key_of = |text: &str| stored(&ndb, text).key;
-        let m = stored(&ndb, "M").id;
+        let m = stored(&ndb, "M");
         let ledger = &session.agentic.as_ref().unwrap().ledger;
-        assert!(ledger.is_own(&m), "M is own");
+        assert!(ledger.is_own(m), "M is own");
         assert!(
-            !ledger.delivered().contains(&m),
+            !ledger.delivered().contains(&m.key),
             "the rebuild folded M without claiming it"
         );
         assert_eq!(ledger.through(), Some(key_of("H")), "nor moving the cap");
@@ -2404,7 +2411,7 @@ mod tests {
         assert!(!deliver(&ndb, &mut session, &sk, &author, "M"));
         assert_eq!(chat_texts(&session.chat), ["H", "A", "M"]);
         let ledger = &session.agentic.as_ref().unwrap().ledger;
-        assert!(ledger.delivered().contains(&m));
+        assert!(ledger.delivered().contains(&m.key));
         assert_eq!(ledger.through(), Some(key_of("M")), "its delivery does");
 
         let txn = Transaction::new(&ndb).unwrap();
@@ -2450,7 +2457,7 @@ mod tests {
             .agentic
             .as_mut()
             .unwrap()
-            .record_self_note(m.note_id);
+            .record_self_note(m.note_id, None);
 
         store(&ndb, &h).await;
         assert!(deliver(&ndb, &mut session, &sk, &author, "H"));
@@ -2988,7 +2995,7 @@ mod tests {
         );
         let agentic = session.agentic.as_ref().unwrap();
         assert!(
-            agentic.ledger.all_indexed(),
+            agentic.ledger.all_settled(),
             "the observer must not answer a request the host already answered"
         );
         let decision = agentic.permissions.responded[&answered];
@@ -3008,7 +3015,7 @@ mod tests {
         );
         let agentic = session.agentic.as_ref().unwrap();
         assert_eq!(
-            agentic.ledger.unindexed_count(),
+            agentic.ledger.published(),
             1,
             "an unanswered allowlisted request is auto-accepted and published"
         );

@@ -54,6 +54,7 @@ mod sub_agent;
 mod test_refs;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+mod timed_wake;
 mod tool_round;
 mod transcript_search;
 mod turn_rows;
@@ -397,9 +398,12 @@ pub struct Dave {
     host_tools: spec_runner::HostTools,
     /// ndb subscription for remote sessions' kind-31990 inspector snapshots.
     inspector_snapshot_sub: Option<nostrdb::Subscription>,
-    /// When the wake scheduled for a snapshot held back by its interval
-    /// fires, so one burst schedules one wake.
-    snapshot_wake_at: Option<std::time::Instant>,
+    /// The wake scheduled for a snapshot held back by its interval, so one
+    /// burst schedules one wake.
+    snapshot_wake: timed_wake::TimedWake,
+    /// The wake scheduled for the commit deadline of a note still on its way
+    /// into nostrdb (see [`Dave::settle_publishes`]).
+    publish_wake: timed_wake::TimedWake,
     /// Killed child processes waiting to be reaped via non-blocking try_wait() each frame.
     pending_reap: Vec<std::process::Child>,
     /// Background worker that reads + renders an account's persisted sessions off
@@ -643,7 +647,8 @@ You are an AI agent for the nostr protocol called Dave, created by Damus. nostr 
             agent_specs: Default::default(),
             host_tools: spec_runner::HostTools::default(),
             inspector_snapshot_sub: None,
-            snapshot_wake_at: None,
+            snapshot_wake: Default::default(),
+            publish_wake: Default::default(),
             session_restore_loader: session_restore_loader::SessionRestoreLoader::new(),
             restored_accounts: HashSet::new(),
             trigger_scheduler: None,
@@ -1421,6 +1426,46 @@ You are an AI agent for the nostr protocol called Dave, created by Damus. nostr 
     }
 }
 
+impl Dave {
+    /// Settle every session's notes still on their way into nostrdb
+    /// ([`NoteLedger::settle`](note_ledger::NoteLedger::settle)): a note
+    /// nostrdb committed is the session's own from now on, and one it never
+    /// committed by its deadline is rejected.
+    ///
+    /// A rejection is logged, and a session at rest reconciles then, since no
+    /// poll batch will follow a note that never arrives. While a note is in
+    /// flight a wake is scheduled for its deadline, so a rejection settles
+    /// even when nothing else wakes Dave. Run once a frame, before the
+    /// conversation poll.
+    #[profiling::function]
+    fn settle_publishes(&mut self, host: &HostCtx<'_>) {
+        let now = std::time::Instant::now();
+        let mut next_deadline: Option<std::time::Instant> = None;
+        for session in self.session_manager.iter_mut() {
+            let Some(agentic) = &mut session.agentic else {
+                continue;
+            };
+            let settled = agentic.ledger.settle(host.ndb, now);
+            if let Some(deadline) = agentic.ledger.deadline() {
+                next_deadline = Some(next_deadline.map_or(deadline, |at| at.min(deadline)));
+            }
+            if settled.rejected == 0 {
+                continue;
+            }
+            tracing::error!(
+                session = session.id,
+                rejected = settled.rejected,
+                "nostrdb never committed notes this host published; the session reconciles without them"
+            );
+            reconcile::maybe_reconcile_at_rest(session, host.ndb, &host.author);
+        }
+        if let Some(at) = next_deadline {
+            self.publish_wake
+                .schedule(host.waker, at, "dave-publish-wake");
+        }
+    }
+}
+
 impl Drop for Dave {
     fn drop(&mut self) {
         for procs in self.run_processes.values_mut() {
@@ -1543,6 +1588,10 @@ impl notedeck::App for Dave {
         // Fold remote sessions' inspector snapshots into their Details tab
         self.poll_inspector_snapshots(&host);
 
+        // Settle the notes still on their way into nostrdb first, so a note
+        // committed by now is own when the poll below brings its echo.
+        self.settle_publishes(&host);
+
         // Poll for live conversation events on all sessions.
         // Returns user messages from remote clients that need backend dispatch.
         // Only dispatch if the session isn't already streaming a response —
@@ -1574,13 +1623,6 @@ impl notedeck::App for Dave {
                 }
             }
         }
-
-        // Say so when a session at rest is held off its reconcile by a note
-        // that never indexed; the reconcile itself waits silently.
-        reconcile::warn_stalled_reconciles(
-            self.session_manager.iter_mut(),
-            std::time::Instant::now(),
-        );
 
         for SessionMessage {
             session_id: sid, ..

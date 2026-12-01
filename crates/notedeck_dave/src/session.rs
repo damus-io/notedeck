@@ -429,14 +429,15 @@ pub struct AgenticSessionData {
     /// Used to ignore older replaceable event revisions that arrive out of order.
     pub remote_status_ts: u64,
     /// Which of the session's kind-1988 notes this host published, which have
-    /// been processed, which of the host's nostrdb hasn't handed back yet, and
-    /// how far the conversation poll has got (see
+    /// been processed, which of the host's are still on their way into
+    /// nostrdb, and how far the conversation poll has got (see
     /// [`NoteLedger`](crate::note_ledger::NoteLedger)). Filled by
-    /// [`record_self_note`](Self::record_self_note) on every publish, by the
-    /// poll (`process_conversation_notes`) and by a restore; a rebuild only
-    /// notes which own notes it couldn't show. The chat is only rebuilt from the fold while every
-    /// note published is indexed: a fold taken earlier would be missing rows
-    /// the host is showing.
+    /// [`record_self_note`](Self::record_self_note) on every publish, settled
+    /// each frame (`Dave::settle_publishes`), and filled by the poll
+    /// (`process_conversation_notes`) and by a restore; a rebuild only notes
+    /// which own notes it couldn't show. The chat is only rebuilt from the
+    /// fold once every note published has settled: a fold taken earlier would
+    /// be missing rows the host is showing.
     pub(crate) ledger: crate::note_ledger::NoteLedger,
     /// Highest [`EventOrder`](agentium_core::session_loader::EventOrder) already
     /// reflected in `chat` for a remote session — the fast-path tail marker.
@@ -602,16 +603,20 @@ impl AgenticSessionData {
         self.runtime_allows.remove(rule)
     }
 
-    /// Record a kind-1988 note this host just published for the session.
+    /// Record a kind-1988 note this host just handed to nostrdb for the
+    /// session.
     ///
-    /// Marks it seen, so its echo through the conversation subscription is not
-    /// processed again, and holds it as unindexed until that echo arrives. The
-    /// session's chat no longer matches the fold until it does.
+    /// Holds it in flight until nostrdb commits it, which `sub` (a
+    /// subscription on its id, taken before the note was handed over) or its
+    /// echo through the conversation subscription shows; it is the host's own
+    /// from then on, so that echo is not processed again (see
+    /// [`NoteLedger`](crate::note_ledger::NoteLedger)). The session's chat no
+    /// longer matches the fold until the note settles.
     ///
     /// Called through [`publish::record_published`](crate::publish::record_published),
     /// the one funnel for a published note, rather than directly.
-    pub fn record_self_note(&mut self, note_id: [u8; 32]) {
-        self.ledger.record_own(note_id, std::time::Instant::now());
+    pub fn record_self_note(&mut self, note_id: [u8; 32], sub: Option<nostrdb::Subscription>) {
+        self.ledger.publish(note_id, sub, std::time::Instant::now());
         self.fold_dirty = true;
     }
 

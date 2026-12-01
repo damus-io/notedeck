@@ -46,12 +46,15 @@ pub(crate) enum Ingest<'a> {
     AlreadyIngested,
 }
 
-/// The one place a note this host published for a session is recorded as its
-/// own (see
+/// The one place a note this host published for a session is recorded (see
 /// [`AgenticSessionData::record_self_note`](session::AgenticSessionData::record_self_note)).
 ///
-/// Each event is written as `ingest` says and recorded once it reached
-/// nostrdb; one that nostrdb refused is not recorded, since it never comes
+/// Each event is written as `ingest` says. One written here gets a
+/// subscription on its id first, so the commit can't slip past it; one the
+/// engine wrote is looked up by id instead. It is recorded in flight
+/// once nostrdb took it, and counts as published, the session's own, when
+/// nostrdb commits it ([`NoteLedger::settle`](crate::note_ledger::NoteLedger::settle)).
+/// One that nostrdb refused outright is not recorded, since it never comes
 /// back through the conversation subscription. Returns whether every event
 /// was recorded.
 pub(crate) fn record_published(
@@ -61,17 +64,35 @@ pub(crate) fn record_published(
 ) -> bool {
     let mut all = true;
     for event in events {
-        let ingested = match ingest {
-            Ingest::Pns { ndb, sk } => pns_ingest(ndb, &event.note_json, sk),
-            Ingest::AlreadyIngested => true,
+        // `None` has the ledger look the note up by id instead.
+        let sub = match ingest {
+            Ingest::AlreadyIngested => None,
+            Ingest::Pns { ndb, sk } => {
+                let sub = ndb
+                    .subscribe(&[nostrdb::Filter::new().ids([&event.note_id]).build()])
+                    .ok();
+                if !pns_ingest(ndb, &event.note_json, sk) {
+                    drop_subscription(ndb, sub);
+                    all = false;
+                    continue;
+                }
+                sub
+            }
         };
-        if ingested {
-            agentic.record_self_note(event.note_id);
-        } else {
-            all = false;
-        }
+        agentic.record_self_note(event.note_id, sub);
     }
     all
+}
+
+/// Drop the subscription taken for a note nostrdb refused outright.
+fn drop_subscription(ndb: &nostrdb::Ndb, sub: Option<nostrdb::Subscription>) {
+    let Some(sub) = sub else {
+        return;
+    };
+    // nostrdb-rs unsubscribes through a mutable handle; a clone is one.
+    if let Err(err) = ndb.clone().unsubscribe(sub) {
+        tracing::warn!("failed to drop a refused note's subscription: {err:?}");
+    }
 }
 
 /// Ingest a freshly-built event: PNS-wrap into local ndb and push to the
@@ -1147,8 +1168,8 @@ mod tests {
         ));
 
         let agentic = session.agentic.as_ref().unwrap();
-        assert!(agentic.ledger.all_indexed());
-        assert!(!agentic.ledger.is_own(&[7; 32]));
+        assert!(agentic.ledger.all_settled());
+        assert_eq!(agentic.ledger.published(), 0);
         assert!(!agentic.fold_dirty, "the chat gained no published row");
     }
 
@@ -1175,8 +1196,8 @@ mod tests {
             std::slice::from_ref(&event),
             Ingest::AlreadyIngested
         ));
-        assert!(agentic.ledger.is_own(&[9; 32]));
-        assert!(!agentic.ledger.all_indexed());
+        assert_eq!(agentic.ledger.published(), 1);
+        assert!(!agentic.ledger.all_settled(), "in flight until it commits");
         assert!(agentic.fold_dirty);
     }
 
@@ -1230,7 +1251,7 @@ mod tests {
         let at = session.push_published(Message::Error("boom".into()), Place::End, &ndb, None);
         assert_eq!(at, 0);
         assert!(matches!(&session.chat[at], Message::Error(text) if text == "boom"));
-        assert!(session.agentic.as_ref().unwrap().ledger.own().is_empty());
+        assert_eq!(session.agentic.as_ref().unwrap().ledger.published(), 0);
     }
 
     /// With a key the row's note is published and recorded as this host's.
@@ -1242,7 +1263,7 @@ mod tests {
         let error = Message::Error("boom".into());
         session.push_published(error, Place::Turn, &ndb, Some(&sk));
         assert_eq!(session.chat.len(), 1);
-        assert_eq!(session.agentic.as_ref().unwrap().ledger.own().len(), 1);
+        assert_eq!(session.agentic.as_ref().unwrap().ledger.published(), 1);
     }
 
     /// A todo list over the wire budget is shown but not published: cut JSON
@@ -1256,6 +1277,6 @@ mod tests {
         let todos = serde_json::json!([{"content": big, "status": "pending"}]);
         session.push_published(Message::TodoUpdate(todos), Place::Turn, &ndb, Some(&sk));
         assert!(matches!(session.chat.as_slice(), [Message::TodoUpdate(_)]));
-        assert!(session.agentic.as_ref().unwrap().ledger.own().is_empty());
+        assert_eq!(session.agentic.as_ref().unwrap().ledger.published(), 0);
     }
 }

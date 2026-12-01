@@ -1434,15 +1434,15 @@ mod tests {
         );
 
         let state = hydrate_test_state("dead-dtag", Some("cli-uuid-123"));
-        let mut note_ids = HashSet::new();
-        note_ids.insert([7u8; 32]);
+        let note_keys = HashSet::from([nostrdb::NoteKey::new(7)]);
         let loaded = session_loader::LoadedSession {
             messages: Vec::new(),
             orders: Vec::new(),
             root_note_id: None,
             last_note_id: None,
             permissions: session::PermissionTracker::new(),
-            note_ids: note_ids.clone(),
+            note_ids: HashSet::from([[7u8; 32]]),
+            note_keys: note_keys.clone(),
             max_order: None,
             max_key: None,
             turns: Vec::new(),
@@ -1464,7 +1464,7 @@ mod tests {
         // The real CLI id is what `claude --resume` needs.
         assert_eq!(agentic.resume_session_id.as_deref(), Some("cli-uuid-123"));
         // History installed as delivered so live polling won't double-append it.
-        assert_eq!(*agentic.ledger.delivered(), note_ids);
+        assert_eq!(*agentic.ledger.delivered(), note_keys);
         // The session keeps the issue it was spawned for, so `s` still opens it.
         assert_eq!(
             manager.get(sid).unwrap().details.issue_url.as_deref(),
@@ -1511,6 +1511,7 @@ mod tests {
             last_note_id: None,
             permissions: session::PermissionTracker::new(),
             note_ids: HashSet::new(),
+            note_keys: HashSet::new(),
             max_order: None,
             max_key: None,
             turns: Vec::new(),

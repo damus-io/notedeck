@@ -62,29 +62,8 @@ impl Dave {
         }
 
         if let Some(wait) = wait {
-            self.schedule_snapshot_wake(host.waker.clone(), now + wait);
-        }
-    }
-
-    /// Wake Dave at `at`, unless a wake already scheduled will. A sleeping
-    /// thread rather than a repaint request, because the headless host has no
-    /// egui context to ask.
-    fn schedule_snapshot_wake(&mut self, waker: notedeck::Waker, at: Instant) {
-        let now = Instant::now();
-        if self.snapshot_wake_at.is_some_and(|pending| pending > now) {
-            return;
-        }
-        self.snapshot_wake_at = Some(at);
-        let sleep = at.saturating_duration_since(now);
-        let spawned = std::thread::Builder::new()
-            .name("dave-snapshot-wake".into())
-            .spawn(move || {
-                std::thread::sleep(sleep);
-                waker.wake();
-            });
-        if let Err(err) = spawned {
-            tracing::warn!("failed to schedule inspector snapshot wake: {err}");
-            self.snapshot_wake_at = None;
+            self.snapshot_wake
+                .schedule(host.waker, now + wait, "dave-snapshot-wake");
         }
     }
 
