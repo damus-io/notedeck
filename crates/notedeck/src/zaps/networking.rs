@@ -359,38 +359,68 @@ async fn fetch_ln_invoice(req: &Url) -> Result<LNInvoice, ZapError> {
     tokio::task::block_in_place(|| promise.block_and_take())
 }
 
+/// Turn a lightning address (LUD-16 `user@domain`) into its LNURL-pay
+/// endpoint, `https://domain/.well-known/lnurlp/user`, or `http` for a Tor
+/// `.onion` domain (LUD-01: clearnet LNURL must be https).
+///
+/// The address comes from someone else's profile, so it is held to
+/// LUD-16's shape rather than pasted into a URL: one `@`, a username of
+/// letters, digits and `-_.+`, and a plain host name of two or more
+/// labels. Anything that would add a port, userinfo, path, query or
+/// fragment, or point somewhere other than `domain`, is refused. Only the
+/// *last* label decides `.onion`, so `x.onion.evil.com` stays https.
 pub(crate) fn generate_endpoint_url(lud16: &str) -> Result<Url, ZapError> {
-    let (user, domain, use_http) = {
-        let mut split = lud16.split('@');
-        let user = split
-            .next()
-            .ok_or_else(|| ZapError::InvalidLud16("lud16 did not have username".to_owned()))?;
+    let (user, domain) = lud16
+        .trim()
+        .split_once('@')
+        .ok_or_else(|| ZapError::InvalidLud16(format!("{lud16} has no '@'")))?;
 
-        let domain = split
-            .next()
-            .ok_or_else(|| ZapError::InvalidLud16("lud16 did not have domain".to_owned()))?;
+    if user.is_empty() || !user.chars().all(is_lud16_username_char) {
+        return Err(ZapError::InvalidLud16(format!(
+            "{lud16}: the username may only hold letters, digits and -_.+"
+        )));
+    }
 
-        let mut domain_split = domain.split('.');
+    if !is_host_name(domain) {
+        return Err(ZapError::InvalidLud16(format!(
+            "{lud16}: {domain} isn't a plain domain name"
+        )));
+    }
 
-        let _ = domain_split
-            .next()
-            .ok_or_else(|| ZapError::InvalidLud16("lud16 domain is invalid".to_owned()))?;
+    let scheme = if is_onion(domain) { "http" } else { "https" };
+    Url::parse(&format!("{scheme}://{domain}/.well-known/lnurlp/{user}"))
+        .map_err(|e| ZapError::endpoint_error(e.to_string()))
+}
 
-        let tld = domain_split.next().ok_or_else(|| {
-            ZapError::InvalidLud16("lud16 domain does not include tld".to_owned())
-        })?;
+/// Whether `c` may appear in a LUD-16 username (`a-z0-9-_.+`, any case).
+fn is_lud16_username_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+')
+}
 
-        let use_http = tld == "onion";
+/// Whether `domain` is a plain host name: two or more non-empty labels of
+/// letters, digits and `-`, the last of them not a number. Letters may be
+/// non-ASCII (an internationalised domain); URL delimiters such as
+/// `/ ? # : @ \` are not letters. No top-level domain is numeric, so an
+/// IPv4 address is refused too.
+fn is_host_name(domain: &str) -> bool {
+    let mut labels = 0;
+    let mut last = "";
+    for label in domain.split('.') {
+        if label.is_empty() || !label.chars().all(|c| c.is_alphanumeric() || c == '-') {
+            return false;
+        }
+        labels += 1;
+        last = label;
+    }
+    labels >= 2 && !last.chars().all(|c| c.is_ascii_digit())
+}
 
-        (user, domain, use_http)
-    };
-
-    let url_str = format!(
-        "http{}://{domain}/.well-known/lnurlp/{user}",
-        if use_http { "" } else { "s" }
-    );
-
-    Url::parse(&url_str).map_err(|e| ZapError::endpoint_error(e.to_string()))
+/// Whether `domain` is a Tor onion service: its last label is `onion`.
+fn is_onion(domain: &str) -> bool {
+    domain
+        .rsplit('.')
+        .next()
+        .is_some_and(|tld| tld.eq_ignore_ascii_case("onion"))
 }
 
 #[cfg(test)]
@@ -604,6 +634,55 @@ mod tests {
         let inner = inner.unwrap();
 
         assert!(inner.invoice.as_str().starts_with("lnbc"));
+    }
+
+    #[test]
+    fn only_a_final_onion_label_means_http() {
+        let url = |lud16| generate_endpoint_url(lud16).expect(lud16).to_string();
+        assert_eq!(
+            url("jb55@sendsats.lol"),
+            "https://sendsats.lol/.well-known/lnurlp/jb55"
+        );
+        assert_eq!(
+            url("me@pay.example.onion"),
+            "http://pay.example.onion/.well-known/lnurlp/me"
+        );
+        assert_eq!(url("me@x.ONION"), "http://x.onion/.well-known/lnurlp/me");
+        // A clearnet domain with "onion" as its second label is clearnet,
+        // and must not be fetched in cleartext.
+        assert_eq!(
+            url("me@x.onion.evil.com"),
+            "https://x.onion.evil.com/.well-known/lnurlp/me"
+        );
+    }
+
+    #[test]
+    fn a_lightning_address_cannot_steer_the_url() {
+        for lud16 in [
+            "nouser",
+            "@example.com",
+            "me@",
+            "me@localhost",
+            "me@example..com",
+            "me@example.com.",
+            "a@b@example.com",
+            "me@evil.com/x?",
+            "me@evil.com#",
+            "me@evil.com:8080",
+            "me@evil.com\\@victim.com",
+            "me@127.0.0.1:9735",
+            "me@127.0.0.1",
+            "me@192.168.1.1",
+            "../../admin@example.com",
+            "me?x=1@example.com",
+            "me#@example.com",
+            "m e@example.com",
+        ] {
+            assert!(
+                generate_endpoint_url(lud16).is_err(),
+                "{lud16} should be refused"
+            );
+        }
     }
 
     #[test]
