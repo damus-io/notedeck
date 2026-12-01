@@ -711,6 +711,27 @@ fn render_notedeck(app: &mut dyn App, app_ctx: &mut AppContext, egui: Option<&mu
 }
 
 impl eframe::App for Notedeck {
+    /// Keep the host running while its window is hidden.
+    ///
+    /// A minimized window, or on macOS one that is occluded (behind another
+    /// window, on another Space), gets no [`ui`](eframe::App::ui) pass:
+    /// eframe runs only this on each repaint request. With no tick, nothing
+    /// serves the tool socket, so an `nd` call would wait until the window
+    /// was shown again. A hidden window therefore runs the headless half of a
+    /// frame here: background work and every app's `update`, with no render.
+    ///
+    /// A shown window ticks in `ui`, which eframe calls right after this.
+    /// eframe can still run `ui` for a hidden window that is asked for its
+    /// pixels (a screenshot); that pass runs `update` a second time, which
+    /// polls again and finds nothing new.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().visible()) != Some(false) {
+            return;
+        }
+        profiling::scope!("hidden tick");
+        self.tick_core(None);
+    }
+
     #[profiling::function]
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         profiling::finish_frame!();
@@ -2245,6 +2266,44 @@ mod tick_headless_tests {
             Some(true),
             "a GUI app must get its host's egui context"
         );
+    }
+
+    /// A hidden window gets no `ui` pass from eframe, only `logic`, so a
+    /// minimized or occluded notedeck must tick there or nothing serves its
+    /// socket (`nd` hung until the window was shown). A shown window's
+    /// `logic` leaves the tick to the `ui` pass that follows it.
+    #[tokio::test]
+    async fn a_hidden_window_ticks_in_logic() {
+        let tmp = tempfile::TempDir::new().expect("tmp dir");
+        let mut notedeck = test_notedeck(&tmp);
+        let updates = Rc::new(Cell::new(0));
+        let renders = Rc::new(Cell::new(0));
+        notedeck.set_app(CountingApp {
+            updates: updates.clone(),
+            renders: renders.clone(),
+        });
+
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let logic = |notedeck: &mut Notedeck, frame: &mut eframe::Frame, minimized: bool| {
+            let mut input = egui::RawInput::default();
+            input.viewports.insert(
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    minimized: Some(minimized),
+                    occluded: Some(false),
+                    ..Default::default()
+                },
+            );
+            let _ = ctx.run_logic(&input, |ctx| eframe::App::logic(notedeck, ctx, frame));
+        };
+
+        logic(&mut notedeck, &mut frame, true);
+        assert_eq!(updates.get(), 1, "a hidden window's logic must tick");
+        assert_eq!(renders.get(), 0, "a hidden window has nothing to render");
+
+        logic(&mut notedeck, &mut frame, false);
+        assert_eq!(updates.get(), 1, "a shown window ticks in ui, not logic");
     }
 
     /// Advancing the counter is only half of it: the render path records cache
