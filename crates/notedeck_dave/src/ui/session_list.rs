@@ -1664,8 +1664,9 @@ fn project_section_ui(
 const NO_CARD_LABEL: &str = "No card";
 
 /// Render one card group's collapsible section in group grouping: the
-/// group's header, such as a headway board's emoji and title (or
-/// [`NO_CARD_LABEL`]), as its header, then its sessions' rows as a workspace draws them (see [`workspace_rows_ui`]). Open/closed comes from
+/// group's label, such as a headway board's title (or [`NO_CARD_LABEL`]), as
+/// its header, behind the group's emoji where it has one and the board glyph
+/// where it doesn't, then its sessions' rows as a workspace draws them (see [`workspace_rows_ui`]). Open/closed comes from
 /// the external `CollapseState`, as for the host and project sections.
 fn group_section_ui(
     ui: &mut egui::Ui,
@@ -1684,15 +1685,20 @@ fn group_section_ui(
     let text = if group.is_ungrouped() {
         NO_CARD_LABEL
     } else {
-        group.header.as_str()
+        group.label.as_str()
     };
+    // A group with its own glyph (a board's emoji) wears it in the icon's place.
+    let icon = group
+        .emoji
+        .as_deref()
+        .map_or(HeaderIcon::Board, HeaderIcon::Glyph);
     let header = collapsible_header_ui(
         ui,
         HeaderParams {
             text,
             font: egui::FontId::proportional(13.0),
             color: HeaderColor::StrongOnHover,
-            icon: HeaderIcon::Board,
+            icon,
             height: 22.0,
             truncate_from_start: false,
             git_lines: None,
@@ -1799,7 +1805,7 @@ const EPIC_INDENT: i8 = 8;
 /// how it's drawn ([`HeaderIcon::paint`]), so [`collapsible_header_ui`] stays
 /// agnostic to the specific glyph.
 #[derive(Clone, Copy)]
-enum HeaderIcon {
+enum HeaderIcon<'a> {
     /// A monitor silhouette for a host/machine section.
     Host,
     /// A folder silhouette for a project section.
@@ -1810,9 +1816,12 @@ enum HeaderIcon {
     Board,
     /// A card with a stack of subissue lines, for an epic inside a board.
     Epic,
+    /// A group's own glyph (a headway board's emoji), drawn as text in place
+    /// of [`Board`](Self::Board)'s generic one.
+    Glyph(&'a str),
 }
 
-impl HeaderIcon {
+impl HeaderIcon<'_> {
     /// Left-edge icon rect for this glyph within the header row `rect`.
     fn icon_rect(self, rect: egui::Rect) -> egui::Rect {
         let left = rect.left() + 2.0;
@@ -1845,6 +1854,13 @@ impl HeaderIcon {
                     egui::vec2(w, h),
                 )
             }
+            HeaderIcon::Glyph(_) => {
+                let s = 14.0;
+                egui::Rect::from_min_size(
+                    egui::pos2(left - 1.0, rect.center().y - s / 2.0),
+                    egui::vec2(s, s),
+                )
+            }
             HeaderIcon::Worktree => {
                 let s = 12.0;
                 egui::Rect::from_min_size(
@@ -1863,6 +1879,15 @@ impl HeaderIcon {
             HeaderIcon::Worktree => paint_worktree_icon(painter, rect, color),
             HeaderIcon::Board => paint_board_icon(painter, rect, color),
             HeaderIcon::Epic => paint_epic_icon(painter, rect, color),
+            HeaderIcon::Glyph(glyph) => {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    glyph,
+                    egui::FontId::proportional(12.0),
+                    color,
+                );
+            }
         }
     }
 }
@@ -1896,7 +1921,7 @@ struct HeaderParams<'a> {
     /// Text/icon color treatment.
     color: HeaderColor,
     /// Glyph painted at the left edge.
-    icon: HeaderIcon,
+    icon: HeaderIcon<'a>,
     /// Row height.
     height: f32,
     /// Truncate the text from the *start* (keep the tail) via
@@ -2758,8 +2783,8 @@ mod tests {
 
     /// The title of the board [`board_sessions`]' notedeck cards are on, slug `dave`.
     const DAVE_BOARD: &str = "Dave agent";
-    /// The dave board's emoji, drawn before its title in its header; the
-    /// game board has none, so the snapshot shows a header either way.
+    /// The dave board's emoji, drawn as its header's icon; the game board has
+    /// none and keeps the board glyph, so the snapshot shows both.
     const DAVE_BOARD_EMOJI: &str = "🤖";
     /// The title of the board its crownfolk cards are on, slug `game`.
     const GAME_BOARD: &str = "Crownfolk";
@@ -2811,9 +2836,8 @@ mod tests {
     }
 
     /// Clicking the header's board button asks for group grouping, and with
-    /// it on, the list draws a header per board, by its title (after its emoji,
-    /// when it has one), and one for no card; the folder button asks to go
-    /// back.
+    /// it on, the list draws a header per board, by its title, and one for no
+    /// card; the folder button asks to go back.
     #[test]
     fn the_grouping_toggle_switches_to_board_headers() {
         // Notedeck's fonts, which draw the board's emoji; egui's own lack it.
@@ -2854,9 +2878,8 @@ mod tests {
         // The app applies the action to its collapse state.
         harness.state_mut().ui.collapse_state.set_grouping(grouping);
         harness.run();
-        // The dave board's emoji leads its title in its header.
-        let dave_header = format!("{DAVE_BOARD_EMOJI} {DAVE_BOARD}");
-        for header in [dave_header.as_str(), GAME_BOARD, NO_CARD_LABEL] {
+        // The dave board's emoji is its icon, not part of its label.
+        for header in [DAVE_BOARD, GAME_BOARD, NO_CARD_LABEL] {
             assert!(
                 harness.query_by_label(header).is_some(),
                 "{header} header drawn"
@@ -2872,7 +2895,7 @@ mod tests {
     }
 
     /// The list in group grouping: a header per board by title (the dave
-    /// board's after its emoji), an epic's
+    /// board's emoji in place of the board glyph), an epic's
     /// header with its progress over its subissues' sessions, then the
     /// sessions with no card.
     #[test]

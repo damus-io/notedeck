@@ -14,7 +14,6 @@
 //! crates that own the data (e.g. headway renderers in `notedeck_headway`) and
 //! are registered at app startup, keeping this crate free of those dependencies.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 
 use nostrdb::{Filter, Ndb, Note, Transaction};
@@ -309,21 +308,10 @@ pub struct OutlineGroup {
     pub key: String,
     /// What a header over the group shows (the board's title).
     pub label: String,
-    /// A glyph a header shows before the [`label`](Self::label) so groups
-    /// tell apart at a glance (the board's emoji), or `None` for none.
+    /// A glyph that stands for the group so groups tell apart at a glance
+    /// (the board's emoji): a header draws it as the group's icon, in place
+    /// of a generic one. `None` for none.
     pub emoji: Option<String>,
-}
-
-impl OutlineGroup {
-    /// What a header over the group shows: the [`emoji`](Self::emoji), a
-    /// space, then the [`label`](Self::label) (`🚀 Launch`), or the bare
-    /// label when there is no emoji. Borrowed unless there is one to join.
-    pub fn header(&self) -> Cow<'_, str> {
-        match &self.emoji {
-            Some(emoji) => Cow::Owned(format!("{emoji} {}", self.label)),
-            None => Cow::Borrowed(&self.label),
-        }
-    }
 }
 
 /// `done` of `total` parts finished.

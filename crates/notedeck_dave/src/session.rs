@@ -1795,11 +1795,10 @@ pub struct OutlineGroupRows {
     /// [`SessionManager::lineage_changed`]), so this is never stale for long.
     /// What the groups sort by.
     pub label: String,
-    /// What the group's header shows, as of the same regroup: the
-    /// [`header`](notedeck::OutlineGroup::header) of its group, the label with
-    /// the group's emoji (a board's) before it. Joined here, once a regroup,
-    /// rather than every frame the header is drawn.
-    pub header: String,
+    /// The group's [`emoji`](notedeck::OutlineGroup::emoji) (a board's) as
+    /// of the same regroup, drawn as its header's icon; `None` keeps the
+    /// generic board glyph.
+    pub emoji: Option<String>,
     /// The group's sessions whose cards are subissues of an epic, one group
     /// per epic, by its ref. Drawn before [`session_ids`](Self::session_ids).
     pub epics: Vec<EpicGroup>,
@@ -2184,7 +2183,7 @@ fn outline_groups(
             None => groups.push(OutlineGroupRows {
                 key: key.to_owned(),
                 label: group.map(|g| g.label.clone()).unwrap_or_default(),
-                header: group.map(|g| g.header().into_owned()).unwrap_or_default(),
+                emoji: group.and_then(|g| g.emoji.clone()),
                 epics: Vec::new(),
                 session_ids: vec![id],
                 rows: Vec::new(),

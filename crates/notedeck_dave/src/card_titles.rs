@@ -446,10 +446,7 @@ mod tests {
         assert!(titles.store(r, on("dave", "Agent"), 2.0), "renamed");
         let decorated = on("dave", "Agent").with_group_emoji("🤖");
         assert!(titles.store(r, decorated, 2.5), "given an emoji");
-        assert_eq!(
-            titles.group(r).map(|g| g.header()).as_deref(),
-            Some("🤖 Agent")
-        );
+        assert_eq!(titles.group(r).and_then(|g| g.emoji.as_deref()), Some("🤖"));
         assert!(titles.store(r, on("ux", "UX"), 3.0), "moved boards");
         assert_eq!(titles.group(r).map(|g| g.key.as_str()), Some("ux"));
         titles.store(r, CardLookup::card("UT5"), 4.0);
