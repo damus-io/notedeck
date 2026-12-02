@@ -58,10 +58,3 @@ pub fn send_direct_message(sender: &mut DeviceHarness, recipient_npub: &str, con
     sender.step();
     std::thread::sleep(Duration::from_millis(25));
 }
-
-/// Builds a stable batch of unique message contents for one directed path.
-pub fn build_direct_message_batch(sender: &str, recipient: &str, count: usize) -> Vec<String> {
-    (1..=count)
-        .map(|idx| format!("{sender}->{recipient}:{idx:03}"))
-        .collect()
-}

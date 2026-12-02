@@ -1,7 +1,5 @@
 //! Fixture builders and raw NostrDB preload helpers for Messages end-to-end tests.
 
-use std::collections::BTreeSet;
-use std::path::Path;
 use std::time::Instant;
 
 use nostr::{
@@ -9,91 +7,15 @@ use nostr::{
     nips::nip44,
     util::JsonUtil,
 };
-use nostrdb::{FilterBuilder, Ndb, Note, NoteBuilder, Transaction};
+use nostrdb::{Note, NoteBuilder, Transaction};
 use nostrdb_net::FullKeypair;
 use notedeck::unix_time_secs;
-use notedeck_messages::nip17::{
-    conversation_filter, parse_chat_message, parse_dm_relay_list_relays,
-    participant_dm_relay_list_filter, OsRng,
-};
+use notedeck_messages::nip17::{participant_dm_relay_list_filter, OsRng};
 
 // Re-export general fixtures from the shared harness.
-pub use notedeck_testing::fixtures::{
-    ndb_path, nostr_pubkey, open_ndb, seed_cluster_known_profiles, seed_local_notes_in_data_dir,
-    seed_local_profile_metadata, test_config, wait_for_import_count,
-};
+pub use notedeck_testing::fixtures::{nostr_pubkey, seed_local_profile_metadata, test_config};
 
-use super::{AccountCluster, DeviceHarness, TEST_TIMEOUT};
-
-/// Seeds one account's DM relay-list note on every device in the cluster.
-pub fn seed_cluster_dm_relay_list(cluster: &mut AccountCluster, relay: &str) {
-    for device in &mut cluster.devices {
-        seed_local_dm_relay_list(device, &cluster.account, relay);
-    }
-}
-
-/// Seeds raw local giftwrap JSON into one device NostrDB using the account key.
-pub fn seed_local_giftwraps_in_data_dir(
-    data_dir: &Path,
-    account: &FullKeypair,
-    note_jsons: &[String],
-) {
-    let db_path = ndb_path(data_dir);
-    std::fs::create_dir_all(&db_path).expect("create messages db dir");
-
-    let ndb = Ndb::new(db_path.to_str().expect("db path"), &test_config()).expect("ndb");
-    ndb.add_key(&account.secret_key.secret_bytes());
-
-    for note_json in note_jsons {
-        ndb.process_client_event(note_json)
-            .expect("ingest pre-seeded local giftwrap");
-    }
-
-    let filters = [FilterBuilder::new()
-        .kinds([1059])
-        .pubkeys([account.pubkey.bytes()])
-        .build()];
-    wait_for_import_count(
-        &ndb,
-        &filters,
-        32,
-        note_jsons.len(),
-        "timed out waiting for local giftwrap preload",
-    );
-}
-
-/// Returns the local chat-message set stored in one device data dir before startup.
-pub fn local_chat_messages_in_data_dir(data_dir: &Path, account: &FullKeypair) -> BTreeSet<String> {
-    let ndb = open_ndb(data_dir);
-    let txn = Transaction::new(&ndb).expect("txn");
-    let filters = conversation_filter(&account.pubkey);
-    let results = ndb
-        .query(&txn, &filters, 1024)
-        .expect("query local chat messages from disk");
-
-    results
-        .into_iter()
-        .filter_map(|result| parse_chat_message(&result.note).map(|msg| msg.message.to_owned()))
-        .collect()
-}
-
-/// Returns the raw local giftwrap wrapper timestamps stored before app startup.
-pub fn local_giftwrap_created_ats_in_data_dir(data_dir: &Path, account: &FullKeypair) -> Vec<u64> {
-    let ndb = open_ndb(data_dir);
-    let txn = Transaction::new(&ndb).expect("txn");
-    let filters = [FilterBuilder::new()
-        .kinds([1059])
-        .pubkeys([account.pubkey.bytes()])
-        .build()];
-    let results = ndb
-        .query(&txn, &filters, 32)
-        .expect("query local giftwrap wrappers from disk");
-
-    results
-        .into_iter()
-        .map(|result| result.note.created_at())
-        .collect()
-}
+use super::{DeviceHarness, TEST_TIMEOUT};
 
 /// Seeds a local-only kind `10050` DM relay-list note through the app's real path.
 ///
@@ -170,89 +92,6 @@ pub fn seed_local_dm_relay_list_ndb_only_with_relays(
     }
 }
 
-/// Returns the latest DM relay-list relay URLs stored locally for one account.
-pub fn local_dm_relay_list_relays(
-    device: &mut DeviceHarness,
-    account: &FullKeypair,
-) -> Vec<String> {
-    let app_ctx = &mut device.state_mut().notedeck.app_context();
-    let filter = participant_dm_relay_list_filter(&account.pubkey);
-    let txn = Transaction::new(app_ctx.ndb).expect("txn");
-    let results = app_ctx
-        .ndb
-        .query(&txn, std::slice::from_ref(&filter), 1)
-        .expect("query local dm relay list");
-    let Some(result) = results.first() else {
-        return Vec::new();
-    };
-
-    parse_dm_relay_list_relays(&result.note)
-        .into_iter()
-        .map(|relay| relay.to_string())
-        .collect()
-}
-
-/// One stored version of an account's DM relay-list note.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DmRelayListVersion {
-    pub created_at: u64,
-    pub relays: Vec<String>,
-}
-
-/// Returns locally stored DM relay-list note versions for one account, newest first.
-pub fn local_dm_relay_list_versions(
-    device: &mut DeviceHarness,
-    account: &FullKeypair,
-) -> Vec<DmRelayListVersion> {
-    let app_ctx = &mut device.state_mut().notedeck.app_context();
-    let filter = FilterBuilder::new()
-        .kinds([10050])
-        .authors([account.pubkey.bytes()])
-        .build();
-    let txn = Transaction::new(app_ctx.ndb).expect("txn");
-    let results = app_ctx
-        .ndb
-        .query(&txn, std::slice::from_ref(&filter), 8)
-        .expect("query local dm relay list versions");
-
-    results
-        .into_iter()
-        .map(|result| DmRelayListVersion {
-            created_at: result.note.created_at(),
-            relays: parse_dm_relay_list_relays(&result.note)
-                .into_iter()
-                .map(|relay| relay.to_string())
-                .collect(),
-        })
-        .collect()
-}
-
-/// Builds signed local kind `14` notes for one sender-to-recipient conversation subset.
-pub fn build_local_chat_note_jsons(
-    sender: &FullKeypair,
-    recipient: &FullKeypair,
-    messages: &[&str],
-) -> Vec<String> {
-    messages
-        .iter()
-        .enumerate()
-        .map(|(idx, message)| {
-            NoteBuilder::new()
-                .kind(14)
-                .content(message)
-                .created_at(1_700_000_000 + idx as u64)
-                .start_tag()
-                .tag_str("p")
-                .tag_str(&recipient.pubkey.hex())
-                .sign(&sender.secret_key.secret_bytes())
-                .build()
-                .expect("signed local chat note")
-                .json()
-                .expect("signed local chat note json")
-        })
-        .collect()
-}
-
 /// Builds a valid kind `1059` giftwrap with an explicit wrapper timestamp.
 pub fn build_backdated_giftwrap_note(
     sender: &FullKeypair,
@@ -306,76 +145,6 @@ pub fn build_backdated_giftwrap_note(
         .sign(&wrap_keys.secret_key.secret_bytes())
         .build()
         .expect("giftwrap note")
-}
-
-/// Builds a valid kind `1059` note that cannot be decrypted by the intended recipient.
-pub fn build_invalid_giftwrap_note(recipient: &FullKeypair, wrap_created_at: u64) -> Note<'static> {
-    let wrap_keys = FullKeypair::generate();
-    NoteBuilder::new()
-        .kind(1059)
-        .content("not-a-valid-nip44-payload")
-        .created_at(wrap_created_at)
-        .start_tag()
-        .tag_str("p")
-        .tag_str(&recipient.pubkey.hex())
-        .sign(&wrap_keys.secret_key.secret_bytes())
-        .build()
-        .expect("invalid giftwrap note")
-}
-
-/// Builds a valid-looking kind `1059` note addressed to one recipient but encrypted for another.
-pub fn build_misdirected_giftwrap_note(
-    sender: &FullKeypair,
-    tagged_recipient: &FullKeypair,
-    encryption_recipient: &FullKeypair,
-    message: &str,
-    wrap_created_at: u64,
-) -> Note<'static> {
-    let rumor_json = EventBuilder::new(Kind::PrivateDirectMessage, message)
-        .tags([Tag::public_key(nostr_pubkey(&tagged_recipient.pubkey))])
-        .build(nostr_pubkey(&sender.pubkey))
-        .as_json();
-
-    let mut rng = OsRng;
-    let encrypted_rumor = nip44::encrypt_with_rng(
-        &mut rng,
-        &sender.secret_key,
-        &nostr_pubkey(&tagged_recipient.pubkey),
-        &rumor_json,
-        nip44::Version::V2,
-    )
-    .expect("encrypt rumor");
-
-    let seal_json = NoteBuilder::new()
-        .kind(13)
-        .content(&encrypted_rumor)
-        .created_at(unix_time_secs())
-        .sign(&sender.secret_key.secret_bytes())
-        .build()
-        .expect("seal note")
-        .json()
-        .expect("seal note json");
-
-    let wrap_keys = FullKeypair::generate();
-    let encrypted_seal = nip44::encrypt_with_rng(
-        &mut rng,
-        &wrap_keys.secret_key,
-        &nostr_pubkey(&encryption_recipient.pubkey),
-        &seal_json,
-        nip44::Version::V2,
-    )
-    .expect("encrypt misdirected seal");
-
-    NoteBuilder::new()
-        .kind(1059)
-        .content(&encrypted_seal)
-        .created_at(wrap_created_at)
-        .start_tag()
-        .tag_str("p")
-        .tag_str(&tagged_recipient.pubkey.hex())
-        .sign(&wrap_keys.secret_key.secret_bytes())
-        .build()
-        .expect("misdirected giftwrap note")
 }
 
 /// Builds a signed kind `10050` DM relay-list note with explicit relay URLs and timestamp.
