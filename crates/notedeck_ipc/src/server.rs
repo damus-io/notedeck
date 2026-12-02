@@ -14,10 +14,9 @@
 //! ([`EventQueue::try_push`]); a reader that stops outright is still dropped
 //! once a write times out.
 
+use crate::sys::{self, FileId, UnixListener, UnixStream};
 use crate::{Request, Response};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -62,32 +61,14 @@ pub struct Listener {
 #[derive(Clone)]
 pub struct Watch {
     path: PathBuf,
-    /// The bound socket file, as `(st_dev, st_ino)`.
-    file: SocketFile,
+    /// The bound socket file.
+    file: FileId,
     /// When the listener started; [`last_request`](Self::last_request) counts
     /// from here.
     started: Instant,
     /// Milliseconds after `started` that the last connection arrived, or 0
     /// for none yet.
     last_request: Arc<AtomicU64>,
-}
-
-/// One socket file's identity, so a replacement at the same path shows.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct SocketFile {
-    dev: u64,
-    ino: u64,
-}
-
-impl SocketFile {
-    /// The file at `path` now, or `None` when there is none.
-    fn at(path: &Path) -> Option<Self> {
-        let meta = std::fs::metadata(path).ok()?;
-        Some(Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
-        })
-    }
 }
 
 impl Watch {
@@ -101,7 +82,7 @@ impl Watch {
     /// Whether the socket file at the path is still the one this listener
     /// bound: `false` once it's removed or another notedeck replaced it.
     pub fn still_ours(&self) -> bool {
-        SocketFile::at(&self.path) == Some(self.file)
+        sys::file_id(&self.path) == Some(self.file)
     }
 
     /// Mark a connection as just arrived.
@@ -380,8 +361,8 @@ impl Listener {
         }
 
         let listener = UnixListener::bind(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        let file = SocketFile::at(path).ok_or_else(|| {
+        sys::restrict_to_user(path)?;
+        let file = sys::file_id(path).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "the socket vanished as it was bound",
@@ -563,8 +544,12 @@ mod tests {
         })
         .unwrap();
 
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "only this user may call tools");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "only this user may call tools");
+        }
 
         let client = thread::spawn({
             let path = path.clone();

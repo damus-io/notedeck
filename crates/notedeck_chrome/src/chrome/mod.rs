@@ -608,7 +608,6 @@ impl notedeck::App for Chrome {
         self.poll_user_keymap(ctx);
 
         // Before the apps update, so an app a request starts runs this tick.
-        #[cfg(unix)]
         self.poll_ipc(ctx);
 
         // Update opened apps every frame so background processing
@@ -639,7 +638,6 @@ impl notedeck::App for Chrome {
         self.command_bar_keys(ctx, ui);
 
         // Intents socket requests raised in `update`.
-        #[cfg(unix)]
         self.apply_ipc_intents(ctx, ui);
         // Intents queued UI tool calls raised in `update`.
         self.apply_queued_tool_intents(ctx, ui);

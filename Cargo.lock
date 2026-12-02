@@ -7156,6 +7156,7 @@ dependencies = [
  "regex",
  "serde_json",
  "tempfile",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -7952,6 +7953,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "uds_windows",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

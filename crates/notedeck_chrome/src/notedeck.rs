@@ -206,7 +206,6 @@ async fn async_main() {
 /// taken the socket file.
 #[cfg(not(target_arch = "wasm32"))]
 async fn run_headless(base_path: std::path::PathBuf, args: Vec<String>, serve: Option<ServeExit>) {
-    #[cfg(unix)]
     if serve.is_some() {
         let path = notedeck_ipc::socket_path();
         if notedeck_ipc::probe(&path, SERVE_PROBE_TIMEOUT) {
@@ -281,13 +280,11 @@ async fn run_headless(base_path: std::path::PathBuf, args: Vec<String>, serve: O
 }
 
 /// A `--serve` notedeck's socket, and when to stop serving it.
-#[cfg(unix)]
 struct Serving {
     exit: ServeExit,
     watch: notedeck_ipc::Watch,
 }
 
-#[cfg(unix)]
 impl Serving {
     /// Why the loop should stop now, if it should. Read once a tick, and the
     /// loop ticks at least every [`HEADLESS_MAX_IDLE`].
@@ -299,21 +296,6 @@ impl Serving {
             return Some("the socket has been idle");
         }
         None
-    }
-}
-
-/// Off Unix there is no socket, so nothing to serve.
-#[cfg(not(unix))]
-struct Serving {
-    exit: ServeExit,
-    watch: (),
-}
-
-#[cfg(not(unix))]
-impl Serving {
-    fn stop_reason(&self) -> Option<&'static str> {
-        let _ = (self.exit, self.watch);
-        Some("there is no socket off unix")
     }
 }
 

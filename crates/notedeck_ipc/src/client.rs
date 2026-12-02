@@ -1,8 +1,8 @@
 //! The calling end: a small blocking client for `nd`.
 
+use crate::sys::UnixStream;
 use crate::{Request, Response};
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
