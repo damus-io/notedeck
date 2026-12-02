@@ -4829,24 +4829,37 @@ fn header_title_ui(
         header_title_text_ui(ui, title, refs);
         return None;
     };
-    let row = ui.horizontal(|ui| {
-        // The title gives up the button's room, so a long one truncates
-        // before the button rather than pushing it out of the header.
-        let gap = ui.spacing().item_spacing.x;
-        let room = (ui.available_width() - COPY_BUTTON_SIZE - gap).max(0.0);
-        ui.scope(|ui| {
+    // The title gives up the button's room, so a long one truncates before
+    // the button rather than pushing it out of the header.
+    let gap = ui.spacing().item_spacing.x;
+    let room = (ui.available_width() - COPY_BUTTON_SIZE - gap).max(0.0);
+    let title_rect = ui
+        .scope(|ui| {
             ui.set_max_width(room);
-            header_title_text_ui(ui, title, refs);
-        });
-        notedeck_ui::copy_ref_button(ui, session_ref).rect
-    });
-    Some(row.inner)
+            header_title_text_ui(ui, title, refs)
+        })
+        .inner;
+    // Placed beside the title, centred on its line, rather than laid out in
+    // a row: a row is at least `interact_size.y` tall, which would push the
+    // subtitle down and out of the header's fixed-height clip.
+    let button = egui::Rect::from_center_size(
+        egui::pos2(
+            title_rect.right() + gap + COPY_BUTTON_SIZE / 2.0,
+            title_rect.center().y,
+        ),
+        egui::Vec2::splat(COPY_BUTTON_SIZE),
+    );
+    Some(notedeck_ui::widgets::copy_ref_button_at(ui, button, session_ref).rect)
 }
 
 /// The header title's text: `title` with its references drawn as their
 /// chips when `refs` is given and the title holds one, else plain text,
-/// end-truncated.
-fn header_title_text_ui(ui: &mut egui::Ui, title: &str, refs: Option<&mut TitleRefs<'_, '_>>) {
+/// end-truncated. Returns the rect it took.
+fn header_title_text_ui(
+    ui: &mut egui::Ui,
+    title: &str,
+    refs: Option<&mut TitleRefs<'_, '_>>,
+) -> egui::Rect {
     let refs = refs.filter(|refs| {
         refs.note
             .registries
@@ -4855,11 +4868,12 @@ fn header_title_text_ui(ui: &mut egui::Ui, title: &str, refs: Option<&mut TitleR
             .is_some()
     });
     let Some(refs) = refs else {
-        ui.add(
-            egui::Label::new(egui::RichText::new(title).size(HEADER_TITLE_SIZE))
-                .wrap_mode(egui::TextWrapMode::Truncate),
-        );
-        return;
+        return ui
+            .add(
+                egui::Label::new(egui::RichText::new(title).size(HEADER_TITLE_SIZE))
+                    .wrap_mode(egui::TextWrapMode::Truncate),
+            )
+            .rect;
     };
     let font_id = egui::FontId::proportional(HEADER_TITLE_SIZE);
     let height = ui.fonts_mut(|f| f.row_height(&font_id));
@@ -4878,6 +4892,7 @@ fn header_title_text_ui(ui: &mut egui::Ui, title: &str, refs: Option<&mut TitleR
         // its card.
         notedeck::Interaction::Open,
     );
+    rect
 }
 
 #[cfg(test)]
@@ -6500,8 +6515,51 @@ mod tests {
         assert_eq!(*copied.borrow(), vec![session_ref]);
     }
 
+    /// The copy button doesn't make the header taller: the chat view clips
+    /// the header to a fixed 32px, so a taller title line cuts the subtitle
+    /// (host:cwd · walltime) in half.
+    #[test]
+    fn the_copy_button_leaves_the_header_height_alone() {
+        use crate::backend::BackendType;
+        use crate::session::SessionManager;
+
+        let height = |session_ref: Option<&'static str>| {
+            let mut sessions = SessionManager::new();
+            let id = sessions.new_session(
+                std::path::PathBuf::from("/tmp/project"),
+                AiMode::Agentic,
+                BackendType::Claude,
+            );
+            sessions.get_mut(id).expect("session").details.hostname = "monad".to_owned();
+            let mut height = 0.0;
+            let mut harness = Harness::new_ui(|ui| {
+                let header = ui.scope(|ui| {
+                    super::session_header_ui(
+                        ui,
+                        super::HeaderSession {
+                            details: &sessions.get(id).expect("session").details,
+                            backend_type: BackendType::Claude,
+                            profile_label: None,
+                            is_subagent: false,
+                            session_ref,
+                        },
+                        None,
+                        None,
+                    );
+                });
+                height = header.response.rect.height();
+            });
+            harness.run();
+            drop(harness);
+            height
+        };
+        let without = height(None);
+        let with = height(Some("agentium:maple-river-canyon"));
+        assert_eq!(with, without, "the copy button changed the header's height");
+    }
+
     /// The chat view's header with the session's ref copy button after its
-    /// title.
+    /// title, at the 32px the chat view clips it to.
     #[test]
     #[ignore] // requires lavapipe — run via scripts/snapshot-test
     fn snapshot_session_header_copy_ref() {
@@ -6520,21 +6578,31 @@ mod tests {
 
         let mut harness = notedeck::test_harness::with_notedeck_style(
             Harness::builder()
-                .with_size(egui::vec2(360.0, 44.0))
+                // The panel's 8px margin on each side of the header's 32px.
+                .with_size(egui::vec2(360.0, 48.0))
                 .renderer(notedeck::software_renderer())
                 .build_ui(move |ui| {
-                    super::session_header_ui(
-                        ui,
-                        super::HeaderSession {
-                            details: &sessions.get(id).expect("session").details,
-                            backend_type: BackendType::Claude,
-                            profile_label: None,
-                            is_subagent: false,
-                            session_ref: Some("agentium:maple-river-canyon"),
-                        },
-                        None,
-                        None,
+                    // Clipped to 32px as `DaveUi::ui` clips it, so a header
+                    // that grows shows cut off here as it does in the app.
+                    let rect = egui::Rect::from_min_size(
+                        ui.max_rect().min,
+                        egui::vec2(ui.available_width(), 32.0),
                     );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                        ui.set_clip_rect(rect);
+                        super::session_header_ui(
+                            ui,
+                            super::HeaderSession {
+                                details: &sessions.get(id).expect("session").details,
+                                backend_type: BackendType::Claude,
+                                profile_label: None,
+                                is_subagent: false,
+                                session_ref: Some("agentium:maple-river-canyon"),
+                            },
+                            None,
+                            None,
+                        );
+                    });
                 }),
         );
         harness.run();
