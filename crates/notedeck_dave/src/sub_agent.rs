@@ -72,8 +72,9 @@ pub(crate) struct SubAgent {
     catalog: Catalog,
     /// The catalog as the model sees it.
     model_tools: HashMap<String, Tool>,
-    /// The SearXNG instance its searches go to.
-    search_url: Option<String>,
+    /// Where its searches go: Anthropic's Messages API
+    /// ([`crate::web_tools::search_endpoint`], resolved).
+    search: Option<Endpoint>,
 }
 
 /// Why a spec's sub-agent can't be set up.
@@ -103,20 +104,20 @@ impl SubAgent {
         find: impl FnOnce(&str) -> Option<AgentSpec>,
         profiles: &BTreeMap<String, BackendProfile>,
         env: impl Fn(&str) -> Option<String>,
-        search_url: Option<String>,
+        search: Option<Endpoint>,
     ) -> Result<Self, SubAgentError> {
         let spec = find(slug).ok_or_else(|| SubAgentError::UnknownSpec(slug.to_owned()))?;
         let endpoint = provider::resolve(&spec.model, profiles, env)?;
-        Self::new(spec, endpoint, search_url)
+        Self::new(spec, endpoint, search)
     }
 
     /// The sub-agent `spec`, answering on `endpoint` (its model, resolved),
-    /// searching `search_url`. Fails if the spec holds private data or calls
+    /// searching through `search`. Fails if the spec holds private data or calls
     /// a sub-agent of its own.
     pub(crate) fn new(
         spec: AgentSpec,
         endpoint: Endpoint,
-        search_url: Option<String>,
+        search: Option<Endpoint>,
     ) -> Result<Self, SubAgentError> {
         spec.check_sub_agent()?;
         if spec.budget.max_cost_cents.is_some() && pricing::rate(&endpoint.model).is_none() {
@@ -135,7 +136,7 @@ impl SubAgent {
             endpoint,
             catalog,
             model_tools,
-            search_url,
+            search,
         })
     }
 
@@ -186,10 +187,18 @@ impl SubAgent {
                 tools: &self.model_tools,
                 ndb,
             };
-            let web = WebClient::new(self.search_url.clone());
+            let web = WebClient::new(self.search.clone());
+            // A search reports what it cost beside its results; it counts
+            // toward the child's budget like a model reply.
             let mut tools = |call: AppToolCall| {
-                let web = &web;
-                async move { web.call(&call).await }
+                let (web, meter) = (&web, &meter);
+                async move {
+                    let value = web.call(&call).await?;
+                    if let Some(cents) = value.get(SPENT_CENTS).and_then(Value::as_f64) {
+                        meter.add(Cost::from_cents(cents));
+                    }
+                    Ok(value)
+                }
             };
             let mut steps = |step: ChildStep<'_>| row.step(step);
             let run = run_child(

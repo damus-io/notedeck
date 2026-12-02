@@ -13,28 +13,55 @@
 //! `127.0.0.1`, or an address in a form only the system resolver reads
 //! (`127.1`, `0x7f.0.0.1`), would get past.
 //!
-//! ## Search is a SearXNG instance
+//! ## Search runs on Anthropic's side
 //!
-//! `web_search` asks the SearXNG instance named by [`SEARCH_URL_VAR`], through
-//! its JSON API (`/search?q=…&format=json`). SearXNG takes no key, can be run
-//! by the user, and answers every engine it fronts in one shape. With the
-//! variable unset, a search answers an error that says so; fetching still
-//! works.
+//! Searching needs someone's index, and scraping a search engine from here
+//! doesn't last: DuckDuckGo's and Mojeek's HTML pages both served a bot
+//! challenge within three requests. So `web_search` is one request to
+//! Anthropic's Messages API with its server-side search tool
+//! (`web_search_20250305`, one use): Anthropic runs the search, and the
+//! answer's result blocks and citations become the tool's answer. It needs
+//! nothing but the Anthropic key the researcher already runs on
+//! ([`search_endpoint`]), and its cost (tokens plus [`SEARCH_CENTS`] a
+//! search) rides back under `spent_cents` for the run's budget.
 //!
 //! [`AgentSpec::validate`]: agentium_core::agent_spec::AgentSpec::validate
 
+use agentium_core::agent_spec::pricing::{self, Cost, Usage};
+use agentium_core::agent_spec::provider::Endpoint;
 use agentium_core::agent_spec::web::{WEB_FETCH, WEB_SEARCH};
+use agentium_core::agent_spec::ModelRef;
 use hyper::Uri;
 use notedeck::network::{is_public, public_url, HyperHttpClient};
 use serde_json::{json, Value};
 
+use crate::backend::SPENT_CENTS;
 use crate::tool_round::{block_on_own_runtime, ToolJob, CANCELLED};
 use crate::tools::{AppToolCall, AppToolResponse};
 use crate::ToolResponses;
 
-/// The process env var naming the SearXNG instance `web_search` asks, e.g.
-/// `https://searx.example.org`.
-pub(crate) const SEARCH_URL_VAR: &str = "NOTEDECK_SEARXNG_URL";
+/// The model a search request runs on: the cheapest Claude, since it only
+/// reports what the search found.
+pub(crate) const SEARCH_MODEL: &str = "claude-haiku-5-5";
+
+/// What one server-side search costs, in cents: $10 per 1,000.
+pub(crate) const SEARCH_CENTS: f64 = 1.0;
+
+/// The `anthropic-version` a search request is sent under.
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+/// The longest a search request may take.
+const SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The provider and model a search request goes to: the `anthropic`
+/// provider (a profile of that slug, or the built-in keyed by
+/// `ANTHROPIC_API_KEY`), resolved as a spec's model is.
+pub(crate) fn search_endpoint() -> ModelRef {
+    ModelRef {
+        provider: "anthropic".to_owned(),
+        model: SEARCH_MODEL.to_owned(),
+    }
+}
 
 /// Most characters of a page's text a fetch answers; the rest is cut, and
 /// the answer says so.
@@ -45,24 +72,22 @@ const MAX_TEXT_CHARS: usize = 20_000;
 const DEFAULT_RESULTS: usize = 8;
 const MAX_RESULTS: usize = 10;
 
-/// Runs web tool calls. Build one per job: its HTTP client's connections
+/// Runs web tool calls. Build one per job: its HTTP clients' connections
 /// belong to the runtime the job runs on.
 pub(crate) struct WebClient {
-    /// Asks the search instance, which may be local.
-    http: HyperHttpClient,
     /// Fetches pages: connects only to public addresses.
     public_http: HyperHttpClient,
-    /// The SearXNG instance, from [`SEARCH_URL_VAR`].
-    search_url: Option<String>,
+    /// Where searches go: Anthropic's Messages API ([`search_endpoint`],
+    /// resolved); `None` on a host with no Anthropic key.
+    search: Option<Endpoint>,
 }
 
 impl WebClient {
-    /// A client searching the instance `search_url`, if any.
-    pub(crate) fn new(search_url: Option<String>) -> Self {
+    /// A client searching through `search`, if any.
+    pub(crate) fn new(search: Option<Endpoint>) -> Self {
         Self {
-            http: HyperHttpClient::new(),
             public_http: HyperHttpClient::with_addr_check(is_public),
-            search_url: search_url.filter(|url| !url.trim().is_empty()),
+            search,
         }
     }
 
@@ -84,28 +109,42 @@ impl WebClient {
         }
     }
 
-    /// Ask the SearXNG instance for `query`'s top `count` results.
+    /// Search for `query` on Anthropic's side and answer its top `count`
+    /// results, what the model made of them, and what it cost.
     async fn search(&self, query: &str, count: usize) -> Result<Value, String> {
-        let Some(base) = &self.search_url else {
-            return Err(format!(
-                "web search isn't set up on this host: set {SEARCH_URL_VAR} to a SearXNG \
-                 instance. web_fetch still works if you know a URL."
-            ));
+        let Some(endpoint) = &self.search else {
+            return Err(
+                "web search isn't set up on this host: it runs on Anthropic's \
+                        search, so set ANTHROPIC_API_KEY or add an `anthropic` provider \
+                        profile. web_fetch still works if you know a URL."
+                    .to_owned(),
+            );
         };
-        let url = search_request_url(base, query)?;
-        // The instance is the user's own choice and may well be local, so
-        // the public-URL check doesn't apply to it.
-        let response = self
-            .http
-            .req_guarded(&url, "application/json", &|_| Ok(()))
-            .await
-            .map_err(|err| format!("search failed: {}", err.with_causes()))?;
-        if response.status_code >= 400 {
-            return Err(format!("search failed: HTTP {}", response.status_code));
+        let mut request = reqwest::Client::builder()
+            .timeout(SEARCH_TIMEOUT)
+            .build()
+            .map_err(|err| format!("search failed: {err}"))?
+            .post(messages_url(&endpoint.base_url))
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .header("content-type", "application/json")
+            .body(search_request(&endpoint.model, query).to_string());
+        if let Some(key) = &endpoint.api_key {
+            request = request.header("x-api-key", key);
         }
-        let body: Value = serde_json::from_slice(&response.bytes)
-            .map_err(|err| format!("the search instance didn't answer JSON: {err}"))?;
-        Ok(json!({ "query": query, "results": search_results(&body, count) }))
+        let response = request
+            .send()
+            .await
+            .map_err(|err| format!("search failed: {err}"))?;
+        let status = response.status();
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|err| format!("search failed: HTTP {status}, not JSON: {err}"))?;
+        if !status.is_success() {
+            let message = body["error"]["message"].as_str().unwrap_or("no message");
+            return Err(format!("search failed: HTTP {status}: {message}"));
+        }
+        search_answer(&body, &endpoint.model, query, count)
     }
 
     /// Fetch the public URL `url` and answer its text.
@@ -145,12 +184,12 @@ impl WebClient {
     }
 }
 
-/// The job that runs the web tool `call` off the frame, searching
-/// `search_url`; the round's stop ends it.
-pub(crate) fn job(call: AppToolCall, search_url: Option<String>) -> ToolJob {
+/// The job that runs the web tool `call` off the frame, searching through
+/// `search`; the round's stop ends it.
+pub(crate) fn job(call: AppToolCall, search: Option<Endpoint>) -> ToolJob {
     Box::new(move |ctx| {
         let value = block_on_own_runtime(async {
-            let web = WebClient::new(search_url);
+            let web = WebClient::new(search);
             tokio::select! {
                 value = web.call(&call) => value,
                 () = ctx.cancel().cancelled() => Err(CANCELLED.to_owned()),
@@ -163,48 +202,108 @@ pub(crate) fn job(call: AppToolCall, search_url: Option<String>) -> ToolJob {
     })
 }
 
-/// `base`'s JSON search endpoint for `query`.
-fn search_request_url(base: &str, query: &str) -> Result<String, String> {
-    let mut url = url::Url::parse(base)
-        .map_err(|err| format!("{SEARCH_URL_VAR} isn't a URL ({base}): {err}"))?;
-    if !url.path().ends_with('/') {
-        let path = format!("{}/", url.path());
-        url.set_path(&path);
-    }
-    let mut url = url
-        .join("search")
-        .map_err(|err| format!("{SEARCH_URL_VAR} isn't a base URL: {err}"))?;
-    url.query_pairs_mut()
-        .append_pair("q", query)
-        .append_pair("format", "json");
-    Ok(url.into())
+/// The Messages API URL under a provider's `base_url`
+/// (`https://api.anthropic.com/v1` → `…/v1/messages`).
+fn messages_url(base_url: &str) -> String {
+    format!("{}/messages", base_url.trim_end_matches('/'))
 }
 
-/// The first `count` results of a SearXNG JSON answer, as the model gets
-/// them: each one's title, URL and snippet.
-fn search_results(body: &Value, count: usize) -> Vec<Value> {
-    let Some(results) = body.get("results").and_then(Value::as_array) else {
-        return Vec::new();
+/// The Messages API request that searches for `query` on `model`: one use
+/// of the server-side search tool, then a short report citing it.
+fn search_request(model: &str, query: &str) -> Value {
+    json!({
+        "model": model,
+        "max_tokens": 1024,
+        "tools": [{ "type": "web_search_20250305", "name": WEB_SEARCH, "max_uses": 1 }],
+        "messages": [{
+            "role": "user",
+            "content": format!(
+                "Search the web once for the query below, then report briefly what the \
+                 results say, citing them.\n\nQuery: {query}"
+            ),
+        }],
+    })
+}
+
+/// The tool's answer from a search request's response `body`: the first
+/// `count` results (title, URL, the first text a citation quoted from it as
+/// the snippet, and the page's age), the model's report as the summary, and
+/// what the request cost on `model`.
+fn search_answer(body: &Value, model: &str, query: &str, count: usize) -> Result<Value, String> {
+    if body["stop_reason"] == "refusal" {
+        return Err("the search was refused".to_owned());
+    }
+    let blocks = body["content"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut results = Vec::new();
+    let mut summary = String::new();
+    for block in blocks {
+        match block["type"].as_str() {
+            Some("web_search_tool_result") => match &block["content"] {
+                Value::Array(found) => results.extend(found.iter()),
+                // An error is one object, not a list.
+                error => {
+                    let code = error["error_code"].as_str().unwrap_or("unknown error");
+                    return Err(format!("search failed: {code}"));
+                }
+            },
+            Some("text") => summary.push_str(block["text"].as_str().unwrap_or_default()),
+            _ => {}
+        }
+    }
+    let snippet = |url: &str| {
+        blocks
+            .iter()
+            .filter_map(|b| b["citations"].as_array())
+            .flatten()
+            .find(|c| c["url"] == url)
+            .and_then(|c| c["cited_text"].as_str())
+            .unwrap_or_default()
     };
-    let field = |result: &Value, name: &str| {
-        result
-            .get(name)
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned()
-    };
-    results
-        .iter()
-        .filter(|r| r.get("url").and_then(Value::as_str).is_some())
+    let str_of = |v: &Value, key: &str| v[key].as_str().unwrap_or_default().to_owned();
+    let results: Vec<Value> = results
+        .into_iter()
+        .filter(|r| r["url"].is_string())
         .take(count)
         .map(|r| {
+            let url = str_of(r, "url");
             json!({
-                "title": field(r, "title"),
-                "url": field(r, "url"),
-                "snippet": field(r, "content"),
+                "title": str_of(r, "title"),
+                "snippet": snippet(&url),
+                "page_age": str_of(r, "page_age"),
+                "url": url,
             })
         })
-        .collect()
+        .collect();
+    let mut answer = json!({
+        "query": query,
+        "results": results,
+        "summary": summary.trim(),
+    });
+    let spent = search_cost(&body["usage"], model);
+    if !spent.is_zero() {
+        answer[SPENT_CENTS] = json!(spent.cents());
+    }
+    Ok(answer)
+}
+
+/// What a search request reported in `usage` cost on `model`: its tokens
+/// at the model's rate (when the table lists it), plus [`SEARCH_CENTS`] a
+/// search.
+fn search_cost(usage: &Value, model: &str) -> Cost {
+    let count = |key: &str| usage[key].as_u64().unwrap_or_default();
+    let tokens = pricing::rate(model).map_or(Cost::ZERO, |rate| {
+        rate.cost(Usage {
+            input_tokens: count("input_tokens"),
+            output_tokens: count("output_tokens"),
+        })
+    });
+    let searches = usage["server_tool_use"]["web_search_requests"]
+        .as_u64()
+        .unwrap_or_default();
+    tokens + Cost::from_cents(searches as f64 * SEARCH_CENTS)
 }
 
 /// How a fetched body is read.
@@ -475,50 +574,123 @@ mod tests {
         assert_eq!(truncate_chars("hi".into(), 2), cut("hi", false));
     }
 
-    #[test]
-    fn a_search_goes_to_the_instances_json_endpoint() {
-        assert_eq!(
-            search_request_url("https://searx.example.org", "idea journal app").unwrap(),
-            "https://searx.example.org/search?q=idea+journal+app&format=json"
-        );
-        assert_eq!(
-            search_request_url("http://localhost:8888/searx/", "a&b").unwrap(),
-            "http://localhost:8888/searx/search?q=a%26b&format=json"
-        );
+    /// A response shaped as the web search docs show it: a search, its
+    /// results, and a report citing one of them.
+    fn searched() -> Value {
+        json!({
+            "type": "message",
+            "stop_reason": "end_turn",
+            "content": [
+                { "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+                  "input": { "query": "idea journal apps" } },
+                { "type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [
+                    { "type": "web_search_result", "url": "https://acme.example/pricing",
+                      "title": "Acme pricing", "page_age": "April 30, 2025",
+                      "encrypted_content": "Eq…" },
+                    { "type": "web_search_result", "url": "https://b.example",
+                      "title": "B", "encrypted_content": "Eq…" },
+                    { "type": "web_search_result", "url": "https://c.example",
+                      "title": "C", "encrypted_content": "Eq…" }
+                ]},
+                { "type": "text", "text": "Acme charges $9/mo.", "citations": [
+                    { "type": "web_search_result_location", "url": "https://acme.example/pricing",
+                      "title": "Acme pricing", "encrypted_index": "Eo…",
+                      "cited_text": "Plans start at $9 per month" }
+                ]}
+            ],
+            "usage": { "input_tokens": 10000, "output_tokens": 200,
+                       "server_tool_use": { "web_search_requests": 1 } }
+        })
     }
 
-    /// The model gets each result's title, URL and snippet, as many as it
-    /// asked for; a result with no URL is skipped.
+    /// The answer keeps each result's title, URL and age, takes a cited
+    /// excerpt as its snippet, and the model's report as the summary.
     #[test]
-    fn search_results_keep_title_url_and_snippet() {
-        let body = json!({
-            "query": "q",
-            "results": [
-                { "title": "A", "url": "https://a.example", "content": "about a", "engine": "ddg" },
-                { "title": "no url" },
-                { "title": "B", "url": "https://b.example" },
-                { "title": "C", "url": "https://c.example", "content": "about c" }
-            ]
+    fn a_search_answers_its_results_and_report() {
+        let answer = search_answer(&searched(), "unpriced-model", "idea journal apps", 2).unwrap();
+        assert_eq!(answer["query"], "idea journal apps");
+        assert_eq!(answer["summary"], "Acme charges $9/mo.");
+        assert_eq!(
+            answer["results"],
+            json!([
+                { "title": "Acme pricing", "url": "https://acme.example/pricing",
+                  "snippet": "Plans start at $9 per month", "page_age": "April 30, 2025" },
+                { "title": "B", "url": "https://b.example", "snippet": "", "page_age": "" }
+            ])
+        );
+        // An unpriced model still pays for the search itself.
+        assert_eq!(answer[SPENT_CENTS], json!(SEARCH_CENTS));
+    }
+
+    /// A priced model's tokens count on top of the search.
+    #[test]
+    fn a_search_costs_its_tokens_and_the_search() {
+        let usage = &searched()["usage"];
+        let rate = pricing::rate(SEARCH_MODEL).expect("the search model is priced");
+        let tokens = rate.cost(Usage {
+            input_tokens: 10000,
+            output_tokens: 200,
         });
         assert_eq!(
-            search_results(&body, 2),
-            [
-                json!({ "title": "A", "url": "https://a.example", "snippet": "about a" }),
-                json!({ "title": "B", "url": "https://b.example", "snippet": "" }),
-            ]
+            search_cost(usage, SEARCH_MODEL),
+            tokens + Cost::from_cents(SEARCH_CENTS)
         );
-        assert!(search_results(&json!({}), 5).is_empty());
+        assert!(search_cost(&json!({}), SEARCH_MODEL).is_zero());
     }
 
-    /// With no instance set, a search says how to set one, and runs nothing.
+    /// A search error comes back as one object in place of the list, and
+    /// a refusal has no results: both are the tool's error.
+    #[test]
+    fn a_failed_or_refused_search_is_an_error() {
+        let failed = json!({ "stop_reason": "end_turn", "content": [
+            { "type": "web_search_tool_result", "tool_use_id": "srvtoolu_1",
+              "content": { "type": "web_search_tool_result_error",
+                           "error_code": "too_many_requests" } }
+        ]});
+        let err = search_answer(&failed, SEARCH_MODEL, "q", 5).unwrap_err();
+        assert!(err.contains("too_many_requests"), "{err}");
+        let refused = json!({ "stop_reason": "refusal", "content": [] });
+        assert!(search_answer(&refused, SEARCH_MODEL, "q", 5).is_err());
+    }
+
+    /// The request goes to the provider's Messages API, with its key, and
+    /// asks for one server-side search of the query.
     #[tokio::test]
-    async fn a_search_with_no_instance_says_how_to_set_one() {
+    async fn a_search_asks_the_messages_api_once() {
+        let fake = crate::test_support::fake_openai::FakeOpenAi::completion(searched());
+        let mut endpoint = fake.endpoint(SEARCH_MODEL);
+        endpoint.api_key = Some("sk-ant-test".into());
+        let web = WebClient::new(Some(endpoint));
+        let call = AppToolCall {
+            name: WEB_SEARCH.into(),
+            args: json!({ "query": "idea journal apps", "count": 1 }),
+        };
+        let answer = web.call(&call).await.unwrap();
+        assert_eq!(answer["results"].as_array().unwrap().len(), 1);
+
+        let request = fake.request();
+        assert!(request.starts_with("POST /v1/messages "), "{request}");
+        let head = request.to_ascii_lowercase();
+        assert!(head.contains("x-api-key: sk-ant-test"), "{request}");
+        assert!(head.contains("anthropic-version: 2023-06-01"), "{request}");
+        assert!(
+            request.contains(r#""type":"web_search_20250305""#),
+            "{request}"
+        );
+        assert!(request.contains(r#""max_uses":1"#), "{request}");
+        assert!(request.contains("Query: idea journal apps"), "{request}");
+    }
+
+    /// With no Anthropic key, a search says how to get one, and sends
+    /// nothing.
+    #[tokio::test]
+    async fn a_search_with_no_key_says_how_to_set_one() {
         let client = WebClient::new(None);
         let call = AppToolCall {
             name: WEB_SEARCH.into(),
             args: json!({ "query": "x" }),
         };
         let err = client.call(&call).await.unwrap_err();
-        assert!(err.contains(SEARCH_URL_VAR), "{err}");
+        assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
     }
 }

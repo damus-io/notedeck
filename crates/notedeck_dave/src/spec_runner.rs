@@ -70,7 +70,7 @@ use crate::backend_profiles::BackendProfiles;
 use crate::native_tools::{SpecTools, SpecToolsError};
 use crate::session::ChatSession;
 use crate::sub_agent::SubAgent;
-use crate::web_tools::SEARCH_URL_VAR;
+use crate::web_tools::search_endpoint;
 
 /// One spec, ready to run sessions: its backend and its tools.
 pub(crate) struct SpecRunner {
@@ -331,7 +331,7 @@ impl SpecRunners {
 
 /// Build the runner for `from.spec`: its model resolved to an endpoint, its
 /// tools from the host's, its sub-agent from `from.sub_agent`, and web
-/// searches sent to `$NOTEDECK_SEARXNG_URL`.
+/// searches sent to Anthropic's search on the `anthropic` provider.
 fn build(from: BuiltFrom, deps: &SpecDeps<'_>) -> Result<SpecRunner, SpecRunnerError> {
     let spec = &from.spec;
     let slug = spec.slug.as_str();
@@ -342,17 +342,19 @@ fn build(from: BuiltFrom, deps: &SpecDeps<'_>) -> Result<SpecRunner, SpecRunnerE
                 slug: slug.to_owned(),
                 err,
             })?;
-    let search_url = std::env::var(SEARCH_URL_VAR).ok();
+    // Web searches run on Anthropic's search, keyed like any `anthropic`
+    // model; a host with no key runs searches that say so.
+    let search = deps.profiles.resolve_provider(&search_endpoint()).ok();
     let sub_agent = |child: &str| {
         SubAgent::resolve(
             child,
             |_| from.sub_agent.clone(),
             deps.profiles.all(),
             |var| std::env::var(var).ok(),
-            search_url.clone(),
+            search.clone(),
         )
     };
-    let tools = SpecTools::for_spec(spec, &deps.host_tools.specs, sub_agent, search_url.clone())
+    let tools = SpecTools::for_spec(spec, &deps.host_tools.specs, sub_agent, search.clone())
         .map_err(|err| SpecRunnerError::Tools {
             slug: slug.to_owned(),
             err,

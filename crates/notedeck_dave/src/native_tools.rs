@@ -74,6 +74,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentium_core::agent_spec::provider::Endpoint;
 use agentium_core::agent_spec::{AgentSpec, Catalog, CatalogError, Runner, SandboxGit, Toolset};
 use notedeck::{
     AppAction, AppActionQueue, AppContext, Started, ToolArgType, ToolOutcome, ToolSpec,
@@ -95,8 +96,10 @@ pub(crate) struct SpecTools {
     pub(crate) model_tools: Arc<HashMap<String, Tool>>,
     /// The spec's sub-agent, resolved, when it has a SubAgent toolset.
     pub(crate) sub_agent: Option<Arc<SubAgent>>,
-    /// The SearXNG instance a Web toolset's searches go to.
-    pub(crate) search_url: Option<String>,
+    /// Where a Web toolset's searches go: Anthropic's Messages API
+    /// ([`crate::web_tools::search_endpoint`], resolved); `None` with no
+    /// Anthropic key.
+    pub(crate) search: Option<Endpoint>,
     /// The git profile of the session's guest, when its Coding toolset runs
     /// on the Microsandbox runner: its coding calls then run only there.
     pub(crate) sandbox_git: Option<SandboxGit>,
@@ -121,12 +124,12 @@ pub(crate) enum SpecToolsError {
 impl SpecTools {
     /// The tools `spec` offers, from `available`: what the host has
     /// ([`AppContext::tool_specs`]). A SubAgent toolset's spec is set up by
-    /// `sub_agent`, from its slug; web searches go to `search_url`.
+    /// `sub_agent`, from its slug; web searches go to `search`.
     pub(crate) fn for_spec(
         spec: &AgentSpec,
         available: &[notedeck::ToolSpec],
         sub_agent: impl FnOnce(&str) -> Result<SubAgent, SubAgentError>,
-        search_url: Option<String>,
+        search: Option<Endpoint>,
     ) -> Result<Self, SpecToolsError> {
         let catalog = Catalog::build(spec, available)?;
         let sandbox_git = spec.toolsets.iter().find_map(|t| match t {
@@ -151,7 +154,7 @@ impl SpecTools {
             catalog: Arc::new(catalog),
             model_tools,
             sub_agent,
-            search_url,
+            search,
             sandbox_git,
         })
     }

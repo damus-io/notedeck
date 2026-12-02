@@ -791,10 +791,9 @@ fn start_app_call(
     let call = &crate::native_tools::with_session_defaults(call, &tool.spec, &identity);
     let runner = match &tool.source {
         ToolSource::App => CallRunner::Registry,
-        ToolSource::Web => CallRunner::Job(crate::web_tools::job(
-            call.clone(),
-            tools.search_url.clone(),
-        )),
+        ToolSource::Web => {
+            CallRunner::Job(crate::web_tools::job(call.clone(), tools.search.clone()))
+        }
         ToolSource::SubAgent { .. } => match sub_agent_job(tools, call, host) {
             Ok(job) => CallRunner::Job(job),
             Err(err) => return StartedCall::Done(Box::new(ToolResponses::Error(err))),

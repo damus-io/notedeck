@@ -4,7 +4,7 @@ use crate::tools::{PartialToolCall, Tool, ToolCall, ToolCalls, ToolResponses};
 use crate::Message;
 use agentium_core::agent_spec::pricing::{self, Cost, Meter, Rate, Usage};
 use agentium_core::agent_spec::provider::Endpoint;
-use agentium_core::agent_spec::web::ASK_RESEARCHER;
+use agentium_core::agent_spec::web::{ASK_RESEARCHER, WEB_SEARCH};
 use agentium_core::agent_spec::Budget;
 use async_openai::{config::OpenAIConfig, types::*, Client};
 use claude_agent_sdk_rs::PermissionMode;
@@ -267,9 +267,7 @@ impl AiBackend for OpenAiBackend {
         if let Some(limit) = self.timeout.filter(|limit| started.elapsed() >= *limit) {
             return answered(DaveApiResponse::Failed(time_limit_message(limit)), &waker);
         }
-        spend
-            .children
-            .raise_to(sub_agent_spend(current_run(&messages)));
+        spend.children.raise_to(tool_spend(current_run(&messages)));
         if let Some(cap) = self.max_cost_cents.filter(|cap| spend.run().reached(*cap)) {
             return answered(
                 DaveApiResponse::Failed(cost_limit_message(spend.run(), cap)),
@@ -419,13 +417,14 @@ fn tool_steps(messages: &[Message]) -> usize {
         .count()
 }
 
-/// What the sub-agents the `run` asked spent, as each answer reports it
-/// (`spent_cents` beside the researcher's summary or error).
-fn sub_agent_spend(run: &[Message]) -> Cost {
+/// What the `run`'s sub-agents and web searches spent, as each answer
+/// reports it (`spent_cents` beside the researcher's summary or error, or a
+/// search's results).
+fn tool_spend(run: &[Message]) -> Cost {
     run.iter()
         .filter_map(|m| match m {
             Message::ToolResponse(response) => match response.responses() {
-                ToolResponses::App(app) if app.tool == ASK_RESEARCHER => {
+                ToolResponses::App(app) if app.tool == ASK_RESEARCHER || app.tool == WEB_SEARCH => {
                     app.value.get(SPENT_CENTS)?.as_f64()
                 }
                 _ => None,
@@ -1215,8 +1214,8 @@ mod tests {
         assert_eq!(fresh.spend.session(), Cost::from_cents(2.0));
     }
 
-    /// What a sub-agent spent, reported beside its answer, counts toward the
-    /// parent's budget.
+    /// What a sub-agent or a web search spent, reported beside its answer,
+    /// counts toward the run's budget.
     #[tokio::test]
     async fn a_sub_agents_spend_counts_toward_the_run() {
         let TempNdb { dir: _dir, ndb } = TempNdb::new();
@@ -1227,11 +1226,11 @@ mod tests {
             max_cost_cents: Some(4),
             timeout_secs: None,
         });
-        let research = |id: &str, cents: f64| {
+        let answer = |id: &str, tool: &str, cents: f64| {
             Message::ToolResponse(ToolResponse::new(
                 id.to_string(),
                 ToolResponses::App(crate::tools::AppToolResponse {
-                    tool: ASK_RESEARCHER.to_owned(),
+                    tool: tool.to_owned(),
                     value: serde_json::json!({ "summary": "…", SPENT_CENTS: cents }),
                 }),
             ))
@@ -1239,13 +1238,13 @@ mod tests {
 
         // Under the cap, the round goes out.
         let mut messages = run_of(0);
-        messages.extend([round("r1"), research("r1", 3.0)]);
+        messages.extend([round("r1"), answer("r1", ASK_RESEARCHER, 3.0)]);
         let stream = request_of(&backend, messages.clone());
         assert!(stream.task.is_some(), "3 of 4 cents: the round is sent");
         stream.task.unwrap().abort();
 
-        // A second research call takes it past.
-        messages.extend([round("r2"), research("r2", 2.0)]);
+        // A web search's cost takes it past.
+        messages.extend([round("r2"), answer("r2", WEB_SEARCH, 2.0)]);
         assert_eq!(
             said(&turn(&backend, messages).await),
             [format!(
