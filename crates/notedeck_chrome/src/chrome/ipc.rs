@@ -58,13 +58,11 @@ use notedeck_ipc::{
 /// How long an edit's answer waits for its write to read back before it
 /// answers anyway, with a notice. Ingest takes milliseconds; this is for a
 /// note nostrdb refused, which would otherwise hold the client forever.
-#[cfg(unix)]
 const SETTLE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long a request may wait on this notedeck before its timing is logged
 /// as a warning rather than at debug: past it, the tick that serves the
 /// socket came late, or a tool that should be quick wasn't.
-#[cfg(unix)]
 const SLOW_REQUEST: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How many events a stream holds for a client that hasn't read them yet
@@ -77,35 +75,28 @@ const STREAM_QUEUE: usize = 256;
 /// [`Chrome::serve_ipc`].
 #[derive(Default)]
 pub(super) struct IpcServer {
-    #[cfg(unix)]
     listener: Option<notedeck_ipc::Listener>,
     /// Intents waiting on the next render, with the client to tell once each
     /// is carried out. Empty but for the frame a request arrives on.
-    #[cfg(unix)]
     applying: Vec<PendingIntent>,
     /// Slow tools' work running on worker threads, with the client to answer
     /// once each finishes. Empty but while one runs.
-    #[cfg(unix)]
     running: Vec<RunningCall>,
     /// Edits answered but not yet told, waiting for their writes to read
     /// back. Empty but for the few milliseconds an ingest takes.
-    #[cfg(unix)]
     settling: Vec<SettlingCall>,
     /// `nd events tail` clients, each with its tap on the bus. Empty but
     /// while one follows.
-    #[cfg(unix)]
     tailing: Vec<Tail>,
 }
 
 /// One `nd events tail` client: its tap on the bus and its stream.
-#[cfg(unix)]
 struct Tail {
     tap: crossbeam_channel::Receiver<notedeck::events::Event>,
     queue: notedeck_ipc::EventQueue,
 }
 
 /// An edit's answer, held until the notes it wrote read back.
-#[cfg(unix)]
 struct SettlingCall {
     /// The notes to find before answering.
     written: Vec<NoteId>,
@@ -120,7 +111,6 @@ struct SettlingCall {
 }
 
 /// A slow tool's work on its worker thread, and the client waiting on it.
-#[cfg(unix)]
 struct RunningCall {
     /// Where the worker sends what the work came to.
     done: std::sync::mpsc::Receiver<Finished>,
@@ -128,7 +118,6 @@ struct RunningCall {
 }
 
 /// An intent a socket request raised, held for the window.
-#[cfg(unix)]
 struct PendingIntent {
     action: AppAction,
     connection: notedeck_ipc::Connection,
@@ -157,7 +146,6 @@ impl Chrome {
     /// the socket's [`Watch`](notedeck_ipc::Watch) when it is up, which a
     /// `--serve` notedeck reads to know when to exit; a failure is logged and
     /// notedeck runs on without it.
-    #[cfg(unix)]
     pub fn serve_ipc(&mut self, waker: notedeck::Waker) -> Option<notedeck_ipc::Watch> {
         let path = notedeck_ipc::socket_path();
         match notedeck_ipc::Listener::bind(&path, move || waker.wake()) {
@@ -174,17 +162,8 @@ impl Chrome {
         }
     }
 
-    /// There is no socket off Unix.
-    #[cfg(not(unix))]
-    pub fn serve_ipc(&mut self, waker: notedeck::Waker) -> Option<()> {
-        let _ = waker;
-        tracing::info!("the tool socket is unix only");
-        None
-    }
-
     /// Serve every request that has arrived. An intent is held for the next
     /// render, or refused if there is no window to render it.
-    #[cfg(unix)]
     pub(super) fn poll_ipc(&mut self, ctx: &mut AppContext) {
         self.answer_finished_calls();
         loop {
@@ -245,7 +224,6 @@ impl Chrome {
     /// Move what each tail's tap caught into its stream, and let go of the
     /// tails whose client hung up, fell behind, or whose tap the bus dropped.
     /// Allocates nothing when no event passed.
-    #[cfg(unix)]
     fn forward_tails(&mut self) {
         if self.ipc.tailing.is_empty() {
             return;
@@ -273,7 +251,6 @@ impl Chrome {
     /// Answer each held edit whose writes have read back, or whose deadline
     /// has passed, and in the GUI schedule a frame for the next deadline.
     /// Allocates nothing.
-    #[cfg(unix)]
     fn answer_settled_calls(&mut self, ctx: &mut AppContext) {
         if self.ipc.settling.is_empty() {
             return;
@@ -309,7 +286,6 @@ impl Chrome {
     }
 
     /// Answer each client whose slow tool has finished. Allocates nothing.
-    #[cfg(unix)]
     fn answer_finished_calls(&mut self) {
         if self.ipc.running.is_empty() {
             return;
@@ -329,7 +305,6 @@ impl Chrome {
 
     /// Carry out the intents socket requests raised, and tell each client.
     /// Allocates nothing when none are waiting.
-    #[cfg(unix)]
     pub(super) fn apply_ipc_intents(&mut self, ctx: &mut AppContext, ui: &mut egui::Ui) {
         if self.ipc.applying.is_empty() {
             return;
@@ -425,7 +400,6 @@ fn source_info(spec: &EventSourceSpec, external: bool) -> SourceInfo {
 
 /// One event as a tail's line: its value, and one line of text for a
 /// person, `source  key  content  meta=…`, the content's newlines folded.
-#[cfg(unix)]
 fn tail_line(event: &notedeck::events::Event) -> Response {
     use std::fmt::Write;
 
@@ -444,7 +418,6 @@ fn tail_line(event: &notedeck::events::Event) -> Response {
 }
 
 /// Whether a request is expected to take a while once taken up.
-#[cfg(unix)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pace {
     /// Answered on the tick that takes it up, or soon after: its whole wait
@@ -457,7 +430,6 @@ enum Pace {
 
 /// Answer `connection` with `response`, logging how long the request waited
 /// (see [`log_timing`]).
-#[cfg(unix)]
 fn answer(connection: &mut notedeck_ipc::Connection, response: &Response, pace: Pace) {
     log_timing(connection, pace);
     if let Err(err) = connection.reply(response) {
@@ -470,7 +442,6 @@ fn answer(connection: &mut notedeck_ipc::Connection, response: &Response, pace: 
 /// [`SLOW_REQUEST`]. The socket thread only queues a request; this
 /// notedeck's tick serves it, so a late tick is a slow `nd` call, and this
 /// line is what a slow spell leaves behind.
-#[cfg(unix)]
 fn log_timing(connection: &notedeck_ipc::Connection, pace: Pace) {
     let timing = connection.timing();
     let counted = match pace {
@@ -491,7 +462,6 @@ fn log_timing(connection: &notedeck_ipc::Connection, pace: Pace) {
 /// Run a stream's `job` as a tokio task, emitting into `connection` until
 /// the job ends or the client hangs up or falls behind. With no runtime to
 /// run it on (a test chrome off tokio), the client is told so.
-#[cfg(unix)]
 fn start_stream(job: StreamJob, mut connection: notedeck_ipc::Connection) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         let response = Response::error("this notedeck has no runtime to run a stream on");
@@ -519,7 +489,6 @@ fn start_stream(job: StreamJob, mut connection: notedeck_ipc::Connection) {
 }
 
 /// A stream's events, on their way into its connection's queue.
-#[cfg(unix)]
 struct QueueSink {
     queue: notedeck_ipc::EventQueue,
     /// Notified by the writer thread each time it takes a line off the
@@ -527,7 +496,6 @@ struct QueueSink {
     room: std::sync::Arc<tokio::sync::Notify>,
 }
 
-#[cfg(unix)]
 impl notedeck::EventSink for QueueSink {
     fn send(&mut self, event: serde_json::Value, text: Option<String>) -> bool {
         self.queue.push(&Response::ok(Reply::Event { event, text }))
@@ -615,7 +583,6 @@ fn call_tool(
     }
 }
 
-#[cfg(unix)]
 impl SettlingCall {
     /// Hold `response` for `connection` until `written` reads back from
     /// `ndb`, subscribing on the ids so their arrival wakes the loop. The
@@ -642,7 +609,6 @@ impl SettlingCall {
 
 /// Give `response` a notice that its write hadn't read back yet, so the
 /// person knows a command right after it may not see it.
-#[cfg(unix)]
 fn mark_unsettled(response: &mut Response) {
     let notedeck_ipc::Outcome::Ok(Reply::Result { notice, .. }) = &mut response.outcome else {
         return;
@@ -656,7 +622,6 @@ fn mark_unsettled(response: &mut Response) {
 /// Run a slow tool's work on a thread of its own, waking the loop when it
 /// is done so [`Chrome::answer_finished_calls`] answers on the next tick. Its
 /// own thread, not the job pool's two, since the work waits on the network.
-#[cfg(unix)]
 fn run_off_loop(
     pending: PendingCall,
     waker: notedeck::Waker,
@@ -1136,7 +1101,6 @@ pub(super) mod tests {
     /// The whole trip for a tail: a client follows the bus over a temp
     /// socket, and an event emitted after it reaches it, in v3, with a line
     /// of text.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_socket_client_tails_an_emitted_event() {
         let mut f = fixture();
@@ -1426,7 +1390,6 @@ pub(super) mod tests {
 
     /// The whole trip: a client on a temp socket, the chrome polling it in
     /// `update` and carrying out the intent in `render`.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_socket_client_gets_its_intent_applied() {
         let mut f = fixture();
@@ -1474,7 +1437,6 @@ pub(super) mod tests {
     /// `poll_ipc` starts the stream, and the client reads every event, in
     /// the subscribe's v2, then the end. The tool lists as a stream; a call
     /// of it, and a subscribe with a bad arg, answer one error each.
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_socket_client_follows_a_stream_to_its_end() {
         let mut f = fixture();
@@ -1551,7 +1513,6 @@ pub(super) mod tests {
     /// A slow tool's work runs off the loop: `poll_ipc` keeps returning while
     /// it waits, and the client is answered, text and notice and all, on the
     /// tick after it finishes.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_slow_tool_answers_after_its_work_without_holding_the_loop() {
         let mut f = fixture();
@@ -1606,7 +1567,6 @@ pub(super) mod tests {
     /// until the client is answered; the client looks its note up the moment
     /// the answer arrives. Answers with the reply, whether the note was there
     /// then, and how many ticks the answer was held.
-    #[cfg(unix)]
     fn write_over_socket(f: &mut Fixture, args: Value) -> WroteOverSocket {
         let sock = f._dir.path().join("notedeck.sock");
         f.chrome.ipc.listener = Some(notedeck_ipc::Listener::bind(&sock, || {}).unwrap());
@@ -1647,7 +1607,6 @@ pub(super) mod tests {
     }
 
     /// What [`write_over_socket`] saw.
-    #[cfg(unix)]
     struct WroteOverSocket {
         response: Response,
         /// Was the note in nostrdb when the client was answered?
@@ -1658,7 +1617,6 @@ pub(super) mod tests {
 
     /// An edit's answer waits for its write: when the client is told, the
     /// note it names is already in nostrdb, so its next command sees it.
-    #[cfg(unix)]
     #[tokio::test]
     async fn an_edit_answers_once_its_write_reads_back() {
         let mut f = fixture();
@@ -1675,7 +1633,6 @@ pub(super) mod tests {
 
     /// A write that never lands holds its answer only until the deadline,
     /// then answers with a notice saying so, rather than hanging the client.
-    #[cfg(unix)]
     #[tokio::test]
     async fn an_edit_whose_write_never_lands_answers_at_the_deadline() {
         let mut f = fixture();

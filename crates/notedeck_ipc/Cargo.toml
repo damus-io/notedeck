@@ -9,5 +9,12 @@ dirs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
+# Windows' own AF_UNIX sockets (Windows 10 1803 and later), so the socket is
+# a path on every desktop platform. std exposes them only on unix.
+[target.'cfg(windows)'.dependencies]
+uds_windows = { workspace = true }
+# A socket file's identity, which std's stable metadata lacks on Windows.
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 tempfile = { workspace = true }

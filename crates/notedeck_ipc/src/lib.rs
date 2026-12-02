@@ -37,14 +37,16 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod client;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod server;
+#[cfg(any(unix, windows))]
+mod sys;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use client::{probe, Client};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use server::{Connection, EventQueue, Incoming, Listener, Pushed, Timing, Watch, DROPPED};
 
 /// The newest protocol version this crate speaks. A request carries the
@@ -74,7 +76,8 @@ const SOCKET_FILE: &str = "notedeck.sock";
 /// Where the running notedeck listens: `$NOTEDECK_SOCKET` if set, else
 /// `$XDG_RUNTIME_DIR/notedeck/notedeck.sock` on Linux,
 /// `~/Library/Application Support/notedeck/notedeck.sock` on macOS, and the
-/// local data dir elsewhere. One per user: the last notedeck to start takes it.
+/// local data dir elsewhere (`%LOCALAPPDATA%\notedeck\notedeck.sock` on
+/// Windows). One per user: the last notedeck to start takes it.
 pub fn socket_path() -> PathBuf {
     resolve_socket_path(
         std::env::var_os(SOCKET_ENV),

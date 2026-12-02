@@ -2,13 +2,11 @@
 //! socket to a notedeck that answers on it, exits once its socket goes idle,
 //! and exits when another notedeck takes the socket.
 //!
-//! Each run gets its own data dir and its own `NOTEDECK_SOCKET` under /tmp,
-//! so no test touches the user's notedeck or its socket. `--testrunner` keeps
-//! it off the network and the keyring.
-#![cfg(unix)]
+//! Each run gets its own data dir and its own `NOTEDECK_SOCKET` under /tmp
+//! (the temp dir off unix), so no test touches the user's notedeck or its
+//! socket. `--testrunner` keeps it off the network and the keyring.
 
 use notedeck_ipc::{Listener, Reply, Response};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -83,11 +81,6 @@ fn wait_served(socket: &Path, child: &mut Child) {
     }
 }
 
-/// The socket file's inode, to tell one bind from another.
-fn inode(path: &Path) -> u64 {
-    std::fs::metadata(path).unwrap().ino()
-}
-
 /// With a notedeck answering on the socket, a serve leaves it be and exits.
 #[test]
 fn a_serve_never_takes_a_live_socket() {
@@ -108,14 +101,15 @@ fn a_serve_never_takes_a_live_socket() {
         }
         panic!("the serve never probed");
     });
-    let before = inode(&socket);
 
     let mut child = serve(&socket, data.path(), 600);
     let status = wait_exit(&mut child);
     assert!(status.success(), "{status}");
     let running = answering.join().unwrap();
-    assert_eq!(inode(&socket), before, "the serve replaced the socket");
-    assert!(running.watch().still_ours());
+    assert!(
+        running.watch().still_ours(),
+        "the serve replaced the socket"
+    );
 }
 
 /// A serve with nobody calling it exits after its idle time.

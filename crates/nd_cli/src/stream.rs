@@ -27,7 +27,6 @@ use std::io::{self, IsTerminal, Write};
 /// Send `request`, one that streams (a [`Request::Subscribe`] to a tool,
 /// or [`Request::TailEvents`]), and show its events as `mode` and `output`
 /// say, until the stream ends.
-#[cfg(unix)]
 pub fn follow(
     reach: &Reach,
     request: Request,
@@ -75,17 +74,6 @@ pub fn follow(
             return Ok(());
         }
     }
-}
-
-/// There is no socket off Unix, so nothing to subscribe to: the call says so.
-#[cfg(not(unix))]
-pub fn follow(
-    reach: &Reach,
-    request: Request,
-    _mode: StreamMode,
-    _output: Output,
-) -> Result<(), Failure> {
-    reach.exchange(&request).map(|_| ())
 }
 
 /// Where a stream's events are shown, and how.
