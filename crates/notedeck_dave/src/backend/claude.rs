@@ -1831,15 +1831,13 @@ impl AiBackend for ClaudeBackend {
     ) -> ResponseStream {
         let shared::UserTurn { prompt, images } =
             shared::prepare_prompt_and_images(&messages, &resume_session_id);
-
         tracing::debug!(
             "Sending request to Claude Code: session={}, resumed={}, prompt length: {}, preview: {:?}",
             session_id,
             resume_session_id.is_some(),
             prompt.len(),
-            &prompt[..prompt.len().min(100)]
+            &prompt[..notedeck::abbrev::floor_char_boundary(&prompt, prompt.len().min(100))]
         );
-
         // Get or create the session actor. The UI response channel is created
         // ONCE, when the actor is first spawned, and lives for the whole session
         // — the actor forwards both user-initiated and spontaneous wake-up turns
