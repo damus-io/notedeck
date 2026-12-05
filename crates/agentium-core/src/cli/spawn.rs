@@ -281,7 +281,7 @@ pub fn prompt_receipt(prompt: &str) -> String {
 
 /// A short (8-char) prefix of an id, for the scannable one-line spawn report.
 pub fn short_id(id: &str) -> &str {
-    &id[..id.len().min(8)]
+    &id[..id.floor_char_boundary(8)]
 }
 
 /// A spawn's result: `--json` is `{ spawn_id, host, session }`, where

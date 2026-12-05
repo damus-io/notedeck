@@ -206,7 +206,7 @@ pub fn render_published(verb: &str, c: &HostedRunConfig, event_id: &str) -> Stri
     format!(
         "{verb} run config {} (event {}…)\n",
         describe(c),
-        &event_id[..event_id.len().min(8)]
+        &event_id[..event_id.floor_char_boundary(8)]
     )
 }
 

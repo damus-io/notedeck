@@ -613,7 +613,7 @@ fn get_unknown_ids_filter(ids: &[&UnknownId]) -> Option<Vec<Filter>> {
         return None;
     }
 
-    let ids = &ids[0..500.min(ids.len())];
+    let ids = ids.get(..500).unwrap_or(ids);
     let mut filters: Vec<Filter> = vec![];
 
     let pks: Vec<&[u8; 32]> = ids

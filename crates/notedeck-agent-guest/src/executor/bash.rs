@@ -93,7 +93,7 @@ impl<'a> Streamer<'a> {
         if self.sent >= STREAM_BUDGET {
             return;
         }
-        let bytes = &bytes[..bytes.len().min(STREAM_BUDGET - self.sent)];
+        let bytes = bytes.get(..STREAM_BUDGET - self.sent).unwrap_or(bytes);
         self.sent += bytes.len();
         self.carry.extend_from_slice(bytes);
         let text = take_text(&mut self.carry);

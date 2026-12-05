@@ -125,7 +125,7 @@ impl DiffPlan {
                 let text = notes.get(kind).ok_or_else(|| {
                     let mut msg = format!(
                         "commit {} has no {} note ({}) in {}",
-                        &resolved.sha[..12.min(resolved.sha.len())],
+                        &resolved.sha[..resolved.sha.floor_char_boundary(12)],
                         kind.name(),
                         kind.notes_ref(),
                         resolved.repo_dir.display()

@@ -279,7 +279,7 @@ impl InspectorSnapshot {
     /// (`total`, `turns_recorded`) keep what the host has.
     pub fn capped(&self, cap: usize) -> InspectorSnapshot {
         fn first<T: Clone>(items: &[T], cap: usize) -> Vec<T> {
-            items[..items.len().min(cap)].to_vec()
+            items.get(..cap).unwrap_or(items).to_vec()
         }
         fn last<T: Clone>(items: &[T], cap: usize) -> Vec<T> {
             items[items.len().saturating_sub(cap)..].to_vec()

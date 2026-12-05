@@ -350,7 +350,10 @@ pub fn render_show(p: &BackendProfile, now: u64) -> String {
 /// The report of a published `set`, `rm` or secret write: `<what>
 /// (event <short>…)`.
 pub fn render_published(what: &str, event_id: &str) -> String {
-    format!("{what} (event {}…)\n", &event_id[..event_id.len().min(8)])
+    format!(
+        "{what} (event {}…)\n",
+        &event_id[..event_id.floor_char_boundary(8)]
+    )
 }
 
 #[cfg(test)]

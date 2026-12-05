@@ -577,7 +577,7 @@ fn pad_before<'a>(before: &str, gap: &'a str) -> &'a str {
         return "";
     }
     let have = before.len() - before.trim_end_matches('\n').len();
-    &gap[have.min(gap.len())..]
+    &gap[gap.ceil_char_boundary(have)..]
 }
 
 /// The newlines needed after an insertion so `after` starts `gap` below it.
@@ -586,7 +586,7 @@ fn pad_after<'a>(after: &str, gap: &'a str) -> &'a str {
         return "";
     }
     let have = after.len() - after.trim_start_matches('\n').len();
-    &gap[have.min(gap.len())..]
+    &gap[gap.ceil_char_boundary(have)..]
 }
 
 /// `draft`'s attachments that `text` still points at: one deleted from the

@@ -764,7 +764,7 @@ fn pane_row_ui(
     page: &mut Page<'_>,
     panes: &[Pane],
 ) {
-    let panes = &panes[..panes.len().min(MAX_SIDE_PANES)];
+    let panes = panes.get(..MAX_SIDE_PANES).unwrap_or(panes);
     let dark = ui.visuals().dark_mode;
     let top = ui.cursor().min;
     let n = panes.len().max(1) as f32;

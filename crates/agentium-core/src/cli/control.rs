@@ -213,7 +213,7 @@ pub fn parse_issue_url(value: &str, what: &str) -> Result<String, String> {
 /// The first 8 characters of an event id, for a one-line report; the full
 /// hex is in `--json`.
 pub fn short_event(event_id: &str) -> &str {
-    &event_id[..event_id.len().min(8)]
+    &event_id[..event_id.floor_char_boundary(8)]
 }
 
 #[cfg(test)]

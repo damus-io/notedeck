@@ -441,7 +441,7 @@ async fn session_actor_loop<W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin>(
                                         let msg: RpcMessage = match serde_json::from_str(&line) {
                                             Ok(m) => m,
                                             Err(err) => {
-                                                tracing::warn!("Codex parse error: {} in: {}", err, &line[..line.len().min(200)]);
+                                                tracing::warn!("Codex parse error: {} in: {}", err, &line[..line.floor_char_boundary(200)]);
                                                 continue;
                                             }
                                         };
@@ -1913,7 +1913,7 @@ async fn read_response_for_id<R: AsyncBufRead + Unpin>(
                 format!(
                     "JSON parse error: {} in: {}",
                     e,
-                    &line[..line.len().min(200)]
+                    &line[..line.floor_char_boundary(200)]
                 )
             })?;
 

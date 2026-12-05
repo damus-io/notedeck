@@ -186,7 +186,7 @@ pub fn deleted_board_error(board: &str) -> String {
 fn short_owner(owner: &[u8; 32]) -> String {
     let pk = Pubkey::new(*owner);
     let full = pk.npub().unwrap_or_else(|| pk.hex());
-    format!("{}…", &full[..full.len().min(14)])
+    format!("{}…", &full[..full.floor_char_boundary(14)])
 }
 
 /// A board as `nd headway show` prints it: its title, description, then each

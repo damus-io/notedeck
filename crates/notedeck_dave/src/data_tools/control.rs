@@ -999,7 +999,7 @@ impl AppTool for Respond {
             "{} {} request {} on {}{stop} (event {}…)\n",
             out.decision,
             out.tool_name,
-            &out.perm_id[..out.perm_id.len().min(8)],
+            &out.perm_id[..out.perm_id.floor_char_boundary(8)],
             out.session,
             short_event(&out.event_id),
         ))
