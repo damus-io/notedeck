@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Hyperlink, Label, Margin, RichText, Sense};
+use egui::{Label, Margin, RichText, Sense};
 use nostrdb::{Filter, Note, NoteKey, Transaction};
 use notedeck::{
     tr, ColorTheme, Highlight, HighlightAddress, HighlightSource, InlineChrome, Interaction,
@@ -63,7 +63,8 @@ pub fn highlight_ui(
                 comment_ui(ui, comment, options);
                 ui.add_space(4.0);
             }
-            quote_ui(ui, &theme, highlight, options);
+            let quote = quote_ui(ui, &theme, highlight, options);
+            open_in_boris_on_click(ui, note_context, note, quote.rect, highlight);
         })
         .response;
 
@@ -72,7 +73,7 @@ pub fn highlight_ui(
     };
 
     ui.add_space(4.0);
-    let action = source_ui(ui, note_context, txn, note, source, options);
+    let action = source_ui(ui, note_context, txn, note, highlight, source, options);
     NoteResponse::new(response).with_action(action)
 }
 
@@ -87,10 +88,55 @@ fn comment_ui(ui: &mut egui::Ui, comment: &str, options: NoteOptions) {
     ui.add(Label::new(text).wrap().selectable(selectable(options)));
 }
 
+/// Make `rect` (the quote block) open the highlight's source in Boris on a
+/// click, when Boris can open it. Hovering shows a pointer and says where
+/// the click goes; the link itself is only built on the click.
+fn open_in_boris_on_click(
+    ui: &mut egui::Ui,
+    note_context: &mut NoteContext,
+    note: &Note,
+    rect: egui::Rect,
+    highlight: &Highlight,
+) {
+    if !highlight.opens_in_boris() {
+        return;
+    }
+    // Keyed on the note, so every highlight on screen gets its own target.
+    let id = egui::Id::unique(("highlight-open-in-boris", note.key(), ui.scope_id()));
+    let response = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(open_in_boris_label(note_context));
+    if response.clicked() {
+        open_in_boris(ui, highlight);
+    }
+}
+
+/// Open the highlight's source in Boris in a new browser tab.
+fn open_in_boris(ui: &egui::Ui, highlight: &Highlight) {
+    if let Some(url) = highlight.boris_url() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+    }
+}
+
+fn open_in_boris_label(note_context: &mut NoteContext) -> String {
+    tr!(
+        note_context.i18n,
+        "Open in Boris",
+        "Hover text on a highlight that opens its source in the Boris reader"
+    )
+}
+
 /// The passage in a block with an accent bar down its left side, marked with
 /// the accent color like a highlighter pen. When the note tags the
-/// surrounding context, it is drawn muted around the passage.
-fn quote_ui(ui: &mut egui::Ui, theme: &ColorTheme, highlight: &Highlight, options: NoteOptions) {
+/// surrounding context, it is drawn muted around the passage. Returns the
+/// block's response.
+fn quote_ui(
+    ui: &mut egui::Ui,
+    theme: &ColorTheme,
+    highlight: &Highlight,
+    options: NoteOptions,
+) -> egui::Response {
     let font_id = NotedeckTextStyle::NoteBody.get_font_id(ui.ctx());
     let passage = TextFormat {
         font_id: font_id.clone(),
@@ -156,6 +202,7 @@ fn quote_ui(ui: &mut egui::Ui, theme: &ColorTheme, highlight: &Highlight, option
         egui::pos2(rect.left() + BAR_WIDTH, rect.bottom()),
     );
     ui.painter().rect_filled(bar, BAR_WIDTH / 2.0, theme.accent);
+    frame.response
 }
 
 /// The line under the quote naming where the passage came from.
@@ -164,29 +211,44 @@ fn source_ui(
     note_context: &mut NoteContext,
     txn: &Transaction,
     note: &Note,
+    highlight: &Highlight,
     source: HighlightSource,
     options: NoteOptions,
 ) -> Option<NoteAction> {
     match source {
         HighlightSource::Url(url) => {
-            url_source_ui(ui, url);
+            url_source_ui(ui, note_context, highlight, url);
             None
         }
         HighlightSource::Event(id) => event_source_ui(ui, note_context, txn, note, id, options),
         HighlightSource::Address(address) => {
-            address_source_ui(ui, note_context, txn, note, address, options);
+            address_source_ui(ui, note_context, txn, note, highlight, address, options);
             None
         }
     }
 }
 
-/// A web source: a link labelled with the page's host, opening the full URL.
-fn url_source_ui(ui: &mut egui::Ui, url: &str) {
+/// A web source: a link labelled with the page's host that opens the page in
+/// Boris, like a click on the quote. Hovering shows the page's full URL.
+fn url_source_ui(
+    ui: &mut egui::Ui,
+    note_context: &mut NoteContext,
+    highlight: &Highlight,
+    url: &str,
+) {
     let label = RichText::new(url_host(url))
         .small()
         .color(ui.visuals().hyperlink_color);
-    ui.add(Hyperlink::from_label_and_url(label, url).open_in_new_tab(true))
-        .on_hover_text(url);
+    let response = ui
+        .add(Label::new(label).sense(Sense::click()))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_ui(|ui| {
+            ui.label(open_in_boris_label(note_context));
+            ui.weak(url);
+        });
+    if response.clicked() {
+        open_in_boris(ui, highlight);
+    }
 }
 
 /// A nostr note source, drawn as the embedded preview a quoted note gets.
@@ -226,9 +288,10 @@ fn event_source_ui(
 }
 
 /// An addressable source, usually a long-form article. Drawn through the
-/// kind renderer registered for its kind (which opens it on click) when the
-/// article is in the db and something renders its kind; otherwise named by
-/// its title, or generically while it hasn't arrived.
+/// kind renderer registered for its kind when the article is in the db and
+/// something renders its kind; otherwise named by its title, or generically
+/// while it hasn't arrived. A click opens it in Boris when Boris can open
+/// it, and otherwise does what its renderer does.
 ///
 /// Inside a preview it is only named: an address can resolve to a highlight
 /// (this one, or one whose source leads back here), and drawing each inside
@@ -238,6 +301,7 @@ fn address_source_ui(
     note_context: &mut NoteContext,
     txn: &Transaction,
     note: &Note,
+    highlight: &Highlight,
     address: HighlightAddress,
     options: NoteOptions,
 ) {
@@ -248,33 +312,47 @@ fn address_source_ui(
         .and_then(|key| note_context.ndb.get_note_by_key(txn, key).ok());
 
     let Some(source) = source else {
-        article_label(ui, note_context, None);
+        article_label(ui, note_context, note, highlight, None);
         return;
     };
 
     let registries = note_context.registries;
     if let Some(renderer) = registries.kind_renderers.default_for(source.kind(), None) {
+        let in_boris = highlight.opens_in_boris();
         let req = KindRenderRequest {
             txn,
             note: &source,
             context: RenderContext::Inline,
             chrome: InlineChrome::Pill,
-            interaction: Interaction::Open,
+            interaction: if in_boris {
+                Interaction::Inert
+            } else {
+                Interaction::Open
+            },
         };
         let rendered = renderer.render(ui, note_context, &req);
-        if let Some(action) = rendered.action {
+        if in_boris {
+            open_in_boris_on_click(ui, note_context, note, rendered.response.rect, highlight);
+        } else if let Some(action) = rendered.action {
             note_context.app_actions.push(action);
         }
         return;
     }
 
-    article_label(ui, note_context, tag_str(&source, "title"));
+    article_label(ui, note_context, note, highlight, tag_str(&source, "title"));
 }
 
 /// The source line for an article: its `title`, or a generic line when it
-/// has none or hasn't loaded.
-fn article_label(ui: &mut egui::Ui, note_context: &mut NoteContext, title: Option<&str>) {
-    match title {
+/// has none or hasn't loaded. Opens the article in Boris on click, when
+/// Boris can open it.
+fn article_label(
+    ui: &mut egui::Ui,
+    note_context: &mut NoteContext,
+    note: &Note,
+    highlight: &Highlight,
+    title: Option<&str>,
+) {
+    let response = match title {
         Some(title) => source_label(ui, title),
         None => source_label(
             ui,
@@ -285,6 +363,16 @@ fn article_label(ui: &mut egui::Ui, note_context: &mut NoteContext, title: Optio
             ),
         ),
     };
+    if !highlight.opens_in_boris() {
+        return;
+    }
+    let response = response
+        .interact(Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(open_in_boris_label(note_context));
+    if response.clicked() {
+        open_in_boris(ui, highlight);
+    }
 }
 
 /// The newest event at `address`, remembered per highlight in egui's temp

@@ -901,6 +901,9 @@ Open_e932 = Open
 # Button label to open email client
 Open_Email_25e9 = Open Email
 
+# Hover text on a highlight that opens its source in the Boris reader
+Open_in_Boris_a6e1 = Open in Boris
+
 # Universal search: subtitle of the row opening a hashtag's timeline
 Open_timeline_287c = Open timeline
 

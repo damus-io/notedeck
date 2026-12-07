@@ -5,6 +5,7 @@
 
 use std::time::{Duration, Instant};
 
+use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 use nostrdb::{Ndb, NoteBuilder, NoteKey, Transaction};
 use notedeck::enostr::FullKeypair;
@@ -249,5 +250,58 @@ fn highlights_draw_their_passage_comment_and_source() {
     assert!(
         !text_contains(&shown, "replying to"),
         "a highlight's source tag is not a reply:\n{shown}"
+    );
+}
+
+/// The URL the app was asked to open in the next few frames, if any.
+fn opened_url(harness: &mut Harness<'static, HighlightState>) -> Option<String> {
+    for _ in 0..4 {
+        harness.step();
+        let opened = harness
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+                _ => None,
+            });
+        if opened.is_some() {
+            return opened;
+        }
+    }
+    None
+}
+
+/// Clicking a web highlight's quote opens its page in Boris, on Boris's own
+/// `/r/<encoded url>` route.
+#[test]
+fn clicking_a_web_highlight_opens_it_in_boris() {
+    let mut host = TestHost::new();
+    let kp = FullKeypair::generate();
+    let notes = {
+        let app_ctx = host.app_context();
+        vec![ingest(
+            app_ctx.ndb,
+            &kp,
+            NoteBuilder::new()
+                .kind(HIGHLIGHT_KIND)
+                .content("click this passage")
+                .start_tag()
+                .tag_str("r")
+                .tag_str("https://example.com/essay"),
+        )]
+    };
+
+    let mut harness = Harness::builder()
+        .with_size(egui::Vec2::new(600.0, 400.0))
+        .build_ui_state(frame, HighlightState { host, notes });
+    wait_for_text(&mut harness, "click this passage", Duration::from_secs(10));
+
+    harness.get_by_label("click this passage").click();
+
+    assert_eq!(
+        opened_url(&mut harness).as_deref(),
+        Some("https://read.withboris.com/r/https%3A%2F%2Fexample.com%2Fessay")
     );
 }

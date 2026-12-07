@@ -14,11 +14,20 @@
 //! - `["e", <id>]` / `["a", "<kind>:<pubkey>:<d>"]` — a nostr source event.
 //! - `["r", "<url>"]` — a web source. An `r` (or `e`/`a`) marked `mention`
 //!   is something the comment mentions, not the highlight's source.
+//!
+//! [Boris](https://read.withboris.com), a NIP-84 reader, opens a highlight's
+//! source with the highlights on it; [`Highlight::boris_url`] links there.
 
 use nostrdb::{Note, Tag};
 
 /// The event kind of a NIP-84 highlight.
 pub const HIGHLIGHT_KIND: u32 = 9802;
+
+/// The event kind of a NIP-23 long-form article, the nostr source Boris reads.
+const ARTICLE_KIND: u64 = 30023;
+
+/// Where the Boris reader is served.
+const BORIS_ORIGIN: &str = "https://read.withboris.com";
 
 /// Whether `note` is a NIP-84 highlight.
 pub fn is_highlight(note: &Note) -> bool {
@@ -78,6 +87,18 @@ impl<'a> HighlightAddress<'a> {
             author_hex,
             identifier,
         })
+    }
+
+    /// This coordinate as a bech32 `naddr`, or `None` if its author isn't a
+    /// valid pubkey.
+    pub fn naddr(&self) -> Option<String> {
+        use nostr::nips::nip19::ToBech32;
+        let author = nostr::PublicKey::from_hex(self.author_hex).ok()?;
+        let kind = nostr::Kind::from(u16::try_from(self.kind).ok()?);
+        nostr::nips::nip01::Coordinate::new(kind, author)
+            .identifier(self.identifier)
+            .to_bech32()
+            .ok()
     }
 
     /// The source author's pubkey bytes, decoded from [`author_hex`](Self::author_hex).
@@ -142,6 +163,34 @@ impl<'a> Highlight<'a> {
             // A nostr source is the more specific one when both are tagged.
             source: event_source.or(url_source),
         })
+    }
+
+    /// Whether Boris can open this highlight's source: a web page or a
+    /// long-form article, not another nostr event. Allocation-free, so the
+    /// UI can ask every frame.
+    pub fn opens_in_boris(&self) -> bool {
+        match self.source {
+            Some(HighlightSource::Url(_)) => true,
+            Some(HighlightSource::Address(address)) => address.kind == ARTICLE_KIND,
+            Some(HighlightSource::Event(_)) | None => false,
+        }
+    }
+
+    /// The Boris page for this highlight's source, using Boris's own routes:
+    /// `/r/<url-encoded url>` for a web page and `/a/<naddr>` for a
+    /// long-form article. `None` when Boris can't open the source (see
+    /// [`opens_in_boris`](Self::opens_in_boris)). Allocates, so build it
+    /// when the link is followed rather than every frame.
+    pub fn boris_url(&self) -> Option<String> {
+        match self.source? {
+            HighlightSource::Url(url) => {
+                Some(format!("{BORIS_ORIGIN}/r/{}", urlencoding::encode(url)))
+            }
+            HighlightSource::Address(address) if address.kind == ARTICLE_KIND => {
+                Some(format!("{BORIS_ORIGIN}/a/{}", address.naddr()?))
+            }
+            HighlightSource::Address(_) | HighlightSource::Event(_) => None,
+        }
     }
 
     /// Where the passage sits in its context, when the context is tagged,
@@ -313,6 +362,82 @@ mod tests {
             None
         );
         assert_eq!(HighlightAddress::parse(AUTHOR_HEX), None);
+    }
+
+    /// A web source opens on Boris's `/r/` route with the URL encoded as one
+    /// path segment, as Boris's own `encodeURIComponent` link does.
+    #[test]
+    fn boris_opens_a_web_source_by_its_encoded_url() {
+        let h = Highlight {
+            text: "x",
+            context: None,
+            comment: None,
+            source: Some(HighlightSource::Url("https://example.com/a b?c=d&e")),
+        };
+        assert!(h.opens_in_boris());
+        assert_eq!(
+            h.boris_url().as_deref(),
+            Some("https://read.withboris.com/r/https%3A%2F%2Fexample.com%2Fa%20b%3Fc%3Dd%26e")
+        );
+    }
+
+    /// An article opens on Boris's `/a/` route by its naddr, which decodes
+    /// back to the tagged coordinate.
+    #[test]
+    fn boris_opens_an_article_source_by_its_naddr() {
+        use nostr::nips::nip19::FromBech32;
+
+        let author = nostr::Keys::generate().public_key();
+        let h = Highlight {
+            text: "x",
+            context: None,
+            comment: None,
+            source: Some(HighlightSource::Address(HighlightAddress {
+                kind: ARTICLE_KIND,
+                author_hex: &author.to_hex(),
+                identifier: "my-article",
+            })),
+        };
+        assert!(h.opens_in_boris());
+
+        let url = h.boris_url().expect("article link");
+        let naddr = url
+            .strip_prefix("https://read.withboris.com/a/")
+            .expect("article route");
+        let coord = nostr::nips::nip01::Coordinate::from_bech32(naddr).expect("naddr");
+        assert_eq!(coord.kind.as_u16(), 30023);
+        assert_eq!(coord.public_key, author);
+        assert_eq!(coord.identifier, "my-article");
+    }
+
+    /// Boris has no page for a plain nostr note or a non-article address.
+    #[test]
+    fn boris_has_no_page_for_other_sources() {
+        let note = Highlight {
+            text: "x",
+            context: None,
+            comment: None,
+            source: Some(HighlightSource::Event(&SOURCE_ID)),
+        };
+        let other_address = Highlight {
+            source: Some(HighlightSource::Address(HighlightAddress {
+                kind: 30402,
+                author_hex: AUTHOR_HEX,
+                identifier: "listing",
+            })),
+            ..note
+        };
+        for h in [
+            note,
+            other_address,
+            Highlight {
+                source: None,
+                ..note
+            },
+        ] {
+            assert!(!h.opens_in_boris());
+            assert_eq!(h.boris_url(), None);
+        }
     }
 
     /// No span when the context doesn't contain the passage or adds nothing.

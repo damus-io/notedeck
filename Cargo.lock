@@ -7614,6 +7614,7 @@ dependencies = [
  "tracing",
  "unic-langid",
  "url",
+ "urlencoding",
  "uuid",
  "zip 2.4.2",
 ]

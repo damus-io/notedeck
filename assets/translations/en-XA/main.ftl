@@ -901,6 +901,9 @@ Open_e932 = {"["}Ópéñ{"]"}
 # Button label to open email client
 Open_Email_25e9 = {"["}Ópéñ Émàíl{"]"}
 
+# Hover text on a highlight that opens its source in the Boris reader
+Open_in_Boris_a6e1 = {"["}Ópéñ íñ Bórís{"]"}
+
 # Universal search: subtitle of the row opening a hashtag's timeline
 Open_timeline_287c = {"["}Ópéñ tímélíñé{"]"}
 
