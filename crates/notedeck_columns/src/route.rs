@@ -552,6 +552,11 @@ impl fmt::Display for Route {
                     "{}",
                     tr!("Notifications", "Display name for notifications")
                 ),
+                TimelineKind::Highlights(_) => write!(
+                    f,
+                    "{}",
+                    tr!("Highlights", "Display name for highlights feed")
+                ),
                 TimelineKind::Universe => {
                     write!(f, "{}", tr!("Universe", "Display name for universe feed"))
                 }

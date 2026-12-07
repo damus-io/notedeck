@@ -2,11 +2,14 @@ use crate::error::Error;
 use crate::nfilter::{filter_from_querystring, filter_to_querystring};
 use crate::search::SearchQuery;
 use crate::timeline::{Timeline, TimelineTab};
-use nostrdb::{Ndb, Transaction};
+use nostrdb::{Ndb, Note, Transaction};
 use nostrdb_net::{Filter, NoteId, Pubkey};
 use notedeck::filter::{NdbQueryPackage, ValidKind};
 use notedeck::{
-    contacts::{contacts_filter, hybrid_contacts_filter, hybrid_last_per_pubkey_filter},
+    contacts::{
+        contacts_filter, hybrid_contacts_filter, hybrid_highlights_filter,
+        hybrid_last_per_pubkey_filter,
+    },
     filter::{self, default_limit, default_remote_limit, HybridFilter},
     tr, FilterError, FilterState, Localization, NoteCache, RootIdError, RootNoteIdBuf,
     HIGHLIGHT_KIND,
@@ -254,6 +257,9 @@ pub enum TimelineKind {
 
     Notifications(Pubkey),
 
+    /// Highlights (kind 9802) from the pubkey's contacts
+    Highlights(Pubkey),
+
     Profile(Pubkey),
 
     Universe,
@@ -358,6 +364,7 @@ impl TimelineKind {
             TimelineKind::List(list_kind) => list_kind.pubkey(),
             TimelineKind::Algo(AlgoTimeline::LastPerPubkey(list_kind)) => list_kind.pubkey(),
             TimelineKind::Notifications(pk) => Some(pk),
+            TimelineKind::Highlights(pk) => Some(pk),
             TimelineKind::Profile(pk) => Some(pk),
             TimelineKind::Universe => None,
             TimelineKind::Generic(_) => None,
@@ -373,6 +380,7 @@ impl TimelineKind {
 
             TimelineKind::List(_list_kind) => true,
             TimelineKind::Notifications(_pk_src) => true,
+            TimelineKind::Highlights(_) => true,
             TimelineKind::Profile(_pk_src) => true,
             TimelineKind::Universe => true,
             TimelineKind::Generic(_) => true,
@@ -403,6 +411,10 @@ impl TimelineKind {
             }
             TimelineKind::Profile(pk) => {
                 writer.write_token("profile");
+                PubkeySource::pubkey(*pk).serialize_tokens(writer);
+            }
+            TimelineKind::Highlights(pk) => {
+                writer.write_token("highlights");
                 PubkeySource::pubkey(*pk).serialize_tokens(writer);
             }
             TimelineKind::Universe => {
@@ -442,6 +454,15 @@ impl TimelineKind {
         });
         if notifications.is_ok() {
             return notifications;
+        }
+
+        let highlights = parser.try_parse(|p| {
+            p.parse_token("highlights")?;
+            let pk_src = PubkeySource::parse_from_tokens(p)?;
+            Ok(TimelineKind::Highlights(*pk_src.as_pubkey(deck_author)))
+        });
+        if highlights.is_ok() {
+            return highlights;
         }
 
         let list_tl =
@@ -545,6 +566,10 @@ impl TimelineKind {
                 FilterState::ready(vec![notifications_filter(pubkey)])
             }
 
+            TimelineKind::Highlights(pk) => {
+                contact_list_filter_state(txn, ndb, pk, hybrid_highlights_filter)
+            }
+
             TimelineKind::Hashtag(hashtag) => hashtag_filter_state(hashtag),
 
             TimelineKind::Algo(algo_timeline) => match algo_timeline {
@@ -645,6 +670,12 @@ impl TimelineKind {
 
             TimelineKind::Hashtag(hashtag) => Some(Timeline::hashtag(hashtag)),
 
+            TimelineKind::Highlights(pk) => Some(Timeline::new(
+                TimelineKind::Highlights(pk),
+                contact_list_filter_state(txn, ndb, &pk, hybrid_highlights_filter),
+                TimelineTab::no_replies(),
+            )),
+
             TimelineKind::List(ListKind::Contact(pk)) => Some(Timeline::new(
                 TimelineKind::contact_list(pk),
                 contact_filter_state(txn, ndb, &pk),
@@ -716,6 +747,9 @@ impl TimelineKind {
             },
             TimelineKind::Notifications(_pubkey_source) => {
                 ColumnTitle::formatted(tr!(i18n, "Notifications", "Column title for notifications"))
+            }
+            TimelineKind::Highlights(_) => {
+                ColumnTitle::formatted(tr!(i18n, "Highlights", "Column title for highlights feed"))
             }
             TimelineKind::Profile(_pubkey_source) => ColumnTitle::needs_db(self),
             TimelineKind::Universe => {
@@ -790,6 +824,19 @@ impl<'a> ColumnTitle<'a> {
 
 /// Build the filter state for a contact list timeline.
 fn contact_filter_state(txn: &Transaction, ndb: &Ndb, pk: &Pubkey) -> FilterState {
+    contact_list_filter_state(txn, ndb, pk, |note, pk| {
+        hybrid_contacts_filter(note, pk, false)
+    })
+}
+
+/// The filter state of a feed `build` derives from `pk`'s contact list:
+/// NeedsRemote until the list is in the db.
+fn contact_list_filter_state(
+    txn: &Transaction,
+    ndb: &Ndb,
+    pk: &Pubkey,
+    build: fn(&Note, Option<&[u8; 32]>) -> Result<HybridFilter, notedeck::Error>,
+) -> FilterState {
     let contact_filter = contacts_filter(pk);
 
     let results = match ndb.query(txn, std::slice::from_ref(&contact_filter), 1) {
@@ -803,8 +850,7 @@ fn contact_filter_state(txn: &Transaction, ndb: &Ndb, pk: &Pubkey) -> FilterStat
     if results.is_empty() {
         FilterState::needs_remote()
     } else {
-        let with_hashtags = false;
-        match hybrid_contacts_filter(&results[0].note, Some(pk.bytes()), with_hashtags) {
+        match build(&results[0].note, Some(pk.bytes())) {
             Err(notedeck::Error::Filter(FilterError::EmptyContactList)) => {
                 FilterState::needs_remote()
             }
@@ -1005,7 +1051,76 @@ fn generic_filter_state(filter_vec: &FilterVec) -> FilterState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use enostr::FullKeypair;
+    use nostrdb::NoteBuilder;
     use notedeck_testing::fixtures::TempNdb;
+
+    #[test]
+    fn highlights_kind_round_trips_through_tokens() {
+        let pk = Pubkey::new([7; 32]);
+        let kind = TimelineKind::Highlights(pk);
+        let mut writer = TokenWriter::default();
+        kind.serialize_tokens(&mut writer);
+        let tokens: Vec<&str> = writer.str().split(':').collect();
+        let mut parser = TokenParser::new(&tokens);
+        assert_eq!(TimelineKind::parse(&mut parser, &pk).expect("parse"), kind);
+    }
+
+    /// A highlights column waits for the contact list, then asks for the
+    /// contacts' (and the account's own) kind-9802 notes.
+    #[test]
+    fn highlights_column_filters_its_contacts_for_highlights() {
+        let TempNdb { dir: _dir, ndb } = TempNdb::new();
+        let kp = FullKeypair::generate();
+        let kind = TimelineKind::Highlights(kp.pubkey);
+        {
+            let txn = Transaction::new(&ndb).expect("txn");
+            assert!(matches!(kind.filters(&txn, &ndb), FilterState::NeedsRemote));
+        }
+
+        let contact = Pubkey::new([0x11; 32]);
+        let list = NoteBuilder::new()
+            .kind(3)
+            .content("")
+            .start_tag()
+            .tag_str("p")
+            .tag_id(contact.bytes())
+            .sign(&kp.secret_key.secret_bytes())
+            .build()
+            .expect("contact list");
+        ndb.process_client_event(&list.json().expect("json"))
+            .expect("ingest");
+        let contacts = contacts_filter(kp.pubkey.bytes());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let txn = Transaction::new(&ndb).expect("txn");
+            if ndb
+                .query(&txn, std::slice::from_ref(&contacts), 1)
+                .is_ok_and(|r| !r.is_empty())
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "contact list never landed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let txn = Transaction::new(&ndb).expect("txn");
+        let FilterState::Ready(filter) = kind.filters(&txn, &ndb) else {
+            panic!("expected a ready filter");
+        };
+        let [remote] = filter.remote() else {
+            panic!("expected one remote filter, got {:?}", filter.remote());
+        };
+        let json = remote.json().expect("json");
+        assert!(json.contains("\"kinds\":[9802]"), "{json}");
+        assert!(
+            json.contains(&contact.hex()) && json.contains(&kp.pubkey.hex()),
+            "{json}"
+        );
+    }
 
     #[test]
     fn empty_hashtag_filter_state_is_broken() {

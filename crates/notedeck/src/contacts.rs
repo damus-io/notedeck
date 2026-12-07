@@ -47,3 +47,19 @@ pub fn hybrid_contacts_filter(
 
     Ok(HybridFilter::split(local, remote))
 }
+
+/// Highlights (kind 9802) from the contacts in `note`, and from `add_pk`.
+pub fn hybrid_highlights_filter(
+    note: &Note,
+    add_pk: Option<&[u8; 32]>,
+) -> Result<HybridFilter, Error> {
+    let package = |limit| {
+        filter::filter_from_tags(note, add_pk, false)
+            .map(|tags| tags.into_query_package(ValidKind::Highlight, limit))
+    };
+    let remote = package(filter::default_remote_limit())?.filters;
+    Ok(HybridFilter::split(
+        vec![package(filter::default_limit())?],
+        remote,
+    ))
+}

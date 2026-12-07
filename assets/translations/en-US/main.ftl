@@ -526,6 +526,12 @@ Highlighted_from_a_note_7ab6 = Highlighted from a note
 # Source line under a highlight whose source article hasn't loaded
 Highlighted_from_an_article_3d60 = Highlighted from an article
 
+# Title for highlights column
+Highlights_03b8 = Highlights
+
+# Column title for highlights feed
+Highlights_ffe9 = Highlights
+
 # Title for Home column
 Home_8c19 = Home
 
@@ -1176,6 +1182,9 @@ See_notes_from_your_contacts_ac16 = See notes from your contacts
 
 # Description for universe column
 See_the_whole_nostr_universe_7694 = See the whole nostr universe
+
+# Description for highlights column
+See_what_your_contacts_highlight_e381 = See what your contacts highlight
 
 # Key hints under Dave's /model list of models
 select___Enter_switch___Esc_back_to_commands_f457 = ↑↓ select · Enter switch · Esc back to commands

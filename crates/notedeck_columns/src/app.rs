@@ -302,7 +302,8 @@ fn try_process_event(damus: &mut Damus, app_ctx: &mut AppContext<'_>) -> Result<
                 TimelineKind::List(ListKind::Contact(_))
                 | TimelineKind::Algo(timeline::kind::AlgoTimeline::LastPerPubkey(
                     ListKind::Contact(_),
-                )) => {
+                ))
+                | TimelineKind::Highlights(_) => {
                     timeline::fetch_contact_list(timeline, app_ctx.accounts);
                 }
                 TimelineKind::List(ListKind::PeopleList(_))
@@ -888,6 +889,7 @@ fn should_show_compose_button(decks: &DecksCache, accounts: &Accounts) -> bool {
                 },
 
                 TimelineKind::Algo(_pk) => true,
+                TimelineKind::Highlights(_) => true,
                 TimelineKind::Profile(_pk) => true,
                 TimelineKind::Universe => true,
                 TimelineKind::Generic(_) => true,

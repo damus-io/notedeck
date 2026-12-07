@@ -12,7 +12,7 @@ use crate::{
 };
 
 use notedeck::{
-    contacts::{hybrid_contacts_filter, hybrid_last_per_pubkey_filter},
+    contacts::{hybrid_contacts_filter, hybrid_highlights_filter, hybrid_last_per_pubkey_filter},
     filter::{self},
     highlight::is_highlight,
     is_future_timestamp, tr, unix_time_secs, Accounts, CachedNote, ContactState, FilterError,
@@ -906,7 +906,8 @@ pub(crate) fn is_timeline_ready(
 
     let note_key = match &timeline.kind {
         TimelineKind::List(ListKind::Contact(_))
-        | TimelineKind::Algo(AlgoTimeline::LastPerPubkey(ListKind::Contact(_))) => {
+        | TimelineKind::Algo(AlgoTimeline::LastPerPubkey(ListKind::Contact(_)))
+        | TimelineKind::Highlights(_) => {
             let ContactState::Received {
                 contacts: _,
                 note_key,
@@ -947,7 +948,10 @@ pub(crate) fn is_timeline_ready(
         let txn = Transaction::new(ndb).expect("txn");
         let note = ndb.get_note_by_key(&txn, note_key).expect("note");
         let add_pk = timeline.kind.pubkey().map(|pk| pk.bytes());
-        hybrid_contacts_filter(&note, add_pk, with_hashtags)
+        match &timeline.kind {
+            TimelineKind::Highlights(_) => hybrid_highlights_filter(&note, add_pk),
+            _ => hybrid_contacts_filter(&note, add_pk, with_hashtags),
+        }
     };
 
     // TODO: into_follow_filter is hardcoded to contact lists, let's generalize
