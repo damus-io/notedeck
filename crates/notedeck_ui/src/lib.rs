@@ -9,6 +9,7 @@ pub mod contacts_list;
 pub mod context_menu;
 pub mod debug;
 pub mod diff;
+pub mod display_menu;
 pub mod focus;
 pub mod graph;
 pub mod header;
@@ -32,6 +33,10 @@ pub use contacts_list::{
     ContactsListView, ProfileRowOptions, ProfileSearchResult,
 };
 pub use debug::debug_slider;
+pub use display_menu::{
+    choice_chips_ui, display_menu_ui, grouping_chips_ui, menu_heading_ui, toggle_chip_ui,
+    GroupingChips,
+};
 pub use focus::{autofocus, request_autofocus};
 pub use icons::{expanding_button, ICON_EXPANSION_MULTIPLE, ICON_WIDTH};
 pub use keybind_hint::{keybind_hint, paint_keybind_hint, KeybindHint};

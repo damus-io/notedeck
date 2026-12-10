@@ -44,6 +44,7 @@ use notedeck::ColorTheme;
 use notedeck::tokens::{
     RADIUS_MD, RADIUS_PILL, SPACING_LG, SPACING_MD, SPACING_SM, SPACING_XS, STROKE_THIN,
 };
+use notedeck_ui::{GroupingChips, menu_heading_ui, toggle_chip_ui};
 
 use super::widgets::{
     DueUrgency, KeyedText, StatusIcon, board_name_atoms, label_color, pill_height,
@@ -1996,9 +1997,11 @@ fn view_naming_ui(ui: &mut egui::Ui, list: &mut ListState) -> Option<ViewEdit> {
 /// The list's Display menu, like Linear's view options: the grouping and
 /// sub-grouping, whether empty groups show, the ordering, its direction and
 /// whether done rows trail by recency, one toggle chip per [`DisplayProp`],
-/// and whether sub-issues are listed. Stays open while chips are flipped. The trigger wears the
-/// filter's warm tint while any of it differs from the default, so a list
-/// laid out other than usual says so. Returns whether the menu is open.
+/// and whether sub-issues are listed. Drawn by notedeck_ui's shared
+/// [`display_menu_ui`](notedeck_ui::display_menu_ui), which stays open while
+/// chips are flipped and wears the filter's warm tint while any of it differs
+/// from the default, so a list laid out other than usual says so. Returns
+/// whether the menu is open.
 fn display_menu_ui(ui: &mut egui::Ui, theme: &ColorTheme, menu: DisplayMenu) -> bool {
     let DisplayMenu {
         display,
@@ -2007,37 +2010,26 @@ fn display_menu_ui(ui: &mut egui::Ui, theme: &ColorTheme, menu: DisplayMenu) -> 
         hide_subissues,
     } = menu;
     let defaults = ListState::default();
-    let label = if *display == DisplayProps::default()
-        && *grouping == defaults.grouping
-        && *sorting == defaults.sorting
-        && !*hide_subissues
-    {
-        egui::RichText::new("☰ Display").color(theme.text_secondary)
-    } else {
-        egui::RichText::new("☰ Display")
-            .strong()
-            .color(theme.warning)
-    };
-    // Closes on a click outside only, so several chips can be flipped in
-    // one visit.
-    let config = egui::containers::menu::MenuConfig::new()
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-    let menu = egui::containers::menu::MenuButton::new(label).config(config);
-    let (_, open) = menu.ui(ui, |ui| {
-        ui.set_max_width(280.0);
-        let heading = |ui: &mut egui::Ui, text: &str| {
-            ui.label(egui::RichText::new(text).small().color(theme.text_muted));
-            ui.add_space(SPACING_XS);
-        };
-        heading(ui, "Grouping");
-        group_chips_ui(ui, &mut grouping.by, "headway-list-grouping");
-        ui.add_space(SPACING_SM);
-        heading(ui, "Sub-grouping");
-        group_chips_ui(ui, &mut grouping.sub, "headway-list-sub-grouping");
+    let modified = *display != DisplayProps::default()
+        || *grouping != defaults.grouping
+        || *sorting != defaults.sorting
+        || *hide_subissues;
+    notedeck_ui::display_menu_ui(ui, theme, "☰ Display", modified, |ui| {
+        notedeck_ui::grouping_chips_ui(
+            ui,
+            theme,
+            GroupingChips {
+                by: &mut grouping.by,
+                sub: &mut grouping.sub,
+                choices: &GroupBy::ALL,
+                id_salt: "headway-list",
+            },
+            GroupBy::label,
+        );
         ui.add_space(SPACING_XS);
         ui.checkbox(&mut grouping.show_empty, "Show empty groups");
         ui.add_space(SPACING_SM);
-        heading(ui, "Ordering");
+        menu_heading_ui(ui, theme, "Ordering");
         sort_chips_ui(ui, sorting);
         ui.add_space(SPACING_XS);
         ui.checkbox(
@@ -2045,18 +2037,13 @@ fn display_menu_ui(ui: &mut egui::Ui, theme: &ColorTheme, menu: DisplayMenu) -> 
             "Order completed by recency",
         );
         ui.add_space(SPACING_SM);
-        ui.label(
-            egui::RichText::new("Display properties")
-                .small()
-                .color(theme.text_muted),
-        );
-        ui.add_space(SPACING_XS);
+        menu_heading_ui(ui, theme, "Display properties");
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(SPACING_XS, SPACING_XS);
             ui.spacing_mut().button_padding = egui::vec2(SPACING_SM + 2.0, 3.0);
             for prop in DisplayProp::ALL {
                 let on = display.contains(prop);
-                if prop_chip_ui(ui, theme, prop.label(), on).clicked() {
+                if toggle_chip_ui(ui, theme, prop.label(), on).clicked() {
                     display.toggle(prop);
                 }
             }
@@ -2073,8 +2060,7 @@ fn display_menu_ui(ui: &mut egui::Ui, theme: &ColorTheme, menu: DisplayMenu) -> 
             *sorting = defaults.sorting;
             *hide_subissues = false;
         }
-    });
-    open.is_some()
+    })
 }
 
 /// What the Display menu edits: the list's layout.
@@ -2083,21 +2069,6 @@ struct DisplayMenu<'a> {
     grouping: &'a mut Grouping,
     sorting: &'a mut Sorting,
     hide_subissues: &'a mut bool,
-}
-
-/// One chip per [`GroupBy`], the one `by` holds selected; a click picks it.
-/// `id` keeps the grouping's chips apart from the sub-grouping's, which carry
-/// the same names.
-fn group_chips_ui(ui: &mut egui::Ui, by: &mut GroupBy, id: &str) {
-    ui.push_id(id, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for choice in GroupBy::ALL {
-                if ui.selectable_label(*by == choice, choice.label()).clicked() {
-                    *by = choice;
-                }
-            }
-        });
-    });
 }
 
 /// One chip per [`SortBy`], the one `sorting` holds selected, then a
@@ -2644,22 +2615,6 @@ fn header_icon_ui(ui: &mut egui::Ui, theme: &ColorTheme, icon: HeaderIcon) {
         }
         HeaderIcon::None => {}
     }
-}
-
-/// One display-property toggle in the Display menu, Linear's way: an
-/// outline pill, filled and in primary text while the property shows, bare
-/// and muted while it's hidden.
-fn prop_chip_ui(ui: &mut egui::Ui, theme: &ColorTheme, label: &str, on: bool) -> egui::Response {
-    let (fill, text) = if on {
-        (theme.surface_elevated, theme.text_primary)
-    } else {
-        (egui::Color32::TRANSPARENT, theme.text_muted)
-    };
-    let chip = egui::Button::new(egui::RichText::new(label).small().color(text))
-        .fill(fill)
-        .stroke(egui::Stroke::new(STROKE_THIN, theme.border_strong))
-        .corner_radius(egui::CornerRadius::same(RADIUS_PILL as u8));
-    ui.add(chip)
 }
 
 #[cfg(test)]
