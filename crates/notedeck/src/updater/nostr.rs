@@ -12,11 +12,13 @@ const ASSET_KIND: u64 = 3063;
 /// The app identifier used in NIP-82 "i" tags
 pub const APP_ID: &str = "com.damus.notedeck";
 
-/// Default trusted release signing pubkey
-/// TODO: Replace with the actual release signing pubkey before shipping
+/// Default trusted release signing pubkey:
+/// npub15xjw5qhgqv9nzlj73jqhenrqe0gh4j2un37lx4he7ll4wtspca5qn4yaw7
+/// (a1a4ea02e8030b317e5e8c817ccc60cbd17ac95c9c7df356f9f7ff572e01c768).
+/// The updater only installs releases signed by this key.
 pub const DEFAULT_RELEASE_PUBKEY: [u8; 32] = [
-    0x32, 0xe1, 0x82, 0x76, 0x35, 0x45, 0x0e, 0xbb, 0x3c, 0x5a, 0x7d, 0x12, 0xc1, 0xf8, 0xe7, 0xb2,
-    0xb5, 0x14, 0x43, 0x9a, 0xc1, 0x0a, 0x67, 0xee, 0xf3, 0xd9, 0xfd, 0x9c, 0x5c, 0x68, 0xe2, 0x45,
+    0xa1, 0xa4, 0xea, 0x02, 0xe8, 0x03, 0x0b, 0x31, 0x7e, 0x5e, 0x8c, 0x81, 0x7c, 0xcc, 0x60, 0xcb,
+    0xd1, 0x7a, 0xc9, 0x5c, 0x9c, 0x7d, 0xf3, 0x56, 0xf9, 0xf7, 0xff, 0x57, 0x2e, 0x01, 0xc7, 0x68,
 ];
 
 /// Release channels supported by the NIP-82 zapstore convention
@@ -662,6 +664,16 @@ mod tests {
     /// hand-built event JSON.
     fn test_ndb() -> TempNdb {
         TempNdb::with_config(&test_config().skip_validation(true))
+    }
+
+    /// The release key's bytes are written out by hand, so pin them to the
+    /// npub the releases are signed with: a typo here would make the updater
+    /// silently reject every real release.
+    #[test]
+    fn default_release_pubkey_is_the_release_npub() {
+        let npub = "npub15xjw5qhgqv9nzlj73jqhenrqe0gh4j2un37lx4he7ll4wtspca5qn4yaw7";
+        let expected = enostr::Pubkey::try_from_bech32_string(npub, true).expect("valid npub");
+        assert_eq!(expected.bytes(), &DEFAULT_RELEASE_PUBKEY);
     }
 
     #[test]
