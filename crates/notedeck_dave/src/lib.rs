@@ -17,6 +17,7 @@ mod conversation_feed;
 mod data_tools;
 mod focus_queue;
 pub(crate) mod git_status;
+pub(crate) mod grouping;
 pub mod inspector;
 mod inspector_sync;
 mod jump;
@@ -732,7 +733,7 @@ You are an AI agent for the nostr protocol called Dave, created by Damus. nostr 
 
     /// Group the session list by `grouping` and persist it. The rows that
     /// can be cycled to change, so auto-steal re-arms like a collapse.
-    fn set_session_grouping(&mut self, grouping: collapse_state::SessionGrouping) {
+    fn set_session_grouping(&mut self, grouping: grouping::Grouping) {
         self.collapse_state.set_grouping(grouping);
         self.collapse_serializer
             .try_save(self.collapse_state.clone());

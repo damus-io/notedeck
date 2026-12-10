@@ -7,9 +7,10 @@ use notedeck::NoteContext;
 
 use crate::agent_status::{paint_status_bar, stale_color, AgentStatus, STATUS_BAR_WIDTH};
 use crate::card_titles::CardLookup;
-use crate::collapse_state::{CollapseState, SessionGrouping};
+use crate::collapse_state::CollapseState;
 use crate::config::AiMode;
 use crate::focus_queue::{FocusPriority, FocusQueue};
+use crate::grouping::Grouping;
 use crate::session::{now_unix, ChatSession, Nesting, RowRun, SessionId, SessionManager};
 use crate::ui::badge::{BadgeColors, BadgeVariant};
 use crate::ui::keybind_hint::{keybind_hint, paint_keybind_hint, KeybindHint};
@@ -42,7 +43,7 @@ pub enum SessionListAction {
         epic: String,
     },
     /// Group the list another way (the header's grouping toggle).
-    SetGrouping(SessionGrouping),
+    SetGrouping(Grouping),
     NewSessionInCwd(String, PathBuf),
 }
 
@@ -220,31 +221,28 @@ impl<'a, 'n> SessionListUi<'a, 'n> {
             CycleHints::default()
         };
         let mut visual_index: usize = 0;
-        match self.collapse_state.grouping() {
-            SessionGrouping::Folder => {
-                let host_groups = self.session_manager.host_groups().to_vec();
-
-                // Agents grouped by host → project → cwd (deterministically ordered)
-                for host_group in &host_groups {
-                    if let Some(a) =
-                        host_section_ui(ui, self, host_group, &mut visual_index, active_id, cycle)
-                    {
-                        action = Some(a);
-                    }
+        if self.collapse_state.grouping().uses_card_tree() {
+            self.session_manager.ensure_grouping_cache();
+            let list_ui = &*self;
+            let mut walk = RowWalk {
+                visual_index: &mut visual_index,
+                active_id,
+                cycle,
+            };
+            for group in list_ui.session_manager.outline_groups_as_built() {
+                if let Some(a) = group_section_ui(ui, list_ui, group, &mut walk) {
+                    action = Some(a);
                 }
             }
-            SessionGrouping::Group => {
-                self.session_manager.ensure_grouping_cache();
-                let list_ui = &*self;
-                let mut walk = RowWalk {
-                    visual_index: &mut visual_index,
-                    active_id,
-                    cycle,
-                };
-                for group in list_ui.session_manager.outline_groups_as_built() {
-                    if let Some(a) = group_section_ui(ui, list_ui, group, &mut walk) {
-                        action = Some(a);
-                    }
+        } else {
+            let host_groups = self.session_manager.host_groups().to_vec();
+
+            // Agents grouped by host → project → cwd (deterministically ordered)
+            for host_group in &host_groups {
+                if let Some(a) =
+                    host_section_ui(ui, self, host_group, &mut visual_index, active_id, cycle)
+                {
+                    action = Some(a);
                 }
             }
         }
@@ -724,28 +722,21 @@ pub(crate) const GROUP_BY_FOLDER_LABEL: &str = "Group by folder";
 pub(crate) const GROUP_BY_BOARD_LABEL: &str = "Group by board";
 
 /// Two icon buttons, a folder and a board, that pick how the list groups
-/// sessions; the one in use is highlighted. Laid out right to left, so the
-/// folder reads first. Returns the grouping clicked, unless it's `current`.
-fn grouping_toggle(ui: &mut egui::Ui, current: SessionGrouping) -> Option<SessionGrouping> {
+/// sessions: Project / Workspace or Board / Epic. The board is highlighted
+/// while the list draws its card tree, the folder otherwise. Laid out right
+/// to left, so the folder reads first. Returns the grouping clicked, unless
+/// it's `current`.
+fn grouping_toggle(ui: &mut egui::Ui, current: Grouping) -> Option<Grouping> {
+    let on_board = current.uses_card_tree();
     ui.add_space(2.0);
     let spacing = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 1.0);
-    let board = grouping_button(
-        ui,
-        HeaderIcon::Board,
-        GROUP_BY_BOARD_LABEL,
-        current == SessionGrouping::Group,
-    );
-    let folder = grouping_button(
-        ui,
-        HeaderIcon::Folder,
-        GROUP_BY_FOLDER_LABEL,
-        current == SessionGrouping::Folder,
-    );
+    let board = grouping_button(ui, HeaderIcon::Board, GROUP_BY_BOARD_LABEL, on_board);
+    let folder = grouping_button(ui, HeaderIcon::Folder, GROUP_BY_FOLDER_LABEL, !on_board);
     ui.spacing_mut().item_spacing.x = spacing;
     let picked = if board.clicked() {
-        SessionGrouping::Group
+        Grouping::BOARD_EPIC
     } else if folder.clicked() {
-        SessionGrouping::Folder
+        Grouping::PROJECT_WORKSPACE
     } else {
         return None;
     };
@@ -2617,9 +2608,9 @@ mod tests {
     use crate::agent_status::AgentStatus;
     use crate::backend::BackendType;
     use crate::collapse_state::CollapseState;
-    use crate::collapse_state::SessionGrouping;
     use crate::config::AiMode;
     use crate::focus_queue::{FocusPriority, FocusQueue};
+    use crate::grouping::Grouping;
     use crate::session::SessionId;
     use crate::session::SessionManager;
     use crate::test_refs::{ingest_card, StubCardParser, StubCardRenderer};
@@ -2822,7 +2813,7 @@ mod tests {
             .state_mut()
             .ui
             .collapse_state
-            .set_grouping(SessionGrouping::Group);
+            .set_grouping(Grouping::BOARD_EPIC);
         harness.run();
         harness.get_by_label(BOARD_EPIC_TITLE).click();
         harness.run();
@@ -2873,7 +2864,7 @@ mod tests {
         else {
             panic!("the board button sets the grouping");
         };
-        assert_eq!(grouping, SessionGrouping::Group);
+        assert_eq!(grouping, Grouping::BOARD_EPIC);
 
         // The app applies the action to its collapse state.
         harness.state_mut().ui.collapse_state.set_grouping(grouping);
@@ -2890,7 +2881,7 @@ mod tests {
         harness.run();
         assert!(matches!(
             harness.state().action,
-            Some(SessionListAction::SetGrouping(SessionGrouping::Folder))
+            Some(SessionListAction::SetGrouping(Grouping::PROJECT_WORKSPACE))
         ));
     }
 
@@ -2917,7 +2908,7 @@ mod tests {
                         }
                         let focus_queue = FocusQueue::new();
                         let mut collapse_state = CollapseState::new();
-                        collapse_state.set_grouping(SessionGrouping::Group);
+                        collapse_state.set_grouping(Grouping::BOARD_EPIC);
                         SessionListUi::new(sm, &focus_queue, &collapse_state, false).ui(ui);
                     },
                     board_sessions(),

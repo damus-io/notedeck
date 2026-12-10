@@ -1,19 +1,7 @@
+use crate::grouping::Grouping;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-
-/// How the session list groups agent sessions.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SessionGrouping {
-    /// Host → project → workspace (cwd): where each session runs.
-    #[default]
-    Folder,
-    /// The group each session's card lives in (a headway card's board, see
-    /// [`notedeck::Outline::group`]), then the sessions with no card or no
-    /// group. Saved as `Board` before it was generic, which still loads.
-    #[serde(alias = "Board")]
-    Group,
-}
 
 /// The session list's per-device view state: how it groups sessions, and
 /// which host, project, cwd, card group and epic sections are collapsed.
@@ -22,22 +10,24 @@ pub enum SessionGrouping {
 /// hidden inside collapsed folders.
 #[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CollapseState {
-    /// How the list groups sessions.
+    /// How the list groups sessions. Saved as the two-mode `"Folder"` /
+    /// `"Group"` before it had two levels, which still loads (see
+    /// [`Grouping`]).
     #[serde(default)]
-    grouping: SessionGrouping,
+    grouping: Grouping,
     hosts: HashSet<String>,
     /// Collapsed projects, stored as "hostname\0project_root" (see [`scoped_key`]).
     #[serde(default)]
     projects: HashSet<String>,
     /// Collapsed workspaces, stored as "hostname\0raw_cwd" (see [`scoped_key`]).
     cwds: HashSet<String>,
-    /// Collapsed groups in [`SessionGrouping::Group`], by
+    /// Collapsed board sections, by
     /// [`OutlineGroup::key`](notedeck::OutlineGroup::key); the empty key is
     /// the "No card" group. Saved as `boards` (keyed by board slug, which is
     /// a board's group key) before it was generic, which still loads.
     #[serde(default, alias = "boards")]
     groups: HashSet<String>,
-    /// Collapsed epics in [`SessionGrouping::Group`]: epic card refs, by
+    /// Collapsed epic sections: epic card refs, by
     /// the key of the group they're listed under, so one epic listed under
     /// two groups folds in each separately. Nested rather than a joined key
     /// so a lookup allocates nothing.
@@ -78,12 +68,13 @@ impl CollapseState {
     }
 
     /// How the list groups sessions.
-    pub fn grouping(&self) -> SessionGrouping {
+    pub fn grouping(&self) -> Grouping {
         self.grouping
     }
 
-    /// Group the list by `grouping`. Each mode keeps its own collapsed groups.
-    pub fn set_grouping(&mut self, grouping: SessionGrouping) {
+    /// Group the list by `grouping`. Collapsed sections are kept across a
+    /// change, so switching back finds them as they were.
+    pub fn set_grouping(&mut self, grouping: Grouping) {
         self.grouping = grouping;
     }
 
@@ -131,7 +122,8 @@ impl CollapseState {
 
 #[cfg(test)]
 mod tests {
-    use super::{CollapseState, SessionGrouping};
+    use super::CollapseState;
+    use crate::grouping::{GroupBy, Grouping};
     use std::path::Path;
 
     #[test]
@@ -198,13 +190,13 @@ mod tests {
     #[test]
     fn grouping_and_groups_roundtrip_and_default_for_old_state() {
         let mut collapse = CollapseState::new();
-        assert_eq!(collapse.grouping(), SessionGrouping::Folder);
-        collapse.set_grouping(SessionGrouping::Group);
+        assert_eq!(collapse.grouping(), Grouping::PROJECT_WORKSPACE);
+        collapse.set_grouping(Grouping::BOARD_EPIC);
         collapse.toggle_group("dave");
 
         let json = serde_json::to_string(&collapse).expect("serialize");
         let restored: CollapseState = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(restored.grouping(), SessionGrouping::Group);
+        assert_eq!(restored.grouping(), Grouping::BOARD_EPIC);
         assert!(restored.is_group_collapsed("dave"));
         assert!(!restored.is_group_collapsed(""));
 
@@ -214,26 +206,56 @@ mod tests {
         fields.remove("grouping");
         fields.remove("groups");
         let legacy: CollapseState = serde_json::from_value(value).expect("legacy state loads");
-        assert_eq!(legacy.grouping(), SessionGrouping::Folder);
+        assert_eq!(legacy.grouping(), Grouping::PROJECT_WORKSPACE);
         assert!(!legacy.is_group_collapsed("dave"));
     }
 
     /// State saved while the grouping was called `Board`, with its collapsed
-    /// boards under `boards`, loads as group grouping with those groups
-    /// collapsed: a board's slug is its group key.
+    /// boards under `boards`, loads as Board / Epic with those groups
+    /// collapsed: a board's slug is its group key. It saves back in the
+    /// two-level form.
     #[test]
-    fn state_saved_as_board_grouping_loads_as_group_grouping() {
+    fn state_saved_as_board_grouping_loads_as_board_epic() {
         let saved = r#"{"grouping":"Board","hosts":[],"cwds":[],"boards":["dave",""],"epics":{"dave":["headway:dave/subway-unusual-any"]}}"#;
         let restored: CollapseState = serde_json::from_str(saved).expect("board-era state loads");
-        assert_eq!(restored.grouping(), SessionGrouping::Group);
+        assert_eq!(restored.grouping(), Grouping::BOARD_EPIC);
         assert!(restored.is_group_collapsed("dave"));
         assert!(restored.is_group_collapsed(""));
         assert!(!restored.is_group_collapsed("ux"));
         assert!(restored.is_epic_collapsed("dave", "headway:dave/subway-unusual-any"));
 
         let json = serde_json::to_string(&restored).expect("serialize");
-        assert!(json.contains(r#""grouping":"Group""#), "{json}");
+        assert!(
+            json.contains(r#""grouping":{"by":"board","sub":"epic"}"#),
+            "{json}"
+        );
         assert!(json.contains(r#""groups":"#), "{json}");
+    }
+
+    /// State saved in folder grouping, the old default, loads as Project /
+    /// Workspace with its folders still collapsed.
+    #[test]
+    fn state_saved_as_folder_grouping_loads_as_project_workspace() {
+        let saved =
+            r#"{"grouping":"Folder","hosts":["remote-a"],"cwds":["remote-a\u0000/srv/app"]}"#;
+        let restored: CollapseState = serde_json::from_str(saved).expect("folder-era state loads");
+        assert_eq!(restored.grouping(), Grouping::PROJECT_WORKSPACE);
+        assert!(restored.is_host_collapsed("remote-a"));
+        assert!(restored.is_cwd_collapsed("remote-a", Path::new("/srv/app")));
+    }
+
+    /// A pair other than the default survives a save.
+    #[test]
+    fn a_non_default_grouping_roundtrips() {
+        let pair = Grouping {
+            by: GroupBy::Host,
+            sub: GroupBy::Project,
+        };
+        let mut collapse = CollapseState::new();
+        collapse.set_grouping(pair);
+        let json = serde_json::to_string(&collapse).expect("serialize");
+        let restored: CollapseState = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(restored.grouping(), pair);
     }
 
     /// An epic folds under one group only, survives a save, and state saved

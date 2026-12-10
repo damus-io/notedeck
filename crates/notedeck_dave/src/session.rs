@@ -1697,7 +1697,8 @@ pub struct SessionManager {
     host_groups: Vec<HostGroup>,
     /// Cached agent grouping by the group each session's card lives in (see
     /// [`CardTitles::group`](crate::card_titles::CardTitles::group)), for
-    /// [`SessionGrouping::Group`](crate::collapse_state::SessionGrouping::Group).
+    /// the board groupings (see
+    /// [`Grouping::uses_card_tree`](crate::grouping::Grouping::uses_card_tree)).
     /// Rebuilt with `host_groups`.
     outline_groups: Vec<OutlineGroupRows>,
     /// Whether host grouping cache must be rebuilt before reads.
@@ -1811,9 +1812,9 @@ impl CwdGroup {
 }
 
 /// The sessions whose cards live in one [`OutlineGroup`](notedeck::OutlineGroup)
-/// (a headway card's board), for the list's
-/// [`SessionGrouping::Group`](crate::collapse_state::SessionGrouping::Group)
-/// mode: first under the epics their cards are subissues of
+/// (a headway card's board), for the list's board groupings (see
+/// [`Grouping::uses_card_tree`](crate::grouping::Grouping::uses_card_tree)):
+/// first under the epics their cards are subissues of
 /// ([`epics`](Self::epics)), then the rest. Hosts and workspaces aren't
 /// levels here: a remote session names its host on its row
 /// ([`ListRow::elsewhere`]).
@@ -2553,7 +2554,7 @@ impl SessionManager {
     }
 
     /// Session IDs in visual/display order (host → project → cwd groups, or
-    /// card groups in [`SessionGrouping::Group`](crate::collapse_state::SessionGrouping::Group),
+    /// card groups when grouped by board or epic,
     /// then chats), filtered by collapse state. Sessions inside a collapsed host,
     /// project, or workspace folder are excluded — this must mirror what
     /// `session_list` renders so keyboard nav lands only on visible rows.
@@ -2563,7 +2564,7 @@ impl SessionManager {
     ) -> Vec<SessionId> {
         self.ensure_grouping_cache();
         let mut ids = Vec::new();
-        if collapse.grouping() == crate::collapse_state::SessionGrouping::Group {
+        if collapse.grouping().uses_card_tree() {
             for group in &self.outline_groups {
                 if collapse.is_group_collapsed(&group.key) {
                     continue;
@@ -5453,12 +5454,12 @@ mod tests {
     /// collapsed board, then the chats; folder grouping is untouched.
     #[test]
     fn visual_order_follows_board_grouping_and_board_collapse() {
-        use crate::collapse_state::SessionGrouping;
+        use crate::grouping::Grouping;
         let mut f = board_fixture();
         let mut collapse = CollapseState::new();
         let folder = f.mgr.visual_order(&collapse);
 
-        collapse.set_grouping(SessionGrouping::Group);
+        collapse.set_grouping(Grouping::BOARD_EPIC);
         let [early, late] = f.alpha;
         assert_eq!(
             f.mgr.visual_order(&collapse),
@@ -5470,7 +5471,7 @@ mod tests {
         collapse.toggle_group("");
         assert_eq!(f.mgr.visual_order(&collapse), [f.beta, f.chat]);
 
-        collapse.set_grouping(SessionGrouping::Folder);
+        collapse.set_grouping(Grouping::PROJECT_WORKSPACE);
         assert_eq!(f.mgr.visual_order(&collapse), folder);
     }
 
@@ -5597,11 +5598,11 @@ mod tests {
     /// skips a collapsed epic, which folds under its own board only.
     #[test]
     fn visual_order_follows_epics_and_skips_a_collapsed_one() {
-        use crate::collapse_state::SessionGrouping;
+        use crate::grouping::Grouping;
         let mut f = epic_fixture();
         let [sub_a, sub_b] = f.subs;
         let mut collapse = CollapseState::new();
-        collapse.set_grouping(SessionGrouping::Group);
+        collapse.set_grouping(Grouping::BOARD_EPIC);
         assert_eq!(
             f.mgr.visual_order(&collapse),
             [f.setup, sub_a, sub_b, f.loose]
