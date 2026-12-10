@@ -58,8 +58,10 @@ pub enum Header {
     /// A header that folds the section.
     Shown,
     /// No header: the section's one row draws in its place, naming the
-    /// section's [`label`](Section::label) (a workspace's cwd) on the row.
-    /// Can't fold, as there's nothing to fold it by.
+    /// section's [`label`](Section::label) (a workspace's cwd) on the row,
+    /// as the build writes it into the row's
+    /// [`elsewhere`](super::ListRow::elsewhere). Can't fold, as there's
+    /// nothing to fold it by.
     Inline,
     /// No header: the section's rows draw flush in its parent's place. Can't
     /// fold. The ungrouped list, a project's only workspace when it sits at
@@ -159,37 +161,50 @@ impl Rows {
 /// What a build reads from the manager.
 pub(super) struct Sources<'a> {
     pub sessions: &'a HashMap<SessionId, ChatSession>,
-    /// The lineage entries by anchor (see [`lineage::walk`]).
-    pub entries: &'a HashMap<SessionId, lineage::Entry>,
     pub titles: &'a CardTitles,
 }
 
+/// The lineage entries by anchor (see [`lineage::walk`]), which a build
+/// moves into the rows as it places each one.
+type Entries = HashMap<SessionId, lineage::Entry>;
+
 impl SectionTree {
     /// Build the tree for `grouping` from the entries anchored at `anchors`
-    /// (in any order: sections and rows are sorted here).
-    pub(super) fn build(grouping: Grouping, anchors: &[SessionId], src: &Sources<'_>) -> Self {
+    /// (in any order: sections and rows are sorted here), taking each entry
+    /// out of `entries` as its section's rows are filled. An anchor is in
+    /// one section only, so an entry is read by the sections before its own
+    /// and moved once.
+    pub(super) fn build(
+        grouping: Grouping,
+        anchors: &[SessionId],
+        src: &Sources<'_>,
+        mut entries: Entries,
+    ) -> Self {
         let mut joined = HashSet::new();
         if !grouping.is_grouped() {
             let mut flat = Section::empty(GroupBy::None, Header::Hidden);
-            fill_rows(&mut flat.rows, anchors, Scope::default(), &joined, src);
+            let scope = Scope::default();
+            fill_rows(&mut flat.rows, anchors, scope, &joined, src, &mut entries);
             return Self {
                 sections: vec![flat],
             };
         }
         let sub = grouping.effective_sub();
         let mut sections = Vec::new();
-        for top in buckets(grouping.by, anchors, src, &mut joined) {
+        for top in buckets(grouping.by, anchors, src, &entries, &mut joined) {
             let collapse_key = section_key(grouping.by, &top.value);
             let scope = Scope::default().with(grouping.by, &top.value);
             let mut section = top.section(grouping.by, collapse_key);
             if sub == GroupBy::None {
-                fill_rows(&mut section.rows, &top.anchors, scope, &joined, src);
+                let rows = &mut section.rows;
+                fill_rows(rows, &top.anchors, scope, &joined, src, &mut entries);
             } else {
-                for inner in buckets(sub, &top.anchors, src, &mut joined) {
+                for inner in buckets(sub, &top.anchors, src, &entries, &mut joined) {
                     let key = sub_section_key(&section.collapse_key, sub, &inner.value);
                     let mut subsection = inner.section(sub, key);
                     let scope = scope.with(sub, &inner.value);
-                    fill_rows(&mut subsection.rows, &inner.anchors, scope, &joined, src);
+                    let rows = &mut subsection.rows;
+                    fill_rows(rows, &inner.anchors, scope, &joined, src, &mut entries);
                     section.subsections.push(subsection);
                 }
             }
@@ -200,7 +215,9 @@ impl SectionTree {
             let flat = is_flat_project(section);
             for subsection in &mut section.subsections {
                 subsection.header = sub_header(subsection, flat);
+                name_inline_row(subsection);
             }
+            name_inline_row(section);
         }
         Self { sections }
     }
@@ -242,6 +259,22 @@ fn sub_header(section: &Section, flat_project: bool) -> Header {
         return Header::Inline;
     }
     Header::Shown
+}
+
+/// Name an [`Header::Inline`] section's cwd on its one row, in place of the
+/// header it doesn't draw: `host:cwd` when the row already named a host
+/// (a remote session with no host level above it), else the cwd.
+fn name_inline_row(section: &mut Section) {
+    if section.header != Header::Inline {
+        return;
+    }
+    let Some(row) = section.rows.rows.first_mut() else {
+        return;
+    };
+    row.elsewhere = Some(match row.elsewhere.take() {
+        Some(host) => format!("{host}:{}", section.label),
+        None => section.label.clone(),
+    });
 }
 
 /// A workspace section holding one session and nothing under it: drawn as
@@ -357,9 +390,10 @@ fn buckets(
     by: GroupBy,
     anchors: &[SessionId],
     src: &Sources<'_>,
+    entries: &Entries,
     joined: &mut HashSet<SessionId>,
 ) -> Vec<Bucket> {
-    let epic_of = |anchor: SessionId| entry_epic(src.sessions, src.entries, src.titles, anchor);
+    let epic_of = |anchor: SessionId| entry_epic(src.sessions, entries, src.titles, anchor);
     let epics: HashSet<&str> = match by {
         GroupBy::Epic => anchors.iter().filter_map(|&a| epic_of(a)).collect(),
         _ => HashSet::new(),
@@ -468,8 +502,8 @@ fn elsewhere(session: &ChatSession, scope: Scope<'_>) -> Option<String> {
     }
 }
 
-/// Append the entries anchored at `anchors` to `rows`: those that `joined`
-/// an epic's bucket on its own card first, then by
+/// Move the entries anchored at `anchors` out of `entries` into `rows`:
+/// those that `joined` an epic's bucket on its own card first, then by
 /// [`anchor_sort_key`], each followed by what nests under it.
 fn fill_rows(
     rows: &mut Rows,
@@ -477,9 +511,10 @@ fn fill_rows(
     scope: Scope<'_>,
     joined: &HashSet<SessionId>,
     src: &Sources<'_>,
+    entries: &mut Entries,
 ) {
     let mut sorted = anchors.to_vec();
-    let key = |anchor: &SessionId| anchor_sort_key(src.sessions, src.entries, src.titles, *anchor);
+    let key = |anchor: &SessionId| anchor_sort_key(src.sessions, entries, src.titles, *anchor);
     sorted.sort_by(|a, b| {
         (!joined.contains(a))
             .cmp(&!joined.contains(b))
@@ -487,10 +522,10 @@ fn fill_rows(
             .then(a.cmp(b))
     });
     for anchor in sorted {
-        let Some(entry) = src.entries.get(&anchor) else {
+        let Some(entry) = entries.remove(&anchor) else {
             continue;
         };
-        push_entry(rows.rows_mut(), entry.clone(), |id| {
+        push_entry(rows.rows_mut(), entry, |id| {
             elsewhere(src.sessions.get(&id)?, scope)
         });
     }

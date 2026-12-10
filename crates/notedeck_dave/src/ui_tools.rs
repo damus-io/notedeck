@@ -1160,7 +1160,19 @@ mod dispatch_tests {
             .details
             .hostname
             .clone();
-        f.dave.collapse_state.toggle_host(&host);
+        // Grouped by host alone, folding the one host hides every row.
+        f.dave
+            .collapse_state
+            .set_grouping(crate::grouping::Grouping {
+                by: crate::grouping::GroupBy::Host,
+                sub: crate::grouping::GroupBy::None,
+            });
+        f.dave
+            .collapse_state
+            .toggle_section(&crate::collapse_state::section_key(
+                crate::grouping::GroupBy::Host,
+                &host,
+            ));
         let dave = &mut f.test.dave;
         assert!(
             dave.session_manager

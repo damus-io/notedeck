@@ -10,8 +10,10 @@ use crate::card_titles::CardLookup;
 use crate::collapse_state::CollapseState;
 use crate::config::AiMode;
 use crate::focus_queue::{FocusPriority, FocusQueue};
-use crate::grouping::Grouping;
-use crate::session::{now_unix, ChatSession, Nesting, RowRun, SessionId, SessionManager};
+use crate::grouping::{GroupBy, Grouping};
+use crate::session::{
+    now_unix, ChatSession, Header, Nesting, RowRun, Section, SessionId, SessionManager,
+};
 use crate::ui::badge::{BadgeColors, BadgeVariant};
 use crate::ui::keybind_hint::{keybind_hint, paint_keybind_hint, KeybindHint};
 use crate::ui::SquareLoadingSpinner;
@@ -28,20 +30,9 @@ pub enum SessionListAction {
     Reset(SessionId),
     NewWorktree(SessionId),
     DeleteWorktree(SessionId),
-    ToggleHostCollapse(String),
-    ToggleProjectCollapse(String, PathBuf),
-    ToggleCwdCollapse(String, PathBuf),
-    /// Collapse or expand a card group (its
-    /// [`key`](notedeck::OutlineGroup::key); empty for "No card").
-    ToggleGroupCollapse(String),
-    /// Collapse or expand an epic's section under a card group in group
-    /// grouping.
-    ToggleEpicCollapse {
-        /// The key of the group it's listed under.
-        group: String,
-        /// The epic card's ref.
-        epic: String,
-    },
+    /// Fold or unfold the section keyed by this, its precomputed
+    /// [`collapse_key`](crate::session::Section::collapse_key).
+    ToggleSectionCollapse(String),
     /// Group the list another way (the header's grouping toggle).
     SetGrouping(Grouping),
     NewSessionInCwd(String, PathBuf),
@@ -221,27 +212,20 @@ impl<'a, 'n> SessionListUi<'a, 'n> {
             CycleHints::default()
         };
         let mut visual_index: usize = 0;
-        if self.collapse_state.grouping().uses_card_tree() {
-            self.session_manager.ensure_grouping_cache();
+        // The tree is built for the grouping the collapse state saves; a
+        // no-op unless it changed.
+        self.session_manager
+            .set_grouping(self.collapse_state.grouping());
+        self.session_manager.ensure_grouping_cache();
+        {
             let list_ui = &*self;
             let mut walk = RowWalk {
                 visual_index: &mut visual_index,
                 active_id,
                 cycle,
             };
-            for group in list_ui.session_manager.outline_groups_as_built() {
-                if let Some(a) = group_section_ui(ui, list_ui, group, &mut walk) {
-                    action = Some(a);
-                }
-            }
-        } else {
-            let host_groups = self.session_manager.host_groups().to_vec();
-
-            // Agents grouped by host → project → cwd (deterministically ordered)
-            for host_group in &host_groups {
-                if let Some(a) =
-                    host_section_ui(ui, self, host_group, &mut visual_index, active_id, cycle)
-                {
+            for section in &list_ui.session_manager.section_tree_as_built().sections {
+                if let Some(a) = section_ui(ui, list_ui, section, 0, &mut walk) {
                     action = Some(a);
                 }
             }
@@ -558,12 +542,10 @@ impl<'a, 'n> SessionListUi<'a, 'n> {
             paint_spec_tag(ui, spec, right_center) + SPEC_TAG_GAP
         });
         let title_max_width = rect.width() - text_start_x - title_right - spec_width;
-        self.title_ui(
-            ui,
-            row.title,
-            egui::pos2(rect.left() + text_start_x, title_top),
-            title_max_width,
-        );
+        let title_pos = egui::pos2(rect.left() + text_start_x, title_top);
+        if self.title_ui(ui, row.title, title_pos, title_max_width) == TitleDrawn::Plain {
+            row_widget_info(&response, row.title);
+        }
 
         if let Some(cwd) = row.cwd_display {
             let cwd_pos = egui::pos2(rect.left() + text_start_x, title_top + title_height + 1.0);
@@ -625,12 +607,10 @@ impl<'a, 'n> SessionListUi<'a, 'n> {
             .size()
             .y;
         let title_top = rect.center().y - title_height / 2.0;
-        self.title_ui(
-            ui,
-            title,
-            egui::pos2(rect.left() + text_start_x, title_top),
-            max_text_width,
-        );
+        let title_pos = egui::pos2(rect.left() + text_start_x, title_top);
+        if self.title_ui(ui, title, title_pos, max_text_width) == TitleDrawn::Plain {
+            row_widget_info(&response, title);
+        }
 
         RowResponse {
             response,
@@ -655,10 +635,10 @@ impl<'a, 'n> SessionListUi<'a, 'n> {
     /// as text runs and the references' inline widgets (see
     /// [`title_with_refs_ui`]). One with none, or a list drawn without
     /// [`title_refs`](Self::title_refs), is painted as plain text.
-    fn title_ui(&self, ui: &mut egui::Ui, title: &str, pos: Pos2, max_width: f32) {
+    fn title_ui(&self, ui: &mut egui::Ui, title: &str, pos: Pos2, max_width: f32) -> TitleDrawn {
         let Some(refs) = &self.title_refs else {
             render_title(ui, title, pos, max_width);
-            return;
+            return TitleDrawn::Plain;
         };
         let mut refs = refs.borrow_mut();
         if refs
@@ -669,7 +649,7 @@ impl<'a, 'n> SessionListUi<'a, 'n> {
             .is_none()
         {
             render_title(ui, title, pos, max_width);
-            return;
+            return TitleDrawn::Plain;
         }
         title_with_refs_ui(
             ui,
@@ -682,7 +662,17 @@ impl<'a, 'n> SessionListUi<'a, 'n> {
             // it.
             notedeck::Interaction::Inert,
         );
+        TitleDrawn::WithRefs
     }
+}
+
+/// How [`SessionListUi::title_ui`] drew a row's title.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TitleDrawn {
+    /// Painted as text, which no accessibility node names.
+    Plain,
+    /// As text runs and references' inline widgets, which name themselves.
+    WithRefs,
 }
 
 /// Look up the current title and outline of each card a session is on, and
@@ -727,7 +717,7 @@ pub(crate) const GROUP_BY_BOARD_LABEL: &str = "Group by board";
 /// to left, so the folder reads first. Returns the grouping clicked, unless
 /// it's `current`.
 fn grouping_toggle(ui: &mut egui::Ui, current: Grouping) -> Option<Grouping> {
-    let on_board = current.uses_card_tree();
+    let on_board = matches!(current.by, GroupBy::Board | GroupBy::Epic);
     ui.add_space(2.0);
     let spacing = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 1.0);
     let board = grouping_button(ui, HeaderIcon::Board, GROUP_BY_BOARD_LABEL, on_board);
@@ -813,6 +803,14 @@ pub fn refresh_card_titles(
     if changed {
         session_manager.lineage_changed();
     }
+}
+
+/// Announce a session row as a button named by its `title`, when that is
+/// painted as plain text (see [`TitleDrawn`]): a title drawn with
+/// references' widgets is named by them. egui builds the info only when
+/// accessibility is on, so a frame allocates nothing for it otherwise.
+fn row_widget_info(response: &egui::Response, title: &str) {
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
 }
 
 /// Where a session's row sits in the list. Every row is one session.
@@ -1468,327 +1466,220 @@ fn render_title(ui: &mut egui::Ui, title: &str, title_pos: Pos2, max_width: f32)
     }
 }
 
-/// Render one host's collapsible section, including its nested cwd sections.
+/// Draw one section of the [`SectionTree`](crate::session::SectionTree) at
+/// `depth` (0 for a top-level section, 1 inside one) by its
+/// [`Header`]: a folding header over its body, or for a headerless one
+/// (see [`Header::Inline`] and [`Header::Hidden`]), its body alone.
 ///
-/// Like the project and workspace sections, the header is built by hand via the
-/// shared [`collapsible_header_ui`] so a host icon can sit on the left and the
-/// disclosure arrow on the right. Open/closed is forced from the external
-/// `CollapseState` each frame (keeping a single source of truth for keyboard
-/// navigation and persistence); `CollapsingState` is kept only for the animated
-/// body reveal and the arrow's `openness`.
-fn host_section_ui(
+/// Open/closed is read from the external `CollapseState` each frame, under
+/// the section's precomputed [`collapse_key`](crate::session::Section::collapse_key),
+/// so drawing allocates nothing and folds exactly what
+/// [`SessionManager::visual_order`] skips.
+fn section_ui(
     ui: &mut egui::Ui,
     list_ui: &SessionListUi<'_, '_>,
-    host_group: &crate::session::HostGroup,
-    visual_index: &mut usize,
-    active_id: Option<SessionId>,
-    cycle: CycleHints,
+    section: &Section,
+    depth: u8,
+    walk: &mut RowWalk<'_>,
+) -> Option<SessionListAction> {
+    match section.header {
+        Header::Shown => folding_section_ui(ui, list_ui, section, depth, walk),
+        // The lone row stands where a sub-section's header would.
+        Header::Inline => indented(ui, depth, |ui| {
+            section_body_ui(ui, list_ui, section, depth, walk)
+        }),
+        Header::Hidden => section_body_ui(ui, list_ui, section, depth, walk),
+    }
+}
+
+/// A section's sub-sections, then its rows (a section has one or the
+/// other), in the order [`SessionManager::visual_order`] walks them.
+fn section_body_ui(
+    ui: &mut egui::Ui,
+    list_ui: &SessionListUi<'_, '_>,
+    section: &Section,
+    depth: u8,
+    walk: &mut RowWalk<'_>,
 ) -> Option<SessionListAction> {
     let mut action = None;
-    let host_label = if host_group.hostname.is_empty() {
-        "Local"
-    } else {
-        host_group.hostname.as_str()
+    for subsection in &section.subsections {
+        let a = section_ui(ui, list_ui, subsection, depth + 1, walk);
+        action = a.or(action);
+    }
+    let a = workspace_rows_ui(ui, list_ui, section.rows.row_run(), walk);
+    a.or(action)
+}
+
+/// A [`Header::Shown`] section: its header, styled for its dimension and
+/// depth (see [`HeaderStyle::of`]), over its body, which folds away when
+/// the header is clicked. A header standing for one workspace (see
+/// [`header_workspace`]) also shows its worktree's +/- lines, and its
+/// right-click menu starts a session in that cwd.
+///
+/// The header is built by hand (see [`collapsible_header_ui`]) so the
+/// disclosure arrow sits on the right; `CollapsingState` is kept only for
+/// the animated body reveal and the arrow's `openness`.
+fn folding_section_ui(
+    ui: &mut egui::Ui,
+    list_ui: &SessionListUi<'_, '_>,
+    section: &Section,
+    depth: u8,
+    walk: &mut RowWalk<'_>,
+) -> Option<SessionListAction> {
+    let mut action = None;
+    let key = section.collapse_key.as_str();
+    let collapsed = list_ui.collapse_state.is_section_collapsed(key);
+    let id = ui.make_persistent_id(("dave_section_collapse", key));
+    let mut state =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+    state.set_open(!collapsed);
+    let openness = state.openness(ui.ctx());
+
+    let is_workspace = section.by == GroupBy::Workspace;
+    let workspace = header_workspace(section);
+    let style = HeaderStyle::of(section.by, depth);
+    let params = HeaderParams {
+        text: &section.label,
+        font: style.font,
+        color: style.color,
+        icon: header_icon(section),
+        height: style.height,
+        truncate_from_start: is_workspace,
+        git_lines: workspace.and_then(|w| folder_git_lines(list_ui.session_manager, w)),
+        trailing: section.trailing.as_deref(),
     };
-    let host_collapsed = list_ui
-        .collapse_state
-        .is_host_collapsed(&host_group.hostname);
-    let host_id = ui.make_persistent_id(("dave_host_collapse", host_group.hostname.as_str()));
-    let mut host_state =
-        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), host_id, true);
-    host_state.set_open(!host_collapsed);
-    let openness = host_state.openness(ui.ctx());
+    let header = indented(ui, depth, |ui| collapsible_header_ui(ui, params, openness));
 
-    let header = collapsible_header_ui(
-        ui,
-        HeaderParams {
-            text: host_label,
-            font: egui::FontId::proportional(14.0),
-            color: HeaderColor::Weak,
-            icon: HeaderIcon::Host,
-            height: 24.0,
-            truncate_from_start: false,
-            git_lines: None,
-            trailing: None,
-        },
-        openness,
-    );
-
-    host_state.show_body_unindented(ui, |ui| {
-        for project in &host_group.project_groups {
-            // Single-workspace projects render flush (no slug header) so the
-            // common single-checkout case stays uncluttered — "flat". Only
-            // multi-worktree projects get a project header grouping their
-            // workspaces, which is exactly where per-cwd scatter was the problem.
-            let rendered = if project.is_flat() {
-                cwd_section_ui(
-                    ui,
-                    list_ui,
-                    &host_group.hostname,
-                    &project.cwd_groups[0],
-                    visual_index,
-                    active_id,
-                    cycle,
-                )
-            } else {
-                project_section_ui(
-                    ui,
-                    list_ui,
-                    &host_group.hostname,
-                    project,
-                    visual_index,
-                    active_id,
-                    cycle,
-                )
-            };
-            if let Some(a) = rendered {
-                action = Some(a);
-            }
+    state.show_body_unindented(ui, |ui| {
+        if depth == 0 || is_workspace {
+            ui.add_space(2.0);
         }
+        action = indented(ui, depth, |ui| {
+            section_body_ui(ui, list_ui, section, depth, walk)
+        });
     });
-    host_state.store(ui.ctx());
+    state.store(ui.ctx());
 
     // The whole row toggles collapse; the label sits on top and captures clicks
     // over its own rect, so check both.
     if header.clicked() {
-        action = Some(SessionListAction::ToggleHostCollapse(
-            host_group.hostname.clone(),
+        action = Some(SessionListAction::ToggleSectionCollapse(
+            section.collapse_key.clone(),
         ));
     }
 
-    ui.add_space(6.0);
-    action
-}
-
-/// Render one multi-workspace project's collapsible section: a slug header with
-/// each of its workspaces (worktrees/dirs) beneath. Single-workspace projects
-/// never reach here — they render flush (see `host_section_ui`).
-///
-/// The header is built by hand rather than via `CollapsingState::show_header`
-/// so the disclosure arrow can sit on the *right* (egui always paints its
-/// triangle on the left). Open/closed state is driven manually from the
-/// external `CollapseState`; `CollapsingState` is kept only for the animated
-/// body reveal and the arrow's `openness`.
-fn project_section_ui(
-    ui: &mut egui::Ui,
-    list_ui: &SessionListUi<'_, '_>,
-    hostname: &str,
-    project: &crate::session::ProjectGroup,
-    visual_index: &mut usize,
-    active_id: Option<SessionId>,
-    cycle: CycleHints,
-) -> Option<SessionListAction> {
-    let mut action = None;
-    let collapsed = list_ui
-        .collapse_state
-        .is_project_collapsed(hostname, &project.root);
-    let project_id =
-        ui.make_persistent_id(("dave_project_collapse", hostname, project.root.as_path()));
-    let mut project_state = egui::collapsing_header::CollapsingState::load_with_default_open(
-        ui.ctx(),
-        project_id,
-        true,
-    );
-    project_state.set_open(!collapsed);
-    let openness = project_state.openness(ui.ctx());
-
-    let header = collapsible_header_ui(
-        ui,
-        HeaderParams {
-            text: &project.slug,
-            font: egui::FontId::proportional(13.0),
-            color: HeaderColor::StrongOnHover,
-            icon: HeaderIcon::Folder,
-            height: 22.0,
-            truncate_from_start: false,
-            git_lines: None,
-            trailing: None,
-        },
-        openness,
-    );
-
-    project_state.show_body_unindented(ui, |ui| {
-        // Indent the whole workspace level under the project header so the
-        // hierarchy (project → workspace) reads clearly. Each workspace then
-        // applies the same inline-single / folder-multi rule as a flat project
-        // (a lone session renders inline with its cwd path; multiple sessions
-        // get a collapsible folder), so `cwd_section_ui` is reused verbatim and
-        // `visual_order` mirrors it.
-        egui::Frame::new()
-            .inner_margin(egui::Margin {
-                left: 12,
-                ..Default::default()
-            })
-            .show(ui, |ui| {
-                for cwd_group in &project.cwd_groups {
-                    if let Some(a) = cwd_section_ui(
-                        ui,
-                        list_ui,
-                        hostname,
-                        cwd_group,
-                        visual_index,
-                        active_id,
-                        cycle,
-                    ) {
-                        action = Some(a);
-                    }
+    if let Some(workspace) = workspace {
+        notedeck_ui::context_menu::context_menu(&header.label, |ui| {
+            if ui.button("New Session").clicked() {
+                if let Some(a) = new_session_in_workspace(list_ui.session_manager, workspace) {
+                    action = Some(a);
                 }
-            });
-    });
-    project_state.store(ui.ctx());
-
-    // The whole row toggles collapse; the label sits on top and captures clicks
-    // over its own rect, so check both.
-    if header.clicked() {
-        action = Some(SessionListAction::ToggleProjectCollapse(
-            hostname.to_string(),
-            project.root.clone(),
-        ));
-    }
-
-    ui.add_space(4.0);
-    action
-}
-
-/// The header text of the group for sessions with no card, or whose card
-/// lives in no group.
-const NO_CARD_LABEL: &str = "No card";
-
-/// Render one card group's collapsible section in group grouping: the
-/// group's label, such as a headway board's title (or [`NO_CARD_LABEL`]), as
-/// its header, behind the group's emoji where it has one and the board glyph
-/// where it doesn't, then its sessions' rows as a workspace draws them (see [`workspace_rows_ui`]). Open/closed comes from
-/// the external `CollapseState`, as for the host and project sections.
-fn group_section_ui(
-    ui: &mut egui::Ui,
-    list_ui: &SessionListUi<'_, '_>,
-    group: &crate::session::OutlineGroupRows,
-    walk: &mut RowWalk<'_>,
-) -> Option<SessionListAction> {
-    let mut action = None;
-    let collapsed = list_ui.collapse_state.is_group_collapsed(&group.key);
-    let group_id = ui.make_persistent_id(("dave_group_collapse", group.key.as_str()));
-    let mut group_state =
-        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), group_id, true);
-    group_state.set_open(!collapsed);
-    let openness = group_state.openness(ui.ctx());
-
-    let text = if group.is_ungrouped() {
-        NO_CARD_LABEL
-    } else {
-        group.label.as_str()
-    };
-    // A group with its own glyph (a board's emoji) wears it in the icon's place.
-    let icon = group
-        .emoji
-        .as_deref()
-        .map_or(HeaderIcon::Board, HeaderIcon::Glyph);
-    let header = collapsible_header_ui(
-        ui,
-        HeaderParams {
-            text,
-            font: egui::FontId::proportional(13.0),
-            color: HeaderColor::StrongOnHover,
-            icon,
-            height: 22.0,
-            truncate_from_start: false,
-            git_lines: None,
-            trailing: None,
-        },
-        openness,
-    );
-
-    group_state.show_body_unindented(ui, |ui| {
-        ui.add_space(2.0);
-        for epic in &group.epics {
-            if let Some(a) = epic_section_ui(ui, list_ui, &group.key, epic, walk) {
-                action = Some(a);
+                ui.close();
             }
-        }
-        if let Some(a) = workspace_rows_ui(ui, list_ui, group.row_run(), walk) {
-            action = Some(a);
-        }
-    });
-    group_state.store(ui.ctx());
-
-    // The whole row toggles collapse; the label sits on top and captures clicks
-    // over its own rect, so check both.
-    if header.clicked() {
-        action = Some(SessionListAction::ToggleGroupCollapse(group.key.clone()));
-    }
-
-    ui.add_space(4.0);
-    action
-}
-
-/// Render one epic's collapsible section inside a card group's: the epic's
-/// title (its ref until that's looked up) and subissue progress as its
-/// header, then its sessions' rows indented under it (see
-/// [`workspace_rows_ui`]). Open/closed comes from the external
-/// `CollapseState`, scoped by `group` (the group's key).
-fn epic_section_ui(
-    ui: &mut egui::Ui,
-    list_ui: &SessionListUi<'_, '_>,
-    group: &str,
-    epic: &crate::session::EpicGroup,
-    walk: &mut RowWalk<'_>,
-) -> Option<SessionListAction> {
-    let mut action = None;
-    let collapsed = list_ui.collapse_state.is_epic_collapsed(group, &epic.epic);
-    let epic_id = ui.make_persistent_id(("dave_epic_collapse", group, epic.epic.as_str()));
-    let mut epic_state =
-        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), epic_id, true);
-    epic_state.set_open(!collapsed);
-    let openness = epic_state.openness(ui.ctx());
-
-    let header = egui::Frame::new()
-        .inner_margin(egui::Margin {
-            left: EPIC_INDENT,
-            ..Default::default()
-        })
-        .show(ui, |ui| {
-            collapsible_header_ui(
-                ui,
-                HeaderParams {
-                    text: epic.label(),
-                    font: egui::FontId::proportional(12.5),
-                    color: HeaderColor::StrongOnHover,
-                    icon: HeaderIcon::Epic,
-                    height: 20.0,
-                    truncate_from_start: false,
-                    git_lines: None,
-                    trailing: epic.progress.as_deref(),
-                },
-                openness,
-            )
-        })
-        .inner;
-
-    epic_state.show_body_unindented(ui, |ui| {
-        egui::Frame::new()
-            .inner_margin(egui::Margin {
-                left: EPIC_INDENT,
-                ..Default::default()
-            })
-            .show(ui, |ui| {
-                action = workspace_rows_ui(ui, list_ui, epic.row_run(), walk);
-            });
-    });
-    epic_state.store(ui.ctx());
-
-    if header.clicked() {
-        action = Some(SessionListAction::ToggleEpicCollapse {
-            group: group.to_owned(),
-            epic: epic.epic.clone(),
         });
     }
 
-    ui.add_space(2.0);
+    ui.add_space(if depth == 0 { 4.0 } else { 2.0 });
     action
 }
 
-/// How far an epic's header and rows sit in from its group's.
-const EPIC_INDENT: i8 = 8;
+/// The workspace section a header stands for: a workspace's own, or a
+/// project's only workspace when that draws no header of its own (a single
+/// checkout, see [`Header::Hidden`]), whose cwd folder the project header
+/// replaces.
+fn header_workspace(section: &Section) -> Option<&Section> {
+    if section.by == GroupBy::Workspace {
+        return Some(section);
+    }
+    let [only] = section.subsections.as_slice() else {
+        return None;
+    };
+    (only.by == GroupBy::Workspace && only.header == Header::Hidden).then_some(only)
+}
+
+/// Start a session in a workspace section's cwd, on the host its sessions
+/// run on (its first's: a workspace section under no Host level can hold
+/// one cwd on two hosts).
+fn new_session_in_workspace(
+    session_manager: &SessionManager,
+    section: &Section,
+) -> Option<SessionListAction> {
+    let first = section.all_session_ids().next()?;
+    let hostname = session_manager.get(first)?.details.hostname.clone();
+    Some(SessionListAction::NewSessionInCwd(
+        hostname,
+        PathBuf::from(&section.value),
+    ))
+}
+
+/// Draw `add` indented [`SUB_INDENT`] in from the parent's edge when it
+/// sits inside another section (`depth` above 0), flush otherwise.
+fn indented<R>(ui: &mut egui::Ui, depth: u8, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    if depth == 0 {
+        return add(ui);
+    }
+    egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: SUB_INDENT,
+            ..Default::default()
+        })
+        .show(ui, add)
+        .inner
+}
+
+/// How far a sub-section's header and rows sit in from its parent's.
+const SUB_INDENT: i8 = 8;
+
+/// How a section header's text is set, by its dimension and depth.
+struct HeaderStyle {
+    font: egui::FontId,
+    color: HeaderColor,
+    height: f32,
+}
+
+impl HeaderStyle {
+    /// A workspace's header is its cwd in small monospace at any depth; a
+    /// top-level host's is the largest and dim; any other top-level
+    /// section's (a project, board, epic) is 13pt, and a sub-section's
+    /// 12.5pt.
+    fn of(by: GroupBy, depth: u8) -> Self {
+        let (font, color, height) = match (by, depth) {
+            (GroupBy::Workspace, _) => (egui::FontId::monospace(10.0), HeaderColor::Weak, 20.0),
+            (GroupBy::Host, 0) => (egui::FontId::proportional(14.0), HeaderColor::Weak, 24.0),
+            (_, 0) => (
+                egui::FontId::proportional(13.0),
+                HeaderColor::StrongOnHover,
+                22.0,
+            ),
+            _ => (
+                egui::FontId::proportional(12.5),
+                HeaderColor::StrongOnHover,
+                20.0,
+            ),
+        };
+        Self {
+            font,
+            color,
+            height,
+        }
+    }
+}
+
+/// The glyph a section's header leads with: its dimension's, or a board's
+/// own emoji where it has one.
+fn header_icon(section: &Section) -> HeaderIcon<'_> {
+    match section.by {
+        GroupBy::Host => HeaderIcon::Host,
+        // An ungrouped section is never headed (see `Header::Hidden`).
+        GroupBy::None | GroupBy::Project => HeaderIcon::Folder,
+        GroupBy::Workspace => HeaderIcon::Worktree,
+        GroupBy::Board => section
+            .glyph
+            .as_deref()
+            .map_or(HeaderIcon::Board, HeaderIcon::Glyph),
+        GroupBy::Epic => HeaderIcon::Epic,
+    }
+}
 
 /// Which glyph a collapsible section header paints at its left edge.
 ///
@@ -2123,157 +2014,17 @@ fn paint_disclosure_arrow(painter: &egui::Painter, center: Pos2, openness: f32, 
     ));
 }
 
-/// Render one (host, cwd) section, including its session rows.
-///
-/// When the cwd has a single session, the folder header is suppressed and the
-/// session is rendered inline with its cwd path embedded in the row. When the
-/// cwd has multiple sessions, a collapsible folder wraps them.
-fn cwd_section_ui(
-    ui: &mut egui::Ui,
-    list_ui: &SessionListUi<'_, '_>,
-    hostname: &str,
-    cwd_group: &crate::session::CwdGroup,
-    visual_index: &mut usize,
-    active_id: Option<SessionId>,
-    cycle: CycleHints,
-) -> Option<SessionListAction> {
-    let mut action = None;
-
-    // Single-session cwd: render the row inline with the cwd path, no folder.
-    if cwd_group.session_ids.len() == 1 {
-        let id = cwd_group.session_ids[0];
-        if let Some(session) = list_ui.session_manager.get(id) {
-            if let Some(a) = list_ui.render_session_item(
-                ui,
-                session,
-                *visual_index,
-                active_id,
-                RowPlace {
-                    cwd: Some(cwd_group.display_cwd.as_str()),
-                    own_bar: true,
-                },
-                cycle,
-            ) {
-                action = Some(a);
-            }
-            *visual_index += 1;
-        }
-        return action;
-    }
-
-    // Multi-session cwd: the folder sits flush with the rows around it, like
-    // a successor chain; only a spawned child's row is nested
-    // (`NEST_INDENT`).
-    action = cwd_folder_ui(
-        ui,
-        list_ui,
-        hostname,
-        cwd_group,
-        visual_index,
-        active_id,
-        cycle,
-    );
-
-    ui.add_space(2.0);
-    action
-}
-
-/// The +/- lines of `group`'s worktree, for its folder header. Every session
-/// in the folder runs in that worktree, so any one's git status is its
-/// status; a session running elsewhere ([`ListRow::elsewhere`](crate::session::ListRow::elsewhere))
+/// The +/- lines of a workspace section's worktree, for its header. Every
+/// session listed there (in its rows or its sub-sections') runs in that
+/// worktree, so any one's git status is its status; a session running
+/// elsewhere ([`ListRow::elsewhere`](crate::session::ListRow::elsewhere))
 /// is in another worktree, and keeps its own +/- on its row.
-fn folder_git_lines(
-    session_manager: &SessionManager,
-    group: &crate::session::CwdGroup,
-) -> Option<GitLines> {
-    group
-        .session_ids
-        .iter()
-        .zip(&group.rows)
+fn folder_git_lines(session_manager: &SessionManager, workspace: &Section) -> Option<GitLines> {
+    std::iter::once(workspace)
+        .chain(&workspace.subsections)
+        .flat_map(|s| s.rows.session_ids.iter().zip(&s.rows.rows))
         .filter(|(_, row)| row.elsewhere.is_none())
         .find_map(|(&id, _)| git_lines(session_manager.get(id)?))
-}
-
-/// Render the collapsible folder for a multi-session cwd: header, body
-/// containing each session row, and the right-click "New Session" menu.
-///
-/// Like `project_section_ui`, the header is built by hand rather than via
-/// `CollapsingState::show_header` so the disclosure arrow can sit on the
-/// *right* (egui always paints its triangle on the left) with a worktree icon
-/// on the left. Open/closed state is driven manually from the external
-/// `CollapseState`; `CollapsingState` is kept only for the animated body reveal
-/// and the arrow's `openness`.
-fn cwd_folder_ui(
-    ui: &mut egui::Ui,
-    list_ui: &SessionListUi<'_, '_>,
-    hostname: &str,
-    cwd_group: &crate::session::CwdGroup,
-    visual_index: &mut usize,
-    active_id: Option<SessionId>,
-    cycle: CycleHints,
-) -> Option<SessionListAction> {
-    let mut action = None;
-    let cwd_collapsed = list_ui
-        .collapse_state
-        .is_cwd_collapsed(hostname, &cwd_group.cwd);
-    let cwd_id = ui.make_persistent_id(("dave_cwd_collapse", hostname, cwd_group.cwd.as_path()));
-    let mut cwd_state =
-        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), cwd_id, true);
-    cwd_state.set_open(!cwd_collapsed);
-    let openness = cwd_state.openness(ui.ctx());
-
-    let header = collapsible_header_ui(
-        ui,
-        HeaderParams {
-            text: &cwd_group.display_cwd,
-            font: egui::FontId::monospace(10.0),
-            color: HeaderColor::Weak,
-            icon: HeaderIcon::Worktree,
-            height: 20.0,
-            truncate_from_start: true,
-            git_lines: folder_git_lines(list_ui.session_manager, cwd_group),
-            trailing: None,
-        },
-        openness,
-    );
-
-    cwd_state.show_body_unindented(ui, |ui| {
-        ui.add_space(2.0);
-        if let Some(a) = workspace_rows_ui(
-            ui,
-            list_ui,
-            cwd_group.row_run(),
-            &mut RowWalk {
-                visual_index,
-                active_id,
-                cycle,
-            },
-        ) {
-            action = Some(a);
-        }
-    });
-    cwd_state.store(ui.ctx());
-
-    // The whole row toggles collapse; the label sits on top and captures clicks
-    // over its own rect, so check both.
-    if header.clicked() {
-        action = Some(SessionListAction::ToggleCwdCollapse(
-            hostname.to_string(),
-            cwd_group.cwd.clone(),
-        ));
-    }
-
-    notedeck_ui::context_menu::context_menu(&header.label, |ui| {
-        if ui.button("New Session").clicked() {
-            action = Some(SessionListAction::NewSessionInCwd(
-                hostname.to_string(),
-                cwd_group.cwd.clone(),
-            ));
-            ui.close();
-        }
-    });
-
-    action
 }
 
 /// What every row of one folder is drawn with besides its session, carried
@@ -2603,14 +2354,15 @@ fn delete_worktree_menu_item(
 mod tests {
     use super::{
         folder_git_lines, AgentRow, GitLines, SessionListAction, SessionListUi,
-        GROUP_BY_BOARD_LABEL, GROUP_BY_FOLDER_LABEL, NEW_SESSION_LABEL, NO_CARD_LABEL,
+        GROUP_BY_BOARD_LABEL, GROUP_BY_FOLDER_LABEL, NEW_SESSION_LABEL,
     };
     use crate::agent_status::AgentStatus;
     use crate::backend::BackendType;
     use crate::collapse_state::CollapseState;
+    use crate::collapse_state::{section_key, sub_section_key};
     use crate::config::AiMode;
     use crate::focus_queue::{FocusPriority, FocusQueue};
-    use crate::grouping::Grouping;
+    use crate::grouping::{GroupBy, Grouping};
     use crate::session::SessionId;
     use crate::session::SessionManager;
     use crate::test_refs::{ingest_card, StubCardParser, StubCardRenderer};
@@ -2657,9 +2409,8 @@ mod tests {
             }
             session_manager.rebuild_groups();
 
-            let cwd_label = session_manager.host_groups()[0].project_groups[0].cwd_groups[0]
-                .display_cwd
-                .clone();
+            // One checkout: its project's header stands for its cwd folder.
+            let cwd_label = session_manager.section_tree().sections[0].label.clone();
 
             Self {
                 session_manager,
@@ -2817,13 +2568,13 @@ mod tests {
         harness.run();
         harness.get_by_label(BOARD_EPIC_TITLE).click();
         harness.run();
-        let Some(SessionListAction::ToggleEpicCollapse { group, epic }) =
-            harness.state_mut().action.take()
+        let Some(SessionListAction::ToggleSectionCollapse(key)) = harness.state_mut().action.take()
         else {
             panic!("the epic header asks to fold the epic");
         };
-        assert_eq!(group, "game", "scoped by the group's key, not its label");
-        assert_eq!(epic, BOARD_EPIC);
+        // Scoped by the group's key, not its label.
+        let game = section_key(GroupBy::Board, "game");
+        assert_eq!(key, sub_section_key(&game, GroupBy::Epic, BOARD_EPIC));
     }
 
     /// Clicking the header's board button asks for group grouping, and with
@@ -2870,7 +2621,7 @@ mod tests {
         harness.state_mut().ui.collapse_state.set_grouping(grouping);
         harness.run();
         // The dave board's emoji is its icon, not part of its label.
-        for header in [DAVE_BOARD, GAME_BOARD, NO_CARD_LABEL] {
+        for header in [DAVE_BOARD, GAME_BOARD, "No card"] {
             assert!(
                 harness.query_by_label(header).is_some(),
                 "{header} header drawn"
@@ -2918,8 +2669,33 @@ mod tests {
         harness.snapshot("session_list_board_grouping");
     }
 
+    /// Right-clicking the header over one cwd's sessions offers to start a
+    /// session there: a workspace's header, or a single checkout's project
+    /// header, which stands for its only workspace.
     #[test]
     fn right_clicking_cwd_header_can_start_a_new_session_in_that_cwd() {
+        let host_workspace = Grouping {
+            by: GroupBy::Host,
+            sub: GroupBy::Workspace,
+        };
+        for grouping in [Grouping::PROJECT_WORKSPACE, host_workspace] {
+            right_click_new_session_in_cwd(grouping);
+        }
+    }
+
+    /// [`right_clicking_cwd_header_can_start_a_new_session_in_that_cwd`]
+    /// under `grouping`.
+    fn right_click_new_session_in_cwd(grouping: Grouping) {
+        let mut state = SessionListUiOwnedState::new();
+        state.collapse_state.set_grouping(grouping);
+        state.session_manager.set_grouping(grouping);
+        let tree = state.session_manager.section_tree();
+        let header = tree.sections[0]
+            .subsections
+            .iter()
+            .find(|s| s.header == crate::session::Header::Shown)
+            .unwrap_or(&tree.sections[0]);
+        state.cwd_label = header.label.clone();
         let mut harness = Harness::new_ui_state(
             |ui, state: &mut SessionListHarnessState| {
                 let session_list = SessionListUi::new(
@@ -2934,7 +2710,7 @@ mod tests {
                 }
             },
             SessionListHarnessState {
-                ui: SessionListUiOwnedState::new(),
+                ui: state,
                 action: None,
             },
         );
@@ -2975,7 +2751,7 @@ mod tests {
                 assert_eq!(host, "host-a");
                 assert_eq!(cwd, &harness.state().ui.cwd_path);
             }
-            other => panic!("expected NewSessionInCwd action, got {:?}", other),
+            other => panic!("{grouping:?}: expected NewSessionInCwd action, got {other:?}"),
         }
     }
 
@@ -2999,11 +2775,12 @@ mod tests {
             }
         }
         session_manager.rebuild_groups();
-        let headers: Vec<String> = session_manager.host_groups()[0]
-            .project_groups
+        // Each cwd is a single checkout: its project's header.
+        let headers: Vec<String> = session_manager
+            .section_tree()
+            .sections
             .iter()
-            .flat_map(|project| project.cwd_groups.iter())
-            .map(|cwd| cwd.display_cwd.clone())
+            .map(|project| project.label.clone())
             .collect();
         let collapse_state = CollapseState::new();
         let rows = session_manager.visual_order(&collapse_state);
@@ -3092,16 +2869,126 @@ mod tests {
         // The first session's status hasn't been fetched yet.
         add("/tmp/wt", None);
         add("/tmp/wt", Some(lines));
-        sm.rebuild_groups();
-        let group = sm
-            .host_groups()
+        let host_workspace = Grouping {
+            by: GroupBy::Host,
+            sub: GroupBy::Workspace,
+        };
+        for grouping in [Grouping::PROJECT_WORKSPACE, host_workspace] {
+            sm.set_grouping(grouping);
+            let section = &sm.section_tree().sections[0];
+            let workspace = super::header_workspace(section)
+                .or_else(|| section.subsections.first())
+                .expect("the folder's workspace")
+                .clone();
+            assert_eq!(workspace.rows.session_ids.len(), 2);
+            assert!(folder_git_lines(&sm, &workspace) == Some(lines));
+        }
+    }
+
+    /// State for [`drawn_rows_follow_visual_order_for_every_pair`].
+    struct PairState {
+        sm: SessionManager,
+        focus_queue: FocusQueue,
+        collapse: CollapseState,
+    }
+
+    /// The agent sessions' rows the list drew, top to bottom, found by
+    /// their accessible labels (a session's title): a folded section's rows
+    /// draw nothing.
+    fn drawn_rows(harness: &Harness<'_, PairState>) -> Vec<SessionId> {
+        let sm = &harness.state().sm;
+        let mut drawn: Vec<(f64, SessionId)> = sm
             .iter()
-            .flat_map(|h| &h.project_groups)
-            .flat_map(|p| &p.cwd_groups)
-            .find(|g| g.session_ids.len() == 2)
-            .expect("a two-session folder")
-            .clone();
-        assert!(folder_git_lines(&sm, &group) == Some(lines));
+            .filter(|s| s.ai_mode == AiMode::Agentic)
+            .filter_map(|s| {
+                let node = harness.query_by_label(s.details.display_title())?;
+                Some((node.accesskit_node().raw_bounds()?.y0, s.id))
+            })
+            .collect();
+        drawn.sort_by(|a, b| a.0.total_cmp(&b.0));
+        drawn.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// A section with a header that folds: its collapse key and sessions.
+    struct Foldable {
+        key: String,
+        ids: Vec<SessionId>,
+    }
+
+    /// Every section of `sm`'s tree with a header that folds, top-level
+    /// and sub.
+    fn folding_sections(sm: &mut SessionManager) -> Vec<Foldable> {
+        let tree = sm.section_tree();
+        tree.sections
+            .iter()
+            .flat_map(|s| std::iter::once(s).chain(&s.subsections))
+            .filter(|s| s.header.folds())
+            .map(|s| Foldable {
+                key: s.collapse_key.clone(),
+                ids: s.all_session_ids().collect(),
+            })
+            .collect()
+    }
+
+    /// For each of a few grouping pairs the list draws its rows in
+    /// [`SessionManager::visual_order`], which Ctrl+J / K and Ctrl+1-9
+    /// walk, and folding any header drops exactly that section's rows from
+    /// both.
+    #[test]
+    fn drawn_rows_follow_visual_order_for_every_pair() {
+        let pairs = [
+            (GroupBy::Host, GroupBy::Project),
+            (GroupBy::Project, GroupBy::Workspace),
+            (GroupBy::Workspace, GroupBy::None),
+            (GroupBy::Epic, GroupBy::Board),
+            (GroupBy::Board, GroupBy::Epic),
+            (GroupBy::None, GroupBy::None),
+        ];
+        let mut harness = notedeck::test_harness::with_notedeck_style(
+            Harness::builder()
+                .with_size(egui::vec2(300.0, 900.0))
+                .build_ui_state(
+                    |ui, state: &mut PairState| {
+                        SessionListUi::new(
+                            &mut state.sm,
+                            &state.focus_queue,
+                            &state.collapse,
+                            false,
+                        )
+                        .ui(ui);
+                    },
+                    PairState {
+                        sm: board_sessions(),
+                        focus_queue: FocusQueue::new(),
+                        collapse: CollapseState::new(),
+                    },
+                ),
+        );
+        for (by, sub) in pairs {
+            let grouping = Grouping { by, sub };
+            harness.state_mut().collapse.set_grouping(grouping);
+            harness.run();
+            let state = harness.state_mut();
+            let all = state.sm.visual_order(&state.collapse);
+            assert_eq!(all.len(), 5, "{by} / {sub}: every session listed");
+            assert_eq!(drawn_rows(&harness), all, "{by} / {sub}");
+
+            let sections = folding_sections(&mut harness.state_mut().sm);
+            if by != GroupBy::None {
+                assert!(!sections.is_empty(), "{by} / {sub}: something folds");
+            }
+            for Foldable { key, ids } in sections {
+                harness.state_mut().collapse.toggle_section(&key);
+                harness.run();
+                let state = harness.state_mut();
+                let order = state.sm.visual_order(&state.collapse);
+                let expected: Vec<SessionId> =
+                    all.iter().copied().filter(|id| !ids.contains(id)).collect();
+                assert_eq!(order, expected, "{by} / {sub}: fold {key:?}");
+                assert_eq!(drawn_rows(&harness), order, "{by} / {sub}: fold {key:?}");
+                harness.state_mut().collapse.toggle_section(&key);
+            }
+        }
     }
 
     /// Render a single standalone (cwd) agentic row in isolation so the
@@ -3679,19 +3566,16 @@ mod tests {
             assert!(sm.get(sub).is_some(), "the subagent's session still exists");
         }
 
-        let groups = sm.host_groups()[0].project_groups[0].cwd_groups.clone();
-        assert_eq!(groups[0].display_cwd, "~/notedeck");
-        assert_eq!(
-            groups[0].session_ids,
-            [chain[0]],
-            "the first link stays home"
-        );
-        assert!(groups[0].chains.is_empty());
-        let group = &groups[1];
-        assert_eq!(group.display_cwd, "~/notedeck-scene");
-        let span = &group.chains[0];
+        let workspaces = &sm.section_tree().sections[0].subsections;
+        assert_eq!(workspaces[0].label, "~/notedeck");
+        let home = &workspaces[0].rows;
+        assert_eq!(home.session_ids, [chain[0]], "the first link stays home");
+        assert!(home.chains.is_empty());
+        let lane = &workspaces[1];
+        assert_eq!(lane.label, "~/notedeck-scene");
+        let span = &lane.rows.chains[0];
         assert_eq!((span.start, span.end), (0, 3));
-        assert!(group.rows.iter().all(|r| r.elsewhere.is_none()));
+        assert!(lane.rows.rows.iter().all(|r| r.elsewhere.is_none()));
     }
 
     /// The lineage list: a parent with a child session under it (its two

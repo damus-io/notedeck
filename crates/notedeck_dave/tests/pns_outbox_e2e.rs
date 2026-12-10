@@ -373,7 +373,8 @@ fn wait_for_latest_valid_session_title(
 }
 fn wait_for_visible_session_title(device: &mut DeviceHarness, title: &str, context: &str) {
     wait_for_device_condition(device, Duration::from_secs(20), context, |device| {
-        if device.query_by_label(title).is_some() {
+        // The list row and the chat header both name the session.
+        if device.query_all_by_label(title).next().is_some() {
             Ok(())
         } else {
             Err(format!("expected visible Dave session title {title:?}"))

@@ -1,7 +1,6 @@
 use crate::grouping::{GroupBy, Grouping};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 /// The session list's per-device view state: how it groups sessions, and
 /// which of its sections are collapsed.
@@ -74,88 +73,11 @@ impl CollapseState {
     pub fn set_grouping(&mut self, grouping: Grouping) {
         self.grouping = grouping;
     }
-
-    // The per-level accessors below serve the folder (host → project →
-    // workspace) and card (board → epic) trees the list still draws. Each
-    // reads and writes the generic set under the same key the legacy
-    // migration gives that level (see [`SavedCollapseState`]), so a fold
-    // made now is still folded once the list draws the generic section
-    // tree, which deletes these. Unlike [`is_section_collapsed`], they build
-    // their key on every call.
-
-    /// Collapse or expand the host `hostname` ("" for this machine): its
-    /// Host section.
-    pub fn toggle_host(&mut self, hostname: &str) {
-        self.toggle_section(&host_key(hostname));
-    }
-
-    pub fn is_host_collapsed(&self, hostname: &str) -> bool {
-        self.is_section_collapsed(&host_key(hostname))
-    }
-
-    /// Collapse or expand the project rooted at `root`: its Project
-    /// section. Not scoped by `hostname`, as the default Project /
-    /// Workspace grouping has no host level, so the same root on two hosts
-    /// folds together.
-    pub fn toggle_project(&mut self, _hostname: &str, root: &Path) {
-        self.toggle_section(&project_key(root));
-    }
-
-    pub fn is_project_collapsed(&self, _hostname: &str, root: &Path) -> bool {
-        self.is_section_collapsed(&project_key(root))
-    }
-
-    /// Collapse or expand the workspace `cwd` on `hostname`: its Workspace
-    /// section under the Host section, the scope the folder tree has in
-    /// hand (it doesn't pass the project root).
-    pub fn toggle_cwd(&mut self, hostname: &str, cwd: &Path) {
-        self.toggle_section(&host_cwd_key(hostname, cwd));
-    }
-
-    pub fn is_cwd_collapsed(&self, hostname: &str, cwd: &Path) -> bool {
-        self.is_section_collapsed(&host_cwd_key(hostname, cwd))
-    }
-
-    /// Collapse or expand the group keyed `group` (an
-    /// [`OutlineGroup::key`](notedeck::OutlineGroup::key), or empty for
-    /// "No card"): its Board section.
-    pub fn toggle_group(&mut self, group: &str) {
-        self.toggle_section(&section_key(GroupBy::Board, group));
-    }
-
-    pub fn is_group_collapsed(&self, group: &str) -> bool {
-        self.is_section_collapsed(&section_key(GroupBy::Board, group))
-    }
-
-    /// Collapse or expand the epic `epic` (a card ref) listed under the
-    /// group keyed `group`: its Epic section inside that Board section.
-    pub fn toggle_epic(&mut self, group: &str, epic: &str) {
-        self.toggle_section(&epic_key(group, epic));
-    }
-
-    pub fn is_epic_collapsed(&self, group: &str, epic: &str) -> bool {
-        self.is_section_collapsed(&epic_key(group, epic))
-    }
 }
 
 /// A Host section's key.
 fn host_key(hostname: &str) -> String {
     section_key(GroupBy::Host, hostname)
-}
-
-/// A Project section's key.
-fn project_key(root: &Path) -> String {
-    section_key(GroupBy::Project, &root.to_string_lossy())
-}
-
-/// A Workspace section's key inside a Host section: the folder tree's
-/// host-scoped workspace fold.
-fn host_cwd_key(hostname: &str, cwd: &Path) -> String {
-    sub_section_key(
-        &host_key(hostname),
-        GroupBy::Workspace,
-        &cwd.to_string_lossy(),
-    )
 }
 
 /// An Epic section's key inside a Board section.
@@ -241,7 +163,16 @@ impl From<SavedCollapseState> for CollapseState {
 mod tests {
     use super::{section_key, sub_section_key, CollapseState};
     use crate::grouping::{GroupBy, Grouping};
-    use std::path::Path;
+
+    /// The Board section keyed `group`.
+    fn board(group: &str) -> String {
+        section_key(GroupBy::Board, group)
+    }
+
+    /// The Workspace section `cwd` inside the Host section `host`.
+    fn host_cwd(host: &str, cwd: &str) -> String {
+        sub_section_key(&section_key(GroupBy::Host, host), GroupBy::Workspace, cwd)
+    }
 
     /// The keys of every field a saved state carries, to check what's
     /// written.
@@ -307,98 +238,6 @@ mod tests {
         assert!(!collapse.is_section_collapsed(&section_key(GroupBy::Project, "alpha")));
     }
 
-    #[test]
-    fn toggle_cwd_only_hides_that_cwd() {
-        let mut collapse = CollapseState::new();
-
-        assert!(!collapse.is_cwd_collapsed("remote-a", Path::new("/srv/app")));
-
-        collapse.toggle_cwd("remote-a", Path::new("/srv/app"));
-
-        assert!(collapse.is_cwd_collapsed("remote-a", Path::new("/srv/app")));
-        assert!(!collapse.is_cwd_collapsed("remote-a", Path::new("/srv/other")));
-        assert!(!collapse.is_cwd_collapsed("remote-b", Path::new("/srv/app")));
-
-        collapse.toggle_cwd("remote-a", Path::new("/srv/app"));
-
-        assert!(!collapse.is_cwd_collapsed("remote-a", Path::new("/srv/app")));
-    }
-
-    /// The folder tree's accessors land on the generic keys: a project is
-    /// its Project section on every host, a workspace its Workspace section
-    /// under its Host.
-    #[test]
-    fn folder_accessors_use_section_keys() {
-        let mut collapse = CollapseState::new();
-        collapse.toggle_host("remote-a");
-        collapse.toggle_project("remote-a", Path::new("/srv/repo"));
-        collapse.toggle_cwd("remote-a", Path::new("/srv/app"));
-
-        let host = section_key(GroupBy::Host, "remote-a");
-        assert!(collapse.is_section_collapsed(&host));
-        assert!(collapse.is_section_collapsed(&section_key(GroupBy::Project, "/srv/repo")));
-        assert!(collapse.is_section_collapsed(&sub_section_key(
-            &host,
-            GroupBy::Workspace,
-            "/srv/app"
-        )));
-        // The default grouping has no host level, so neither does a project.
-        assert!(collapse.is_project_collapsed("remote-b", Path::new("/srv/repo")));
-        // A cwd equal to the project root is a separate axis from the project.
-        assert!(!collapse.is_cwd_collapsed("remote-a", Path::new("/srv/repo")));
-    }
-
-    /// The card tree's accessors land on the generic keys: a group is its
-    /// Board section, an epic its Epic section under that.
-    #[test]
-    fn card_accessors_use_section_keys() {
-        let epic = "headway:dave/subway-unusual-any";
-        let mut collapse = CollapseState::new();
-        collapse.toggle_group("");
-        collapse.toggle_epic("dave", epic);
-
-        let none = section_key(GroupBy::Board, "");
-        assert!(collapse.is_section_collapsed(&none));
-        let dave = section_key(GroupBy::Board, "dave");
-        assert!(!collapse.is_section_collapsed(&dave));
-        assert!(collapse.is_section_collapsed(&sub_section_key(&dave, GroupBy::Epic, epic)));
-        assert!(collapse.is_epic_collapsed("dave", epic));
-        assert!(!collapse.is_epic_collapsed("ux", epic));
-    }
-
-    #[test]
-    fn host_collapse_does_not_clear_project_or_cwd_state() {
-        let mut collapse = CollapseState::new();
-        collapse.toggle_cwd("remote-a", Path::new("/srv/app"));
-        collapse.toggle_project("remote-a", Path::new("/srv/repo"));
-
-        collapse.toggle_host("remote-a");
-        assert!(collapse.is_host_collapsed("remote-a"));
-
-        collapse.toggle_host("remote-a");
-        assert!(!collapse.is_host_collapsed("remote-a"));
-        // Inner collapse state survives a host collapse/expand round-trip.
-        assert!(collapse.is_cwd_collapsed("remote-a", Path::new("/srv/app")));
-        assert!(collapse.is_project_collapsed("remote-a", Path::new("/srv/repo")));
-    }
-
-    #[test]
-    fn serde_roundtrip_preserves_hosts_projects_and_cwds() {
-        let mut collapse = CollapseState::new();
-        collapse.toggle_host("remote-a");
-        collapse.toggle_project("remote-b", Path::new("/srv/repo"));
-        collapse.toggle_cwd("remote-b", Path::new("/srv/api"));
-
-        let json = serde_json::to_string(&collapse).expect("collapse state should serialize");
-        let restored: CollapseState =
-            serde_json::from_str(&json).expect("collapse state should deserialize");
-
-        assert!(restored.is_host_collapsed("remote-a"));
-        assert!(restored.is_project_collapsed("remote-b", Path::new("/srv/repo")));
-        assert!(restored.is_cwd_collapsed("remote-b", Path::new("/srv/api")));
-        assert!(!restored.is_cwd_collapsed("remote-b", Path::new("/srv/other")));
-    }
-
     /// The grouping survives a save, and a state saved with neither the
     /// grouping nor any fold loads as the default.
     #[test]
@@ -406,13 +245,13 @@ mod tests {
         let mut collapse = CollapseState::new();
         assert_eq!(collapse.grouping(), Grouping::PROJECT_WORKSPACE);
         collapse.set_grouping(Grouping::BOARD_EPIC);
-        collapse.toggle_group("dave");
+        collapse.toggle_section(&board("dave"));
 
         let json = serde_json::to_string(&collapse).expect("serialize");
         let restored: CollapseState = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(restored.grouping(), Grouping::BOARD_EPIC);
-        assert!(restored.is_group_collapsed("dave"));
-        assert!(!restored.is_group_collapsed(""));
+        assert!(restored.is_section_collapsed(&board("dave")));
+        assert!(!restored.is_section_collapsed(&board("")));
 
         // The oldest state: hosts and cwds only.
         let legacy: CollapseState =
@@ -431,10 +270,10 @@ mod tests {
         let saved = r#"{"grouping":"Board","hosts":[],"cwds":[],"boards":["dave",""],"epics":{"dave":["headway:dave/subway-unusual-any"]}}"#;
         let restored: CollapseState = serde_json::from_str(saved).expect("board-era state loads");
         assert_eq!(restored.grouping(), Grouping::BOARD_EPIC);
-        assert!(restored.is_group_collapsed("dave"));
-        assert!(restored.is_group_collapsed(""));
-        assert!(!restored.is_group_collapsed("ux"));
-        let dave = section_key(GroupBy::Board, "dave");
+        assert!(restored.is_section_collapsed(&board("dave")));
+        assert!(restored.is_section_collapsed(&board("")));
+        assert!(!restored.is_section_collapsed(&board("ux")));
+        let dave = board("dave");
         assert!(restored.is_section_collapsed(&sub_section_key(
             &dave,
             GroupBy::Epic,
@@ -462,14 +301,7 @@ mod tests {
         assert_eq!(restored.grouping(), Grouping::PROJECT_WORKSPACE);
         assert!(restored.is_section_collapsed(&section_key(GroupBy::Host, "remote-a")));
         assert!(restored.is_section_collapsed(&section_key(GroupBy::Project, "/srv/repo")));
-        assert!(restored.is_project_collapsed("remote-a", Path::new("/srv/repo")));
-        assert!(restored.is_cwd_collapsed("remote-a", Path::new("/srv/app")));
-        let host_workspace = sub_section_key(
-            &section_key(GroupBy::Host, "remote-a"),
-            GroupBy::Workspace,
-            "/srv/app",
-        );
-        assert!(restored.is_section_collapsed(&host_workspace));
+        assert!(restored.is_section_collapsed(&host_cwd("remote-a", "/srv/app")));
         assert_eq!(restored.sections.len(), 3, "nothing else folds");
     }
 
@@ -480,9 +312,9 @@ mod tests {
         let saved = r#"{"hosts":["remote-a"],"cwds":["remote-a\u0000/srv/app"]}"#;
         let restored: CollapseState =
             serde_json::from_str(saved).expect("legacy collapse state should deserialize");
-        assert!(restored.is_host_collapsed("remote-a"));
-        assert!(restored.is_cwd_collapsed("remote-a", Path::new("/srv/app")));
-        assert!(!restored.is_project_collapsed("remote-a", Path::new("/srv/app")));
+        assert!(restored.is_section_collapsed(&section_key(GroupBy::Host, "remote-a")));
+        assert!(restored.is_section_collapsed(&host_cwd("remote-a", "/srv/app")));
+        assert!(!restored.is_section_collapsed(&section_key(GroupBy::Project, "/srv/app")));
     }
 
     /// A pair other than the default survives a save.
@@ -497,27 +329,5 @@ mod tests {
         let json = serde_json::to_string(&collapse).expect("serialize");
         let restored: CollapseState = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(restored.grouping(), pair);
-    }
-
-    /// An epic folds under one group only, survives a save, and unfolding
-    /// it leaves nothing behind.
-    #[test]
-    fn epics_fold_per_board_and_roundtrip() {
-        let epic = "headway:dave/subway-unusual-any";
-        let mut collapse = CollapseState::new();
-        collapse.toggle_epic("dave", epic);
-        assert!(collapse.is_epic_collapsed("dave", epic));
-        assert!(!collapse.is_epic_collapsed("ux", epic));
-
-        let json = serde_json::to_string(&collapse).expect("serialize");
-        let restored: CollapseState = serde_json::from_str(&json).expect("deserialize");
-        assert!(restored.is_epic_collapsed("dave", epic));
-
-        collapse.toggle_epic("dave", epic);
-        assert!(!collapse.is_epic_collapsed("dave", epic));
-        assert!(
-            collapse == CollapseState::new(),
-            "unfolding leaves no entry"
-        );
     }
 }

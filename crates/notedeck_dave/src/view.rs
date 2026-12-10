@@ -386,20 +386,8 @@ impl Dave {
                             .push(PendingWorktreeRemoval::spawn(session_id, cwd));
                     }
                 }
-                SessionListAction::ToggleHostCollapse(hostname) => {
-                    self.toggle_host_collapse(&hostname);
-                }
-                SessionListAction::ToggleProjectCollapse(hostname, root) => {
-                    self.toggle_project_collapse(&hostname, &root);
-                }
-                SessionListAction::ToggleCwdCollapse(hostname, cwd) => {
-                    self.toggle_cwd_collapse(&hostname, &cwd);
-                }
-                SessionListAction::ToggleGroupCollapse(group) => {
-                    self.toggle_group_collapse(&group);
-                }
-                SessionListAction::ToggleEpicCollapse { group, epic } => {
-                    self.toggle_epic_collapse(&group, &epic);
+                SessionListAction::ToggleSectionCollapse(key) => {
+                    self.toggle_section_collapse(&key);
                 }
                 SessionListAction::SetGrouping(grouping) => {
                     self.set_session_grouping(grouping);
@@ -498,20 +486,8 @@ impl Dave {
                             .push(PendingWorktreeRemoval::spawn(session_id, cwd));
                     }
                 }
-                SessionListAction::ToggleHostCollapse(hostname) => {
-                    self.toggle_host_collapse(&hostname);
-                }
-                SessionListAction::ToggleProjectCollapse(hostname, root) => {
-                    self.toggle_project_collapse(&hostname, &root);
-                }
-                SessionListAction::ToggleCwdCollapse(hostname, cwd) => {
-                    self.toggle_cwd_collapse(&hostname, &cwd);
-                }
-                SessionListAction::ToggleGroupCollapse(group) => {
-                    self.toggle_group_collapse(&group);
-                }
-                SessionListAction::ToggleEpicCollapse { group, epic } => {
-                    self.toggle_epic_collapse(&group, &epic);
+                SessionListAction::ToggleSectionCollapse(key) => {
+                    self.toggle_section_collapse(&key);
                 }
                 SessionListAction::SetGrouping(grouping) => {
                     self.set_session_grouping(grouping);

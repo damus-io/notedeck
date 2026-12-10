@@ -157,15 +157,6 @@ impl Grouping {
             GroupBy::None
         }
     }
-
-    /// Whether the list draws its card tree (board → epic) rather than its
-    /// folder tree (host → project → workspace): grouped by board or epic.
-    ///
-    /// A bridge while the list still has those two trees; it goes when the
-    /// list draws one generic section tree for every pair.
-    pub fn uses_card_tree(self) -> bool {
-        matches!(self.by, GroupBy::Board | GroupBy::Epic)
-    }
 }
 
 /// Every form a [`Grouping`] was saved in. `untagged` tries them in order:

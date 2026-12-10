@@ -681,51 +681,11 @@ You are an AI agent for the nostr protocol called Dave, created by Damus. nostr 
         self.settings = settings;
     }
 
-    /// Toggle a host collapse state, persist it, and re-arm auto-steal if needed.
-    fn toggle_host_collapse(&mut self, hostname: &str) {
-        self.collapse_state.toggle_host(hostname);
-        self.collapse_serializer
-            .try_save(self.collapse_state.clone());
-        if self.auto_steal.is_enabled() && !self.focus_queue.is_empty() {
-            self.auto_steal = focus_queue::AutoStealState::Pending;
-        }
-    }
-
-    /// Toggle a project collapse state, persist it, and re-arm auto-steal if needed.
-    fn toggle_project_collapse(&mut self, hostname: &str, root: &std::path::Path) {
-        self.collapse_state.toggle_project(hostname, root);
-        self.collapse_serializer
-            .try_save(self.collapse_state.clone());
-        if self.auto_steal.is_enabled() && !self.focus_queue.is_empty() {
-            self.auto_steal = focus_queue::AutoStealState::Pending;
-        }
-    }
-
-    /// Toggle a cwd collapse state, persist it, and re-arm auto-steal if needed.
-    fn toggle_cwd_collapse(&mut self, hostname: &str, cwd: &std::path::Path) {
-        self.collapse_state.toggle_cwd(hostname, cwd);
-        self.collapse_serializer
-            .try_save(self.collapse_state.clone());
-        if self.auto_steal.is_enabled() && !self.focus_queue.is_empty() {
-            self.auto_steal = focus_queue::AutoStealState::Pending;
-        }
-    }
-
-    /// Toggle a card group's collapse state in group grouping, persist it,
-    /// and re-arm auto-steal if needed.
-    fn toggle_group_collapse(&mut self, group: &str) {
-        self.collapse_state.toggle_group(group);
-        self.collapse_serializer
-            .try_save(self.collapse_state.clone());
-        if self.auto_steal.is_enabled() && !self.focus_queue.is_empty() {
-            self.auto_steal = focus_queue::AutoStealState::Pending;
-        }
-    }
-
-    /// Toggle an epic's collapse state under the card group keyed `group` in
-    /// group grouping, persist it, and re-arm auto-steal if needed.
-    fn toggle_epic_collapse(&mut self, group: &str, epic: &str) {
-        self.collapse_state.toggle_epic(group, epic);
+    /// Fold or unfold the session-list section keyed `key` (a section's
+    /// precomputed [`collapse_key`](session::Section::collapse_key)),
+    /// persist it, and re-arm auto-steal if needed.
+    fn toggle_section_collapse(&mut self, key: &str) {
+        self.collapse_state.toggle_section(key);
         self.collapse_serializer
             .try_save(self.collapse_state.clone());
         if self.auto_steal.is_enabled() && !self.focus_queue.is_empty() {
@@ -2306,6 +2266,17 @@ mod tests {
         );
     }
 
+    /// The Host section `host`'s collapse key.
+    fn host_section(host: &str) -> String {
+        collapse_state::section_key(grouping::GroupBy::Host, host)
+    }
+
+    /// The collapse key of the Workspace section `cwd` inside the Host
+    /// section `host`.
+    fn workspace_section(host: &str, cwd: &str) -> String {
+        collapse_state::sub_section_key(&host_section(host), grouping::GroupBy::Workspace, cwd)
+    }
+
     #[test]
     fn collapse_state_persists_across_restart() {
         let base_dir = TempDir::new().unwrap();
@@ -2319,23 +2290,25 @@ mod tests {
         )
         .with_delay(Duration::ZERO);
 
-        dave.toggle_host_collapse("remote-a");
-        dave.toggle_cwd_collapse("remote-b", std::path::Path::new("/srv/api"));
+        dave.toggle_section_collapse(&host_section("remote-a"));
+        dave.toggle_section_collapse(&workspace_section("remote-b", "/srv/api"));
 
         let persisted = dave
             .collapse_serializer
             .get_item()
             .expect("collapse state should be persisted");
-        assert!(persisted.is_host_collapsed("remote-a"));
-        assert!(persisted.is_cwd_collapsed("remote-b", std::path::Path::new("/srv/api")));
+        assert!(persisted.is_section_collapsed(&host_section("remote-a")));
+        assert!(persisted.is_section_collapsed(&workspace_section("remote-b", "/srv/api")));
 
         drop(dave);
 
         let restored = test_dave(&data_path);
-        assert!(restored.collapse_state.is_host_collapsed("remote-a"));
         assert!(restored
             .collapse_state
-            .is_cwd_collapsed("remote-b", std::path::Path::new("/srv/api")));
+            .is_section_collapsed(&host_section("remote-a")));
+        assert!(restored
+            .collapse_state
+            .is_section_collapsed(&workspace_section("remote-b", "/srv/api")));
     }
 
     #[test]
@@ -2350,7 +2323,9 @@ mod tests {
         let mut restored = test_dave(&data_path);
 
         assert!(
-            !restored.collapse_state.is_host_collapsed("remote-a"),
+            !restored
+                .collapse_state
+                .is_section_collapsed(&host_section("remote-a")),
             "invalid saved state should fall back to a clean default"
         );
 
@@ -2364,12 +2339,14 @@ mod tests {
             "collapse_state.json".to_owned(),
         )
         .with_delay(Duration::ZERO);
-        restored.toggle_host_collapse("remote-a");
+        restored.toggle_section_collapse(&host_section("remote-a"));
         drop(restored);
 
         let reloaded = test_dave(&data_path);
         assert!(
-            reloaded.collapse_state.is_host_collapsed("remote-a"),
+            reloaded
+                .collapse_state
+                .is_section_collapsed(&host_section("remote-a")),
             "a corrupt file must not wedge saves made after it"
         );
     }
@@ -2390,22 +2367,22 @@ mod tests {
         dave.focus_queue
             .enqueue(42, focus_queue::FocusPriority::NeedsInput);
 
-        dave.toggle_host_collapse("remote-a");
+        dave.toggle_section_collapse(&host_section("remote-a"));
 
         assert_eq!(dave.auto_steal, focus_queue::AutoStealState::Pending);
         let persisted = dave
             .collapse_serializer
             .get_item()
             .expect("collapse state should be saved");
-        assert!(persisted.is_host_collapsed("remote-a"));
+        assert!(persisted.is_section_collapsed(&host_section("remote-a")));
 
-        dave.toggle_cwd_collapse("remote-a", std::path::Path::new("/srv/api"));
+        dave.toggle_section_collapse(&workspace_section("remote-a", "/srv/api"));
 
         let persisted = dave
             .collapse_serializer
             .get_item()
             .expect("collapse state should stay saved");
-        assert!(persisted.is_host_collapsed("remote-a"));
-        assert!(persisted.is_cwd_collapsed("remote-a", std::path::Path::new("/srv/api")));
+        assert!(persisted.is_section_collapsed(&host_section("remote-a")));
+        assert!(persisted.is_section_collapsed(&workspace_section("remote-a", "/srv/api")));
     }
 }

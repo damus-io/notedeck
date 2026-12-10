@@ -68,7 +68,8 @@ pub struct ProjectNode {
 
 impl ProjectNode {
     /// One worktree, at the project root: drawn as the project's area alone,
-    /// like the session list's flat [`ProjectGroup`](crate::session::ProjectGroup).
+    /// like the session list's project whose only workspace is its root
+    /// (its workspace section is [`Header::Hidden`](crate::session::Header::Hidden)).
     pub fn is_flat(&self) -> bool {
         self.worktrees.len() == 1 && self.worktrees[0].cwd == self.root
     }

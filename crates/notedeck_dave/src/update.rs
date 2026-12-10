@@ -1609,8 +1609,9 @@ fn push_notice(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::collapse_state::CollapseState;
+    use crate::collapse_state::{section_key, CollapseState};
     use crate::focus_queue::{FocusPriority, FocusQueue};
+    use crate::grouping::GroupBy;
     use crate::session::{SessionId, SessionSource};
     use crate::test_support::{RecordingBackend, Reply};
     use notedeck::test_harness::PressKey;
@@ -2052,7 +2053,8 @@ mod tests {
         );
 
         let mut collapse = CollapseState::new();
-        collapse.toggle_cwd("remote-a", std::path::Path::new("/srv/hidden"));
+        // Its project, which has the one workspace, folds it.
+        collapse.toggle_section(&section_key(GroupBy::Project, "/srv/hidden"));
 
         sm.switch_to(hidden_id);
 
@@ -2100,7 +2102,7 @@ mod tests {
         sm.switch_to(home_id);
 
         let mut collapse = CollapseState::new();
-        collapse.toggle_host("remote-a");
+        collapse.toggle_section(&section_key(GroupBy::Project, "/srv/hidden"));
 
         focus_queue.enqueue(hidden_needs_input, FocusPriority::NeedsInput);
         focus_queue.enqueue(visible_done, FocusPriority::Done);

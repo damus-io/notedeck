@@ -495,12 +495,8 @@ mod tests {
 
         assert!(sm.subagent_session(parent, "toolu_fg").is_some());
         assert!(sm.subagent_session(parent, "toolu_bg").is_some());
-        let ids = &sm.host_groups()[0].project_groups[0].cwd_groups[0].session_ids;
-        assert_eq!(
-            ids,
-            &vec![parent],
-            "the session list draws no subagent rows"
-        );
+        let ids: Vec<SessionId> = sm.section_tree().all_session_ids().collect();
+        assert_eq!(ids, [parent], "the session list draws no subagent rows");
     }
 
     /// The subagent's text and tool rows show in its session, in the order
