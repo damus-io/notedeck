@@ -490,7 +490,8 @@ You are an AI agent for the nostr protocol called Dave, created by Damus. nostr 
             DataPathType::Setting,
             "collapse_state.json".to_owned(),
         );
-        let collapse_state = collapse_serializer.get_item().unwrap_or_default();
+        let collapse_state: collapse_state::CollapseState =
+            collapse_serializer.get_item().unwrap_or_default();
 
         let scene_layout_serializer =
             TimedSerializer::new(path, DataPathType::Setting, "scene_layout.json".to_owned());
@@ -567,7 +568,7 @@ You are an AI agent for the nostr protocol called Dave, created by Damus. nostr 
 
         // In Chat mode, create a default session immediately and skip directory picker
         // In Agentic mode, show directory picker on startup
-        let (session_manager, active_overlay) = match ai_mode {
+        let (mut session_manager, active_overlay) = match ai_mode {
             AiMode::Chat => {
                 let mut manager = SessionManager::new();
                 // Create a default session with current directory
@@ -584,6 +585,7 @@ You are an AI agent for the nostr protocol called Dave, created by Damus. nostr 
             }
             AiMode::Agentic => (SessionManager::new(), DaveOverlay::DirectoryPicker),
         };
+        session_manager.set_grouping(collapse_state.grouping());
 
         Dave {
             ai_mode,
@@ -735,6 +737,7 @@ You are an AI agent for the nostr protocol called Dave, created by Damus. nostr 
     /// can be cycled to change, so auto-steal re-arms like a collapse.
     fn set_session_grouping(&mut self, grouping: grouping::Grouping) {
         self.collapse_state.set_grouping(grouping);
+        self.session_manager.set_grouping(grouping);
         self.collapse_serializer
             .try_save(self.collapse_state.clone());
         if self.auto_steal.is_enabled() && !self.focus_queue.is_empty() {

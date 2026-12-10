@@ -280,6 +280,10 @@ impl Dave {
 
     fn install_pns_local_runtime(&mut self, runtime: PnsLocalRuntime) {
         self.session_manager = runtime.session_manager;
+        // The grouping is per device, not per account: the swapped-in
+        // manager groups as the list shows.
+        self.session_manager
+            .set_grouping(self.collapse_state.grouping());
         self.show_session_list = runtime.show_session_list;
         self.scene = runtime.scene;
         self.show_scene = runtime.show_scene;

@@ -28,10 +28,12 @@ pub type SessionId = u32;
 mod attachments;
 mod lineage;
 mod screenshot;
+mod section_tree;
 mod subagent;
 pub use attachments::{compose_message, stage_path, ATTACHED_FILES_HEADER};
 pub use lineage::{Edge, EdgeKind, Nesting, Place};
 pub use screenshot::{land_saves, screenshot_dir, ScreenshotSave};
+pub use section_tree::{Header, Rows, Section, SectionTree};
 pub use subagent::{composer_block, parent_instruction, SubagentMessage, SubagentOf};
 
 /// A user message bound for a session's backend: a remote client's message,
@@ -1701,6 +1703,11 @@ pub struct SessionManager {
     /// [`Grouping::uses_card_tree`](crate::grouping::Grouping::uses_card_tree)).
     /// Rebuilt with `host_groups`.
     outline_groups: Vec<OutlineGroupRows>,
+    /// How the list groups sessions, for [`section_tree`](Self::section_tree).
+    grouping: crate::grouping::Grouping,
+    /// Cached agent grouping by [`grouping`](Self::grouping): one generic
+    /// two-level tree for any pair. Rebuilt with `host_groups`.
+    section_tree: SectionTree,
     /// Whether host grouping cache must be rebuilt before reads.
     host_groups_dirty: bool,
     /// Cached chat session IDs in recency order.
@@ -2259,6 +2266,8 @@ impl SessionManager {
             pending_editor: None,
             host_groups: Vec::new(),
             outline_groups: Vec::new(),
+            grouping: Default::default(),
+            section_tree: SectionTree::default(),
             host_groups_dirty: false,
             chat_ids: Vec::new(),
             chat_ids_dirty: false,
@@ -2533,6 +2542,32 @@ impl SessionManager {
         &self.outline_groups
     }
 
+    /// How the list groups sessions: what [`section_tree`](Self::section_tree)
+    /// is built for.
+    pub fn grouping(&self) -> crate::grouping::Grouping {
+        self.grouping
+    }
+
+    /// Group the list's sessions by `grouping`, regrouping on the next read
+    /// when it changed. Kept in step with
+    /// [`CollapseState::grouping`](crate::collapse_state::CollapseState::grouping),
+    /// which saves it.
+    pub fn set_grouping(&mut self, grouping: crate::grouping::Grouping) {
+        if self.grouping == grouping {
+            return;
+        }
+        self.grouping = grouping;
+        self.mark_grouping_cache_dirty();
+    }
+
+    /// The agent sessions in their sections for the current
+    /// [`grouping`](Self::grouping) (see [`SectionTree`]), rebuilt only when
+    /// the sessions, their cards or the grouping changed.
+    pub fn section_tree(&mut self) -> &SectionTree {
+        self.ensure_grouping_cache();
+        &self.section_tree
+    }
+
     /// Collect unique remote hostnames from all sessions.
     pub fn remote_hostnames(&self) -> Vec<String> {
         let mut hosts: Vec<String> = self
@@ -2671,6 +2706,21 @@ impl SessionManager {
             walked.entries.into_iter().map(|e| (e.anchor, e)).collect();
         self.outline_groups =
             outline_groups(&self.order, &self.sessions, &entries, &self.card_titles);
+        let anchors: Vec<SessionId> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|id| entries.contains_key(id))
+            .collect();
+        self.section_tree = SectionTree::build(
+            self.grouping,
+            &anchors,
+            &section_tree::Sources {
+                sessions: &self.sessions,
+                entries: &entries,
+                titles: &self.card_titles,
+            },
+        );
 
         for &id in &self.order {
             let Some(session) = self.sessions.get(&id) else {
@@ -5878,6 +5928,337 @@ mod tests {
         assert!(
             projects[0].is_flat(),
             "one workspace at the repo root renders flush"
+        );
+    }
+
+    // ---- the generic section tree ----
+
+    /// `mgr`'s section tree for `grouping`.
+    fn tree_for(mgr: &mut SessionManager, grouping: crate::grouping::Grouping) -> &SectionTree {
+        mgr.set_grouping(grouping);
+        mgr.section_tree()
+    }
+
+    /// Every session of the host → project → cwd tree, in its draw order.
+    fn host_tree_order(mgr: &mut SessionManager) -> Vec<SessionId> {
+        mgr.host_groups()
+            .iter()
+            .flat_map(|h| &h.project_groups)
+            .flat_map(|p| &p.cwd_groups)
+            .flat_map(|c| c.session_ids.iter().copied())
+            .collect()
+    }
+
+    /// Board / Epic lists the board grouping's sections and rows in the
+    /// order the card tree does, headers and folds included.
+    #[test]
+    fn section_tree_board_epic_matches_the_card_tree() {
+        use crate::collapse_state::{section_key, sub_section_key};
+        use crate::grouping::{GroupBy, Grouping};
+        let mut f = board_fixture();
+        let card_tree: Vec<Vec<SessionId>> = f
+            .mgr
+            .outline_groups()
+            .iter()
+            .map(|g| g.all_session_ids().collect())
+            .collect();
+        let tree = tree_for(&mut f.mgr, Grouping::BOARD_EPIC);
+        let values: Vec<&str> = tree.sections.iter().map(|s| s.value.as_str()).collect();
+        assert_eq!(values, ["alpha", "beta", ""]);
+        let labels: Vec<&str> = tree.sections.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, ["Alpha", "Beta", "No card"]);
+        let sections: Vec<Vec<SessionId>> = tree
+            .sections
+            .iter()
+            .map(|s| s.all_session_ids().collect())
+            .collect();
+        assert_eq!(sections, card_tree);
+        assert!(tree.sections.iter().all(|s| s.header == Header::Shown));
+        assert_eq!(
+            tree.sections[0].collapse_key,
+            section_key(GroupBy::Board, "alpha")
+        );
+
+        // No card is a subissue here: each board's rows sit in its headerless
+        // "No epic" sub-section, the remote one naming its host.
+        let alpha = &tree.sections[0];
+        let [loose] = alpha.subsections.as_slice() else {
+            panic!("one sub-section");
+        };
+        assert_eq!(loose.header, Header::Hidden);
+        assert_eq!(loose.label, "No epic");
+        assert_eq!(
+            loose.collapse_key,
+            sub_section_key(&alpha.collapse_key, GroupBy::Epic, "")
+        );
+        assert_eq!(loose.rows.rows[0].elsewhere.as_deref(), Some("remote-a"));
+        assert_eq!(loose.rows.rows[1].elsewhere, None);
+    }
+
+    /// Inside a board, an epic's section is headed by its title and
+    /// progress, holds the session on the epic card first, and folds under
+    /// the key an epic fold was saved by; the loose card follows.
+    #[test]
+    fn section_tree_epics_match_the_card_tree() {
+        use crate::grouping::Grouping;
+        let mut f = epic_fixture();
+        let [sub_a, sub_b] = f.subs;
+        let tree = tree_for(&mut f.mgr, Grouping::BOARD_EPIC);
+        let [alpha] = tree.sections.as_slice() else {
+            panic!("one board");
+        };
+        let [epic, loose] = alpha.subsections.as_slice() else {
+            panic!("the epic, then the rest");
+        };
+        assert_eq!(epic.value, ALPHA_EPIC);
+        assert_eq!(epic.label, "Alpha epic");
+        assert_eq!(epic.trailing.as_deref(), Some("1/3"));
+        assert_eq!(epic.header, Header::Shown);
+        assert_eq!(epic.rows.session_ids, [f.setup, sub_a, sub_b]);
+        assert_eq!(loose.rows.session_ids, [f.loose]);
+
+        let mut collapse = CollapseState::new();
+        collapse.toggle_epic("alpha", ALPHA_EPIC);
+        assert!(collapse.is_section_collapsed(&epic.collapse_key));
+    }
+
+    /// Epic as the top level gathers the epic's sessions from every board,
+    /// the epic card's own session first, and "No epic" last.
+    #[test]
+    fn section_tree_by_epic_lists_no_epic_last() {
+        use crate::grouping::{GroupBy, Grouping};
+        let mut f = epic_fixture();
+        let [sub_a, sub_b] = f.subs;
+        let grouping = Grouping {
+            by: GroupBy::Epic,
+            sub: GroupBy::None,
+        };
+        let tree = tree_for(&mut f.mgr, grouping);
+        let labels: Vec<&str> = tree.sections.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, ["Alpha epic", "No epic"]);
+        assert_eq!(tree.sections[0].rows.session_ids, [f.setup, sub_a, sub_b]);
+        assert_eq!(tree.sections[1].rows.session_ids, [f.loose]);
+    }
+
+    /// Host / Project lists sessions in the folder tree's order, and a row
+    /// names no host its section already says.
+    #[test]
+    fn section_tree_host_project_matches_the_host_tree() {
+        use crate::grouping::{GroupBy, Grouping};
+        let mut mgr = SessionManager::new();
+        for (host, cwd, title) in [
+            ("", "/work/alpha", "Zulu task"),
+            ("", "/work/alpha", "Alpha task"),
+            ("", "/work/beta", "Beta task"),
+            ("beta-host", "/srv/backend", "Beta host task"),
+            ("zulu-host", "/srv/api", "Zulu host task"),
+        ] {
+            create_grouped_session(&mut mgr, host, cwd, title, AiMode::Agentic);
+        }
+        create_grouped_session(&mut mgr, "", "/chat", "Chat", AiMode::Chat);
+        let folder = host_tree_order(&mut mgr);
+        let grouping = Grouping {
+            by: GroupBy::Host,
+            sub: GroupBy::Project,
+        };
+        let tree = tree_for(&mut mgr, grouping);
+        let order: Vec<SessionId> = tree.all_session_ids().collect();
+        assert_eq!(order, folder);
+        let labels: Vec<&str> = tree.sections.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, ["Local", "beta-host", "zulu-host"]);
+        let projects: Vec<&str> = tree.sections[0]
+            .subsections
+            .iter()
+            .map(|s| s.label.as_str())
+            .collect();
+        assert_eq!(projects, ["alpha", "beta"]);
+        let named = tree
+            .sections
+            .iter()
+            .flat_map(|s| &s.subsections)
+            .flat_map(|s| &s.rows.rows)
+            .filter(|r| r.elsewhere.is_some())
+            .count();
+        assert_eq!(named, 0, "the host level names every row's host");
+    }
+
+    /// Project / Workspace on one host lists sessions in the folder tree's
+    /// order: worktrees of one repo under one project, a multi-session
+    /// workspace with a header, a lone session's inline.
+    #[test]
+    fn section_tree_project_workspace_matches_the_host_tree() {
+        use crate::grouping::Grouping;
+        let mut mgr = SessionManager::new();
+        let main = create_grouped_session(&mut mgr, "", "/dev/repo", "Main", AiMode::Agentic);
+        let feat_a =
+            create_grouped_session(&mut mgr, "", "/dev/repo-feat", "Feat A", AiMode::Agentic);
+        let feat_b =
+            create_grouped_session(&mut mgr, "", "/dev/repo-feat", "Feat B", AiMode::Agentic);
+        for id in [main, feat_a, feat_b] {
+            set_project(&mut mgr, id, "/dev/repo", "repo");
+        }
+        let other = create_grouped_session(&mut mgr, "", "/dev/other", "Other", AiMode::Agentic);
+        let folder = host_tree_order(&mut mgr);
+
+        let tree = tree_for(&mut mgr, Grouping::PROJECT_WORKSPACE);
+        let order: Vec<SessionId> = tree.all_session_ids().collect();
+        assert_eq!(order, folder);
+        let [other_project, repo] = tree.sections.as_slice() else {
+            panic!("two projects");
+        };
+        assert_eq!(other_project.label, "other");
+        assert_eq!(repo.label, "repo");
+        assert_eq!(repo.header, Header::Shown);
+        let headers: Vec<Header> = repo.subsections.iter().map(|s| s.header).collect();
+        assert_eq!(headers, [Header::Inline, Header::Shown]);
+        assert_eq!(repo.subsections[0].label, "/dev/repo");
+        assert_eq!(repo.subsections[1].rows.session_ids, [feat_a, feat_b]);
+
+        // A project whose only workspace is its root draws no workspace
+        // header, whatever its session count.
+        assert_eq!(other_project.subsections.len(), 1);
+        assert_eq!(other_project.subsections[0].header, Header::Hidden);
+        assert_eq!(other_project.subsections[0].rows.session_ids, [other]);
+    }
+
+    /// With no host level, a remote session's row names its host, and a
+    /// local one's names nothing.
+    #[test]
+    fn section_tree_names_a_remote_host_under_project_workspace() {
+        use crate::grouping::Grouping;
+        let mut mgr = SessionManager::new();
+        let local = create_grouped_session(&mut mgr, "monad", "/dev/a", "Local", AiMode::Agentic);
+        let remote = create_grouped_session(&mut mgr, "hydra", "/dev/a", "Remote", AiMode::Agentic);
+        mgr.get_mut(remote).unwrap().source = SessionSource::Remote;
+        let tree = tree_for(&mut mgr, Grouping::PROJECT_WORKSPACE);
+        let rows = &tree.sections[0].subsections[0].rows;
+        assert_eq!(rows.session_ids, [local, remote]);
+        assert_eq!(rows.rows[0].elsewhere, None);
+        assert_eq!(rows.rows[1].elsewhere.as_deref(), Some("hydra"));
+    }
+
+    /// A child spawned in another worktree nests under its parent and
+    /// names its cwd, which its workspace section doesn't say.
+    #[test]
+    fn section_tree_names_a_child_in_another_workspace() {
+        use crate::grouping::Grouping;
+        use agentium_core::session_events::SessionRelation;
+        use agentium_core::wordid::session_ref;
+        let mut mgr = SessionManager::new();
+        let parent = create_grouped_session(&mut mgr, "", "/dev/repo", "Parent", AiMode::Agentic);
+        let child = create_grouped_session(&mut mgr, "", "/dev/repo-wt", "Child", AiMode::Agentic);
+        let parent_ref = session_ref(
+            mgr.get(parent)
+                .unwrap()
+                .agentic
+                .as_ref()
+                .unwrap()
+                .event_session_id(),
+        );
+        let s = mgr.get_mut(child).unwrap();
+        s.details.parent_session = Some(parent_ref);
+        s.details.relation = SessionRelation::Child;
+        for id in [parent, child] {
+            set_project(&mut mgr, id, "/dev/repo", "repo");
+        }
+        let tree = tree_for(&mut mgr, Grouping::PROJECT_WORKSPACE);
+        let rows = &tree.sections[0].subsections[0].rows;
+        assert_eq!(rows.session_ids, [parent, child]);
+        assert_eq!(rows.rows[1].place.depth, 1);
+        assert_eq!(rows.rows[1].elsewhere.as_deref(), Some("/dev/repo-wt"));
+    }
+
+    /// No grouping is one headerless section listing every agent session
+    /// once, and no chat.
+    #[test]
+    fn section_tree_ungrouped_is_one_flat_section() {
+        use crate::grouping::{GroupBy, Grouping};
+        let mut f = board_fixture();
+        let grouping = Grouping {
+            by: GroupBy::None,
+            sub: GroupBy::None,
+        };
+        let tree = tree_for(&mut f.mgr, grouping);
+        let [flat] = tree.sections.as_slice() else {
+            panic!("one section");
+        };
+        assert_eq!(flat.header, Header::Hidden);
+        assert!(flat.subsections.is_empty());
+        let mut ids = flat.rows.session_ids.clone();
+        ids.sort_unstable();
+        let mut agents = vec![f.alpha[0], f.alpha[1], f.beta, f.no_card];
+        agents.sort_unstable();
+        assert_eq!(ids, agents);
+        assert!(!ids.contains(&f.chat));
+    }
+
+    /// Every grouping pair lists every agent session exactly once, children
+    /// and chains included, with no empty section.
+    #[test]
+    fn every_grouping_pair_lists_each_session_once() {
+        use crate::grouping::{GroupBy, Grouping};
+        use agentium_core::session_events::SessionRelation;
+        use agentium_core::wordid::session_ref;
+        let mut f = epic_fixture();
+        let remote =
+            create_grouped_session(&mut f.mgr, "hydra", "/srv/x", "Remote", AiMode::Agentic);
+        f.mgr.get_mut(remote).unwrap().source = SessionSource::Remote;
+        let child = create_grouped_session(&mut f.mgr, "", "/work/b", "Child", AiMode::Agentic);
+        let parent_ref = session_ref(
+            f.mgr
+                .get(f.loose)
+                .unwrap()
+                .agentic
+                .as_ref()
+                .unwrap()
+                .event_session_id(),
+        );
+        let s = f.mgr.get_mut(child).unwrap();
+        s.details.parent_session = Some(parent_ref);
+        s.details.relation = SessionRelation::Child;
+        create_grouped_session(&mut f.mgr, "", "/chat", "Chat", AiMode::Chat);
+        let mut agents: Vec<SessionId> = f
+            .mgr
+            .iter()
+            .filter(|s| s.ai_mode == AiMode::Agentic)
+            .map(|s| s.id)
+            .collect();
+        agents.sort_unstable();
+
+        for by in GroupBy::ALL {
+            for sub in GroupBy::ALL {
+                let tree = tree_for(&mut f.mgr, Grouping { by, sub });
+                let mut listed: Vec<SessionId> = tree.all_session_ids().collect();
+                listed.sort_unstable();
+                assert_eq!(listed, agents, "{by} / {sub}");
+                for section in &tree.sections {
+                    assert!(section.all_session_ids().next().is_some(), "{by} / {sub}");
+                    for subsection in &section.subsections {
+                        assert!(!subsection.rows.session_ids.is_empty(), "{by} / {sub}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Setting the grouping regroups on the next read; setting the same one
+    /// keeps the cache.
+    #[test]
+    fn set_grouping_regroups_only_on_a_change() {
+        use crate::grouping::{GroupBy, Grouping};
+        let mut f = board_fixture();
+        assert_eq!(
+            tree_for(&mut f.mgr, Grouping::BOARD_EPIC).sections[0].by,
+            GroupBy::Board
+        );
+        f.mgr.set_grouping(Grouping::BOARD_EPIC);
+        assert!(
+            !f.mgr.host_groups_dirty,
+            "an unchanged grouping keeps the cache"
+        );
+        assert_eq!(
+            tree_for(&mut f.mgr, Grouping::PROJECT_WORKSPACE).sections[0].by,
+            GroupBy::Project
         );
     }
 
