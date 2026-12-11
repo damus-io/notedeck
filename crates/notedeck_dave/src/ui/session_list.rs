@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use egui::{Align, Color32, Layout, Pos2, Sense};
 use nostrdb::Transaction;
+use notedeck::tokens::SPACING_SM;
 use notedeck::NoteContext;
 
 use crate::agent_status::{paint_status_bar, stale_color, AgentStatus, STATUS_BAR_WIDTH};
@@ -33,7 +34,7 @@ pub enum SessionListAction {
     /// Fold or unfold the section keyed by this, its precomputed
     /// [`collapse_key`](crate::session::Section::collapse_key).
     ToggleSectionCollapse(String),
-    /// Group the list another way (the header's grouping toggle).
+    /// Group the list another way (the header's Display menu).
     SetGrouping(Grouping),
     NewSessionInCwd(String, PathBuf),
 }
@@ -168,7 +169,7 @@ impl<'a, 'n> SessionListUi<'a, 'n> {
 
     /// The "Sessions" title and, at its right, the [`new_session_button`]
     /// that starts a session the way Ctrl+T does, and the
-    /// [`grouping_toggle`] beside it.
+    /// [`display_menu_ui`] beside it.
     fn header_ui(&self, ui: &mut egui::Ui) -> Option<SessionListAction> {
         let mut action = None;
 
@@ -180,7 +181,7 @@ impl<'a, 'n> SessionListUi<'a, 'n> {
                 if new_session_button(ui, self.ctrl_held).clicked() {
                     action = Some(SessionListAction::NewSession);
                 }
-                if let Some(grouping) = grouping_toggle(ui, self.collapse_state.grouping()) {
+                if let Some(grouping) = display_menu_ui(ui, self.collapse_state.grouping()) {
                     action = Some(SessionListAction::SetGrouping(grouping));
                 }
             });
@@ -707,63 +708,46 @@ pub(crate) fn new_session_button(ui: &mut egui::Ui, ctrl_held: bool) -> egui::Re
     response
 }
 
-/// The grouping toggle's buttons' accessible labels, also their tooltips.
-pub(crate) const GROUP_BY_FOLDER_LABEL: &str = "Group by folder";
-pub(crate) const GROUP_BY_BOARD_LABEL: &str = "Group by board";
+/// The Display menu trigger's accessible name and hover text. The sidebar is
+/// too narrow for headway's `☰ Display`, so the trigger shows only the glyph.
+pub(crate) const DISPLAY_MENU_LABEL: &str = "Display";
 
-/// Two icon buttons, a folder and a board, that pick how the list groups
-/// sessions: Project / Workspace or Board / Epic. The board is highlighted
-/// while the list draws its card tree, the folder otherwise. Laid out right
-/// to left, so the folder reads first. Returns the grouping clicked, unless
-/// it's `current`.
-fn grouping_toggle(ui: &mut egui::Ui, current: Grouping) -> Option<Grouping> {
-    let on_board = matches!(current.by, GroupBy::Board | GroupBy::Epic);
-    ui.add_space(2.0);
-    let spacing = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 1.0);
-    let board = grouping_button(ui, HeaderIcon::Board, GROUP_BY_BOARD_LABEL, on_board);
-    let folder = grouping_button(ui, HeaderIcon::Folder, GROUP_BY_FOLDER_LABEL, !on_board);
-    ui.spacing_mut().item_spacing.x = spacing;
-    let picked = if board.clicked() {
-        Grouping::BOARD_EPIC
-    } else if folder.clicked() {
-        Grouping::PROJECT_WORKSPACE
-    } else {
-        return None;
-    };
-    (picked != current).then_some(picked)
-}
-
-/// One button of the [`grouping_toggle`]: `icon` in a small square, filled
-/// when `selected`, announced as `label`.
-fn grouping_button(
-    ui: &mut egui::Ui,
-    icon: HeaderIcon,
-    label: &'static str,
-    selected: bool,
-) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
-    let response = response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(label);
-    let visuals = ui.visuals();
-    let fill = if selected {
-        visuals.widgets.active.weak_bg_fill
-    } else if response.hovered() {
-        visuals.widgets.hovered.weak_bg_fill
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter().rect_filled(rect, 4.0, fill);
-    let color = if selected || response.hovered() {
-        visuals.strong_text_color()
-    } else {
-        visuals.weak_text_color()
-    };
-    let icon_rect = icon.icon_rect(rect);
-    let icon_rect = icon_rect.translate(egui::vec2(rect.center().x - icon_rect.center().x, 0.0));
-    icon.paint(ui.painter(), icon_rect, color);
-    response
+/// The header's Display menu, notedeck_ui's shared
+/// [`display_menu_ui`](notedeck_ui::display_menu_ui) as headway's issue list
+/// draws it: Grouping and Sub-grouping chips over [`GroupBy::ALL`] and a
+/// reset to the default, Project / Workspace. The trigger wears the warm
+/// tint while the grouping isn't the default. Picking one dimension for both
+/// levels is allowed and means one level ([`Grouping::effective_sub`]).
+///
+/// The list reads the grouping, it doesn't own it: the chips edit a copy, and
+/// the grouping they leave is returned, unless it's `current`, for the app to
+/// apply. Keys stay off the open popover by egui's popup memory, which
+/// chrome's keymap and Dave's own bindings both check.
+fn display_menu_ui(ui: &mut egui::Ui, current: Grouping) -> Option<Grouping> {
+    let theme = notedeck::ColorTheme::current(ui.ctx());
+    let mut grouping = current;
+    let modified = current != Grouping::default();
+    let menu = notedeck_ui::display_menu_ui(ui, &theme, "☰", modified, |ui| {
+        notedeck_ui::grouping_chips_ui(
+            ui,
+            &theme,
+            notedeck_ui::GroupingChips {
+                by: &mut grouping.by,
+                sub: &mut grouping.sub,
+                choices: &GroupBy::ALL,
+                id_salt: "dave-session-list",
+            },
+            GroupBy::label,
+        );
+        ui.add_space(SPACING_SM);
+        if ui.button("Reset to default").clicked() {
+            grouping = Grouping::default();
+        }
+    });
+    menu.trigger
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, DISPLAY_MENU_LABEL));
+    menu.trigger.on_hover_text(DISPLAY_MENU_LABEL);
+    (grouping != current).then_some(grouping)
 }
 
 pub fn refresh_card_titles(
@@ -2353,8 +2337,8 @@ fn delete_worktree_menu_item(
 #[cfg(test)]
 mod tests {
     use super::{
-        folder_git_lines, AgentRow, GitLines, SessionListAction, SessionListUi,
-        GROUP_BY_BOARD_LABEL, GROUP_BY_FOLDER_LABEL, NEW_SESSION_LABEL,
+        folder_git_lines, AgentRow, GitLines, SessionListAction, SessionListUi, DISPLAY_MENU_LABEL,
+        NEW_SESSION_LABEL,
     };
     use crate::agent_status::AgentStatus;
     use crate::backend::BackendType;
@@ -2577,11 +2561,12 @@ mod tests {
         assert_eq!(key, sub_section_key(&game, GroupBy::Epic, BOARD_EPIC));
     }
 
-    /// Clicking the header's board button asks for group grouping, and with
-    /// it on, the list draws a header per board, by its title, and one for no
-    /// card; the folder button asks to go back.
+    /// The header's Display menu picks the grouping: Board under Grouping
+    /// and Epic under Sub-grouping ask for the board tree, which draws a
+    /// header per board, by its title, and one for no card; No grouping on
+    /// both rows asks for a flat list. The popover stays open across picks.
     #[test]
-    fn the_grouping_toggle_switches_to_board_headers() {
+    fn the_display_menu_picks_the_grouping() {
         // Notedeck's fonts, which draw the board's emoji; egui's own lack it.
         let mut harness = notedeck::test_harness::with_notedeck_style(Harness::new_ui_state(
             |ui, state: &mut SessionListHarnessState| {
@@ -2591,9 +2576,15 @@ mod tests {
                     &state.ui.collapse_state,
                     state.ui.ctrl_held,
                 );
-                if let Some(action) = session_list.ui(ui) {
-                    state.action = Some(action);
+                let Some(action) = session_list.ui(ui) else {
+                    return;
+                };
+                // The app applies a picked grouping to its collapse state,
+                // which the chips read back next frame.
+                if let SessionListAction::SetGrouping(grouping) = action {
+                    state.ui.collapse_state.set_grouping(grouping);
                 }
+                state.action = Some(action);
             },
             SessionListHarnessState {
                 ui: SessionListUiOwnedState {
@@ -2607,18 +2598,25 @@ mod tests {
         harness.run();
         assert!(
             harness.query_by_label(GAME_BOARD).is_none(),
-            "folder grouping"
+            "project grouping"
         );
-        harness.get_by_label(GROUP_BY_BOARD_LABEL).click();
+        harness.get_by_label(DISPLAY_MENU_LABEL).click();
         harness.run();
+
+        // Each dimension is offered twice: once per row, grouping first.
+        let pick = |harness: &mut Harness<'_, SessionListHarnessState>, label, row: usize| {
+            let chips: Vec<_> = harness.get_all_by_label(label).collect();
+            assert_eq!(chips.len(), 2, "one {label} chip per row");
+            chips[row].click();
+            harness.run();
+        };
+        pick(&mut harness, "Board", 0);
+        pick(&mut harness, "Epic", 1);
         let Some(SessionListAction::SetGrouping(grouping)) = harness.state_mut().action.take()
         else {
-            panic!("the board button sets the grouping");
+            panic!("the chips set the grouping");
         };
         assert_eq!(grouping, Grouping::BOARD_EPIC);
-
-        // The app applies the action to its collapse state.
-        harness.state_mut().ui.collapse_state.set_grouping(grouping);
         harness.run();
         // The dave board's emoji is its icon, not part of its label.
         for header in [DAVE_BOARD, GAME_BOARD, "No card"] {
@@ -2628,7 +2626,24 @@ mod tests {
             );
         }
 
-        harness.get_by_label(GROUP_BY_FOLDER_LABEL).click();
+        pick(&mut harness, "No grouping", 0);
+        pick(&mut harness, "No grouping", 1);
+        assert!(matches!(
+            harness.state().action,
+            Some(SessionListAction::SetGrouping(Grouping {
+                by: GroupBy::None,
+                sub: GroupBy::None,
+            }))
+        ));
+        harness.run();
+        for header in [DAVE_BOARD, GAME_BOARD, "No card"] {
+            assert!(
+                harness.query_by_label(header).is_none(),
+                "flat list: no {header} header"
+            );
+        }
+
+        harness.get_by_label("Reset to default").click();
         harness.run();
         assert!(matches!(
             harness.state().action,
@@ -3253,6 +3268,19 @@ mod tests {
         let mut harness = project_grouping_harness();
         harness.run();
         harness.snapshot("session_list_project_grouping");
+    }
+
+    /// The header's Display menu open over the project-grouped list: the
+    /// Grouping and Sub-grouping chips with the default (Project /
+    /// Workspace) picked, and the reset.
+    #[test]
+    #[ignore] // requires lavapipe — run via scripts/snapshot-test
+    fn snapshot_display_menu() {
+        let mut harness = project_grouping_harness();
+        harness.run();
+        harness.get_by_label(DISPLAY_MENU_LABEL).click();
+        harness.run();
+        harness.snapshot("session_list_display_menu");
     }
 
     /// Card refs and their titles for the card-row list: long gamedev titles

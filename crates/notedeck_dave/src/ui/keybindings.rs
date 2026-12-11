@@ -470,6 +470,15 @@ pub fn check_keybindings(
     keys: KeyContext,
 ) -> Option<KeyAction> {
     mode.observe(&keys);
+    // A popup (the session list's Display menu, a row's context menu) holds
+    // the keyboard, as chrome's keymap already lets it
+    // (`notedeck_ui::chord::focus_taken`): its Esc closes it rather than
+    // entering normal mode, and no binding acts under it. Checked before the
+    // input's blur is read, so a click that blurred the input to open the
+    // popup still enters normal mode once it closes.
+    if egui::Popup::is_any_open(ctx) {
+        return None;
+    }
     let input_blurred = mode.input_blurred(keys.input_focused);
     let KeyContext {
         ai_mode,
@@ -1578,6 +1587,34 @@ mod tests {
             },
             "the Esc only drops the z, so the side menu never sees it"
         );
+    }
+
+    /// An open popup (the session list's Display menu) holds the keys: Esc
+    /// is left for it to close, not taken into normal mode, and Ctrl+T
+    /// starts nothing under it.
+    #[test]
+    fn an_open_popup_holds_the_keys() {
+        let popup = egui::Id::unique("display-menu");
+        let mut harness = Harness::new_ui_state(
+            move |ui, (keys, left): &mut (Keys, bool)| {
+                egui::Popup::open_id(ui.ctx(), popup);
+                keys.frame(ui.ctx(), FRAME);
+                *left |= ui.input(|i| i.key_pressed(Key::Escape));
+            },
+            (Keys::new(), false),
+        );
+        harness.run();
+        harness.press_key_modifiers(NONE, Key::Escape);
+        assert_eq!(
+            LeftOver::of(&harness),
+            LeftOver {
+                left: true,
+                normal: false
+            },
+            "the popup's Esc"
+        );
+        harness.press_key_modifiers(Modifiers::CTRL, Key::T);
+        assert_eq!(harness.state().0.action, None, "no binding under the popup");
     }
 
     /// A held Esc: one press, then `repeats` more with no key-up between,

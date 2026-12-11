@@ -35,7 +35,7 @@ pub use contacts_list::{
 pub use debug::debug_slider;
 pub use display_menu::{
     choice_chips_ui, display_menu_ui, grouping_chips_ui, menu_heading_ui, toggle_chip_ui,
-    GroupingChips,
+    DisplayMenuResponse, GroupingChips,
 };
 pub use focus::{autofocus, request_autofocus};
 pub use icons::{expanding_button, ICON_EXPANSION_MULTIPLE, ICON_WIDTH};

@@ -2061,6 +2061,7 @@ fn display_menu_ui(ui: &mut egui::Ui, theme: &ColorTheme, menu: DisplayMenu) -> 
             *hide_subissues = false;
         }
     })
+    .open
 }
 
 /// What the Display menu edits: the list's layout.

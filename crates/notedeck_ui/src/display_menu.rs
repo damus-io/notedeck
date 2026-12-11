@@ -20,15 +20,17 @@ const MENU_MAX_WIDTH: f32 = 280.0;
 /// layout differs from its default), so a list laid out other than usual
 /// says so; otherwise it sits in the secondary text colour. The popover
 /// closes on a click outside it only, so several chips can be flipped in one
-/// visit. Returns whether the popover is open, so a caller can keep its own
-/// keys from acting under it.
+/// visit. Returns the trigger's response (a narrow list whose trigger is
+/// only a glyph hangs its hover text and accessible name on it) and whether
+/// the popover is open, so a caller can keep its own keys from acting under
+/// it.
 pub fn display_menu_ui(
     ui: &mut egui::Ui,
     theme: &ColorTheme,
     label: &str,
     modified: bool,
     body: impl FnOnce(&mut egui::Ui),
-) -> bool {
+) -> DisplayMenuResponse {
     let text = if modified {
         egui::RichText::new(label).strong().color(theme.warning)
     } else {
@@ -37,11 +39,22 @@ pub fn display_menu_ui(
     let config = egui::containers::menu::MenuConfig::new()
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     let menu = egui::containers::menu::MenuButton::new(text).config(config);
-    let (_, open) = menu.ui(ui, |ui| {
+    let (trigger, open) = menu.ui(ui, |ui| {
         ui.set_max_width(MENU_MAX_WIDTH);
         body(ui);
     });
-    open.is_some()
+    DisplayMenuResponse {
+        trigger,
+        open: open.is_some(),
+    }
+}
+
+/// What [`display_menu_ui`] reports back.
+pub struct DisplayMenuResponse {
+    /// The trigger button.
+    pub trigger: egui::Response,
+    /// The popover is open this frame.
+    pub open: bool,
 }
 
 /// A section heading inside the Display menu ("Grouping", "Ordering"): small
@@ -180,7 +193,7 @@ mod tests {
                 let theme = ColorTheme::current(ui.ctx());
                 let modified = state.by != Dim::None;
                 let (by, sub) = (&mut state.by, &mut state.sub);
-                state.open = display_menu_ui(ui, &theme, "☰ Display", modified, |ui| {
+                let menu = display_menu_ui(ui, &theme, "☰ Display", modified, |ui| {
                     grouping_chips_ui(
                         ui,
                         &theme,
@@ -193,6 +206,7 @@ mod tests {
                         Dim::label,
                     );
                 });
+                state.open = menu.open;
             },
             State {
                 by: Dim::None,
