@@ -2123,15 +2123,31 @@ impl SessionManager {
     /// allowlist (e.g. after "Allow Always"), then derives status. Returns
     /// the permissions it resolved, whose auto-accept responses the caller
     /// publishes.
+    ///
+    /// Runs every frame, so it reaches the sessions without
+    /// [`get_mut`](Self::get_mut)'s regroup: the list regroups only when a
+    /// status changed and the grouping places sessions by status
+    /// ([`GroupBy::Status`](crate::grouping::GroupBy::Status) on either
+    /// level). A status changes only in [`ChatSession::update_status`], and
+    /// its other callers reach a listed session through `get_mut`, which
+    /// regroups anyway (subagent sync goes direct, but a subagent has no
+    /// row).
     pub fn update_all_statuses(&mut self) -> Vec<AutoResolved> {
         let mut resolved = Vec::new();
+        let mut status_changed = false;
         for session in self.sessions.values_mut() {
             let perm_ids = session.auto_resolve_runtime_allowed();
             resolved.extend(perm_ids.into_iter().map(|perm_id| AutoResolved {
                 session: session.id,
                 perm_id,
             }));
+            let before = session.status();
             session.update_status();
+            status_changed |= session.status() != before;
+        }
+        let by_status = self.grouping.uses(crate::grouping::GroupBy::Status);
+        if status_changed && by_status {
+            self.mark_grouping_cache_dirty();
         }
         resolved
     }
@@ -5832,6 +5848,130 @@ mod tests {
         assert_eq!(
             tree_for(&mut f.mgr, Grouping::PROJECT_WORKSPACE).sections[0].by,
             GroupBy::Project
+        );
+    }
+
+    /// Report `status` as `id`'s, the way an observed session's state
+    /// event does, without deriving it yet: the next
+    /// [`update_all_statuses`](SessionManager::update_all_statuses) picks it
+    /// up, as the frame after the state event lands does.
+    fn report_status(mgr: &mut SessionManager, id: SessionId, status: AgentStatus) {
+        let session = mgr.get_mut(id).expect("session");
+        session.source = SessionSource::Remote;
+        session.agentic.as_mut().expect("agentic").remote_status = Some(status);
+    }
+
+    /// Status / Project lists sessions under their status, the ones most in
+    /// want of the user first, each split by project; a chain is placed by
+    /// its anchor's status.
+    #[test]
+    fn section_tree_status_project_orders_by_attention() {
+        use crate::grouping::{GroupBy, Grouping};
+        let mut mgr = SessionManager::new();
+        let idle = create_grouped_session(&mut mgr, "", "/dev/a", "Idle", AiMode::Agentic);
+        let done = create_grouped_session(&mut mgr, "", "/dev/a", "Done", AiMode::Agentic);
+        let working = create_grouped_session(&mut mgr, "", "/dev/b", "Working", AiMode::Agentic);
+        let asks = create_grouped_session(&mut mgr, "", "/dev/a", "Asks", AiMode::Agentic);
+        let error = create_grouped_session(&mut mgr, "", "/dev/b", "Error", AiMode::Agentic);
+        for (id, status) in [
+            (idle, AgentStatus::Idle),
+            (done, AgentStatus::Done),
+            (working, AgentStatus::Working),
+            (asks, AgentStatus::NeedsInput),
+            (error, AgentStatus::Error),
+        ] {
+            report_status(&mut mgr, id, status);
+        }
+        mgr.update_all_statuses();
+
+        let status_project = Grouping {
+            by: GroupBy::Status,
+            sub: GroupBy::Project,
+        };
+        let tree = tree_for(&mut mgr, status_project);
+        let labels: Vec<&str> = tree.sections.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, ["Needs Input", "Error", "Working", "Idle", "Done"]);
+        let values: Vec<&str> = tree.sections.iter().map(|s| s.value.as_str()).collect();
+        assert_eq!(values, ["needs_input", "error", "working", "idle", "done"]);
+        assert_eq!(
+            section_ids(tree),
+            [[asks], [error], [working], [idle], [done]]
+        );
+        for section in &tree.sections {
+            assert_eq!(section.header, Header::Shown, "{}", section.label);
+            let [project] = section.subsections.as_slice() else {
+                panic!("one project under {}", section.label);
+            };
+            assert_eq!(project.by, GroupBy::Project);
+        }
+    }
+
+    /// A status change moves a session's row to its new status's section on
+    /// the next read; a status pass that changes nothing leaves the cache
+    /// clean, so the per-frame pass doesn't regroup every frame; and a
+    /// grouping that doesn't read status doesn't regroup on a change.
+    #[test]
+    fn status_change_regroups_only_when_grouped_by_status() {
+        use crate::grouping::{GroupBy, Grouping};
+        let mut mgr = SessionManager::new();
+        let a = create_grouped_session(&mut mgr, "", "/dev/a", "A", AiMode::Agentic);
+        let b = create_grouped_session(&mut mgr, "", "/dev/a", "B", AiMode::Agentic);
+        for id in [a, b] {
+            report_status(&mut mgr, id, AgentStatus::Working);
+        }
+        mgr.update_all_statuses();
+        let by_status = Grouping {
+            by: GroupBy::Project,
+            sub: GroupBy::Status,
+        };
+        // The project's status sub-sections: each one's label, and its
+        // sessions sorted.
+        let statuses = |mgr: &mut SessionManager| -> Vec<String> {
+            let project = &mgr.section_tree().sections[0];
+            project
+                .subsections
+                .iter()
+                .map(|s| s.label.clone())
+                .collect()
+        };
+        let members = |mgr: &mut SessionManager| -> Vec<Vec<SessionId>> {
+            let project = &mgr.section_tree().sections[0];
+            project
+                .subsections
+                .iter()
+                .map(|s| {
+                    let mut ids = s.rows.session_ids.clone();
+                    ids.sort_unstable();
+                    ids
+                })
+                .collect()
+        };
+        tree_for(&mut mgr, by_status);
+        assert_eq!(statuses(&mut mgr), ["Working"]);
+        assert_eq!(members(&mut mgr), [vec![a, b]]);
+
+        mgr.update_all_statuses();
+        assert!(!mgr.grouping_dirty, "an unchanged status keeps the cache");
+
+        // The state event lands; the list is read before the next status pass.
+        report_status(&mut mgr, a, AgentStatus::NeedsInput);
+        mgr.ensure_grouping_cache();
+        mgr.update_all_statuses();
+        assert!(mgr.grouping_dirty, "a changed status regroups");
+        assert_eq!(statuses(&mut mgr), ["Needs Input", "Working"]);
+        assert_eq!(members(&mut mgr), [vec![a], vec![b]]);
+        mgr.update_all_statuses();
+        assert!(!mgr.grouping_dirty, "settled: no regroup");
+
+        mgr.set_grouping(Grouping::PROJECT_WORKSPACE);
+        mgr.ensure_grouping_cache();
+        report_status(&mut mgr, b, AgentStatus::Idle);
+        mgr.ensure_grouping_cache();
+        mgr.update_all_statuses();
+        assert_eq!(mgr.get(b).unwrap().status(), AgentStatus::Idle);
+        assert!(
+            !mgr.grouping_dirty,
+            "a grouping that ignores status keeps the cache"
         );
     }
 

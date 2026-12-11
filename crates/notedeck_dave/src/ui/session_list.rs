@@ -1662,6 +1662,12 @@ fn header_icon(section: &Section) -> HeaderIcon<'_> {
             .as_deref()
             .map_or(HeaderIcon::Board, HeaderIcon::Glyph),
         GroupBy::Epic => HeaderIcon::Epic,
+        // A section's value is its status's wire name; an unknown one (never
+        // built) draws Idle's dot.
+        GroupBy::Status => HeaderIcon::Status(row_status_color(
+            AgentStatus::from_status_str(&section.value).unwrap_or_default(),
+            None,
+        )),
     }
 }
 
@@ -1685,6 +1691,9 @@ enum HeaderIcon<'a> {
     /// A group's own glyph (a headway board's emoji), drawn as text in place
     /// of [`Board`](Self::Board)'s generic one.
     Glyph(&'a str),
+    /// A dot in a status section's status color, the color its rows' status
+    /// bars draw in. Keeps its color whatever the header's text color.
+    Status(egui::Color32),
 }
 
 impl HeaderIcon<'_> {
@@ -1727,6 +1736,13 @@ impl HeaderIcon<'_> {
                     egui::vec2(s, s),
                 )
             }
+            HeaderIcon::Status(_) => {
+                let s = 11.0;
+                egui::Rect::from_min_size(
+                    egui::pos2(left + 1.0, rect.center().y - s / 2.0),
+                    egui::vec2(s, s),
+                )
+            }
             HeaderIcon::Worktree => {
                 let s = 12.0;
                 egui::Rect::from_min_size(
@@ -1745,6 +1761,9 @@ impl HeaderIcon<'_> {
             HeaderIcon::Worktree => paint_worktree_icon(painter, rect, color),
             HeaderIcon::Board => paint_board_icon(painter, rect, color),
             HeaderIcon::Epic => paint_epic_icon(painter, rect, color),
+            HeaderIcon::Status(dot) => {
+                painter.circle_filled(rect.center(), 4.0, dot);
+            }
             HeaderIcon::Glyph(glyph) => {
                 painter.text(
                     rect.center(),
@@ -3281,6 +3300,90 @@ mod tests {
         harness.get_by_label(DISPLAY_MENU_LABEL).click();
         harness.run();
         harness.snapshot("session_list_display_menu");
+    }
+
+    /// Sessions in two projects across five statuses, each observed
+    /// remotely so its status is the one its state reports: what the
+    /// Status / Project snapshot draws.
+    fn status_sessions() -> SessionManager {
+        let now = crate::session::now_unix();
+        let mut sm = SessionManager::new();
+        let mut add = |cwd: &str, title: &str, status: AgentStatus, mins: u64| -> SessionId {
+            let id = sm.new_session(PathBuf::from(cwd), AiMode::Agentic, BackendType::Claude);
+            let s = sm.get_mut(id).expect("session");
+            s.details.title = title.to_string();
+            s.details.home_dir = "/home/dev".to_string();
+            if cwd.starts_with("/home/dev/notedeck") {
+                s.details.project_root = Some(PathBuf::from("/home/dev/notedeck"));
+                s.details.project_slug = Some("notedeck".to_string());
+            }
+            s.last_activity = Some(now - mins * 60);
+            s.source = crate::session::SessionSource::Remote;
+            s.agentic.as_mut().expect("agentic").remote_status = Some(status);
+            id
+        };
+        let asks = add(
+            "/home/dev/notedeck",
+            "allow the push?",
+            AgentStatus::NeedsInput,
+            1,
+        );
+        add(
+            "/home/dev/scratch",
+            "flaky relay test",
+            AgentStatus::Error,
+            4,
+        );
+        add(
+            "/home/dev/notedeck-dave",
+            "status grouping",
+            AgentStatus::Working,
+            2,
+        );
+        add(
+            "/home/dev/scratch",
+            "bench the fold",
+            AgentStatus::Working,
+            6,
+        );
+        add("/home/dev/notedeck", "watch CI", AgentStatus::Waiting, 9);
+        add(
+            "/home/dev/notedeck-dave",
+            "display menu",
+            AgentStatus::Done,
+            40,
+        );
+        // The list scrolls its active row into view: keep it on the first.
+        sm.switch_to(asks);
+        sm.update_all_statuses();
+        sm
+    }
+
+    /// The list grouped Status / Project: a section per status, the ones
+    /// wanting the user first, each headed by a dot in its status color and
+    /// split by project.
+    #[test]
+    #[ignore] // requires lavapipe — run via scripts/snapshot-test
+    fn snapshot_status_grouping() {
+        let mut harness = notedeck::test_harness::with_notedeck_style(
+            Harness::builder()
+                .with_size(egui::Vec2::new(300.0, 600.0))
+                .renderer(notedeck::software_renderer())
+                .build_ui_state(
+                    |ui, sm: &mut SessionManager| {
+                        let focus_queue = FocusQueue::new();
+                        let mut collapse_state = CollapseState::new();
+                        collapse_state.set_grouping(Grouping {
+                            by: GroupBy::Status,
+                            sub: GroupBy::Project,
+                        });
+                        SessionListUi::new(sm, &focus_queue, &collapse_state, false).ui(ui);
+                    },
+                    status_sessions(),
+                ),
+        );
+        harness.run();
+        harness.snapshot("session_list_status_grouping");
     }
 
     /// Card refs and their titles for the card-row list: long gamedev titles

@@ -24,17 +24,23 @@ pub enum GroupBy {
     Board,
     /// By the epic the session's card is a subissue of.
     Epic,
+    /// By the session's [`AgentStatus`](crate::agent_status::AgentStatus),
+    /// the one most in want of the user first (see
+    /// [`AgentStatus::BY_ATTENTION`](crate::agent_status::AgentStatus::BY_ATTENTION)).
+    /// A session moves section as its status changes.
+    Status,
 }
 
 impl GroupBy {
     /// Every dimension, in the order a menu offers them.
-    pub const ALL: [GroupBy; 6] = [
+    pub const ALL: [GroupBy; 7] = [
         GroupBy::None,
         GroupBy::Host,
         GroupBy::Project,
         GroupBy::Workspace,
         GroupBy::Board,
         GroupBy::Epic,
+        GroupBy::Status,
     ];
 
     /// The dimension's written name: the serde form, and what
@@ -47,6 +53,7 @@ impl GroupBy {
             GroupBy::Workspace => "workspace",
             GroupBy::Board => "board",
             GroupBy::Epic => "epic",
+            GroupBy::Status => "status",
         }
     }
 
@@ -59,6 +66,7 @@ impl GroupBy {
             GroupBy::Workspace => "Workspace",
             GroupBy::Board => "Board",
             GroupBy::Epic => "Epic",
+            GroupBy::Status => "Status",
         }
     }
 }
@@ -148,6 +156,13 @@ impl Grouping {
         self.by != GroupBy::None
     }
 
+    /// Whether either level that applies groups by `by` (never true of
+    /// [`GroupBy::None`]): the list then reads what `by` reads, so a change
+    /// to it must regroup.
+    pub fn uses(self, by: GroupBy) -> bool {
+        by != GroupBy::None && (self.by == by || self.effective_sub() == by)
+    }
+
     /// The sub-grouping that applies: [`sub`](Self::sub), unless the list
     /// isn't grouped or `sub` repeats [`by`](Self::by).
     pub fn effective_sub(self) -> GroupBy {
@@ -225,7 +240,7 @@ mod tests {
         assert_eq!(" worktree ".parse::<GroupBy>(), Ok(GroupBy::Workspace));
         assert_eq!("group".parse::<GroupBy>(), Ok(GroupBy::Board));
         assert_eq!("".parse::<GroupBy>(), Ok(GroupBy::None));
-        assert!("status".parse::<GroupBy>().is_err());
+        assert!("state".parse::<GroupBy>().is_err());
     }
 
     /// The sub-grouping drops out with no grouping, or when it repeats it.
@@ -242,6 +257,30 @@ mod tests {
             sub: GroupBy::Epic,
         };
         assert_eq!(flat.effective_sub(), GroupBy::None);
+    }
+
+    /// A grouping uses a dimension on either level that applies, and never
+    /// uses None.
+    #[test]
+    fn uses_reads_both_levels_that_apply() {
+        let status_project = Grouping {
+            by: GroupBy::Status,
+            sub: GroupBy::Project,
+        };
+        assert!(status_project.uses(GroupBy::Status));
+        assert!(status_project.uses(GroupBy::Project));
+        let project_status = Grouping {
+            by: GroupBy::Project,
+            sub: GroupBy::Status,
+        };
+        assert!(project_status.uses(GroupBy::Status));
+        assert!(!Grouping::default().uses(GroupBy::Status));
+        let flat = Grouping {
+            by: GroupBy::None,
+            sub: GroupBy::Status,
+        };
+        assert!(!flat.uses(GroupBy::Status), "an ignored sub-grouping");
+        assert!(!flat.uses(GroupBy::None));
     }
 
     /// The saved form is the two names, and a pair round-trips; a level

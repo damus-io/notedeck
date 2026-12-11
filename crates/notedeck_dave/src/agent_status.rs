@@ -21,6 +21,28 @@ pub enum AgentStatus {
 }
 
 impl AgentStatus {
+    /// Every status, most in want of the user first: the order the session
+    /// list's Status sections draw in. Needs input and errors lead, then
+    /// work under way, then the sessions that ask nothing.
+    pub const BY_ATTENTION: [AgentStatus; 7] = [
+        AgentStatus::NeedsInput,
+        AgentStatus::Error,
+        AgentStatus::Working,
+        AgentStatus::Waiting,
+        AgentStatus::Pending,
+        AgentStatus::Idle,
+        AgentStatus::Done,
+    ];
+
+    /// Where this status sits in [`BY_ATTENTION`](Self::BY_ATTENTION):
+    /// `0` for the one most in want of the user.
+    pub fn attention_rank(self) -> usize {
+        Self::BY_ATTENTION
+            .iter()
+            .position(|&s| s == self)
+            .unwrap_or(Self::BY_ATTENTION.len())
+    }
+
     /// Get the color associated with this status: Linear's status palette,
     /// with rose for needs-input. Statuses that share a meaning with a Headway
     /// column use that column's color from [`notedeck::tokens`], so one meaning
@@ -153,6 +175,17 @@ mod tests {
         AgentStatus::Pending,
         AgentStatus::Waiting,
     ];
+
+    /// [`AgentStatus::BY_ATTENTION`] names every status once, so each has a
+    /// rank of its own.
+    #[test]
+    fn attention_order_ranks_every_status_once() {
+        let mut ranks: Vec<usize> = ALL.iter().map(|s| s.attention_rank()).collect();
+        ranks.sort_unstable();
+        assert_eq!(ranks, (0..ALL.len()).collect::<Vec<_>>());
+        assert_eq!(AgentStatus::NeedsInput.attention_rank(), 0);
+        assert_eq!(AgentStatus::Done.attention_rank(), ALL.len() - 1);
+    }
 
     /// The kind-31988 state event carries a status as its `as_str` token and a
     /// remote reads it back with `from_status_str`; every status, `Waiting`

@@ -4,7 +4,8 @@
 //! and rebuilt only when the sessions, their cards or the grouping change.
 //!
 //! A top-level [`Section`] holds the sessions sharing one
-//! [`Grouping::by`] value (a host, project, workspace, board or epic), and
+//! [`Grouping::by`] value (a host, project, workspace, board, epic or
+//! status), and
 //! when there is a sub-grouping, its sessions split again by
 //! [`Grouping::effective_sub`]'s. The rows at the bottom are lineage
 //! entries (see [`lineage::walk`](super::lineage::walk)) placed by their
@@ -18,6 +19,7 @@ use super::{
     anchor_sort_key, card_group, display_cwd, entry_epic, lineage, push_entry, ChainSpan,
     ChatSession, ListRow, RowRun, RowsMut, SessionId,
 };
+use crate::agent_status::AgentStatus;
 use crate::card_titles::CardTitles;
 use crate::collapse_state::{section_key, sub_section_key};
 use crate::grouping::{GroupBy, Grouping};
@@ -86,13 +88,14 @@ pub struct Section {
     /// The dimension this level groups by.
     pub by: GroupBy,
     /// The sessions' shared value: a host name, project root, cwd, group
-    /// key or epic ref, as the section's [`collapse_key`](Self::collapse_key)
+    /// key, epic ref or status ([`AgentStatus::as_str`]), as the section's [`collapse_key`](Self::collapse_key)
     /// names it. Empty for the "none of these" bucket (no card, no epic) and
     /// for sessions saved with no host.
     pub value: String,
     /// The header text: "Local" or the host, a project's slug, a
     /// workspace's home-abbreviated cwd, a board's title or "No card", an
-    /// epic's title (its ref until that's looked up) or "No epic".
+    /// epic's title (its ref until that's looked up) or "No epic", or a
+    /// status's [`label`](AgentStatus::label).
     pub label: String,
     /// The header's own glyph in place of the dimension's icon: a board's
     /// emoji.
@@ -351,6 +354,9 @@ impl Bucket {
                 None => bucket.label = NO_CARD_LABEL.to_owned(),
             },
             GroupBy::Epic if bucket.value.is_empty() => bucket.label = NO_EPIC_LABEL.to_owned(),
+            GroupBy::Status => {
+                bucket.label = session.status().label().to_owned();
+            }
             GroupBy::Epic => {
                 let epic = bucket.value.as_str();
                 bucket.label = src.titles.get(epic).unwrap_or(epic).to_owned();
@@ -376,6 +382,7 @@ fn value_of(by: GroupBy, session: &ChatSession, src: &Sources<'_>) -> String {
         GroupBy::Board => card_group(session, src.titles)
             .map(|g| g.key.clone())
             .unwrap_or_default(),
+        GroupBy::Status => session.status().as_str().to_owned(),
     }
 }
 
@@ -433,6 +440,7 @@ fn buckets(
     buckets.sort_by(|a, b| {
         is_none_bucket(by, &a.value)
             .cmp(&is_none_bucket(by, &b.value))
+            .then_with(|| a.rank(by).cmp(&b.rank(by)))
             .then_with(|| a.sort_text(by).cmp(b.sort_text(by)))
             .then_with(|| a.value.cmp(&b.value))
     });
@@ -440,6 +448,17 @@ fn buckets(
 }
 
 impl Bucket {
+    /// Where `by` ranks this section before any text is compared: a
+    /// status's [`attention_rank`](crate::agent_status::AgentStatus::attention_rank),
+    /// so the sessions wanting the user list first; `0` for every other
+    /// dimension, which sorts by [`sort_text`](Self::sort_text) alone.
+    fn rank(&self, by: GroupBy) -> usize {
+        if by != GroupBy::Status {
+            return 0;
+        }
+        AgentStatus::from_status_str(&self.value).map_or(usize::MAX, AgentStatus::attention_rank)
+    }
+
     /// What `by`'s sections sort by after the none bucket goes last: the
     /// label (a project's slug, a workspace's shown cwd, a board's title),
     /// or the value (a host name, with this machine's empty one first; an
@@ -447,7 +466,7 @@ impl Bucket {
     fn sort_text(&self, by: GroupBy) -> &str {
         match by {
             GroupBy::Project | GroupBy::Workspace | GroupBy::Board => &self.label,
-            GroupBy::None | GroupBy::Host | GroupBy::Epic => &self.value,
+            GroupBy::None | GroupBy::Host | GroupBy::Epic | GroupBy::Status => &self.value,
         }
     }
 }
