@@ -27,6 +27,11 @@ const READ_ONLY_TOOLS: [&str; 1] = ["dave_session_issue"];
 /// no key is bound to them.
 const SOCKET_TOOLS: [&str; 1] = [notedeck_dave::SPAWN_SESSION];
 
+/// Dave's UI tools for what the session list's Display menu picks, for an
+/// agent or a macro to call. A key could bind one with a `by`, but the
+/// shipped keymap binds none.
+const MENU_TOOLS: [&str; 2] = ["dave_list_group", "dave_list_subgroup"];
+
 /// The scopes Dave reports in normal mode, by pane (`ui_tools::key_scopes`).
 const DAVE_SCOPES: [&str; 4] = ["dave.chat", "dave.sessions", "dave.normal", "dave.scene"];
 
@@ -59,7 +64,7 @@ fn dave_bindings() -> Vec<Binding> {
 
 /// Every Dave binding is in a scope Dave reports, and names a UI tool the
 /// host's registry gives to Dave; between them they bind every tool Dave
-/// advertises, except the read-only and socket-only ones.
+/// advertises, except the read-only, socket-only and Display-menu ones.
 #[test]
 fn every_dave_binding_names_a_dave_tool() {
     let mut host = TestHost::new();
@@ -74,6 +79,7 @@ fn every_dave_binding_names_a_dave_tool() {
         .map(|spec| spec.name().to_owned())
         .filter(|name| !READ_ONLY_TOOLS.contains(&name.as_str()))
         .filter(|name| !SOCKET_TOOLS.contains(&name.as_str()))
+        .filter(|name| !MENU_TOOLS.contains(&name.as_str()))
         .collect();
     let mut chrome = Chrome::new_headless_with_apps(
         notedeck,

@@ -20,6 +20,8 @@ use serde_json::{json, Value};
 
 use notedeck::{ToolArg, ToolArgType, ToolSpec};
 
+use crate::grouping::{GroupBy, Grouping};
+
 use crate::ui::keybindings::{KeyAction, NormalMode, NormalView, Pane};
 use crate::ui::SceneDir;
 
@@ -115,6 +117,102 @@ pub(crate) fn spawn_session_cwd(args: &Value) -> Result<std::path::PathBuf, Stri
         .and_then(Value::as_str)
         .map(std::path::PathBuf::from)
         .ok_or_else(|| format!("'{SPAWN_SESSION}' needs a \"cwd\" string"))
+}
+
+/// The session list's grouping, as its Display menu's Grouping chips pick
+/// it: `{"by": "<dimension>"}`.
+pub(crate) const LIST_GROUP: &str = "dave_list_group";
+/// The session list's sub-grouping, as its Display menu's Sub-grouping chips
+/// pick it: `{"by": "<dimension>"}`.
+pub(crate) const LIST_SUBGROUP: &str = "dave_list_subgroup";
+
+/// A tool that sets one level of the session list's [`Grouping`], the way
+/// the Display menu does. No key does this, and it acts on persisted state
+/// rather than the window, so like [`SESSION_ISSUE`] it runs in any mode and
+/// headless, and it isn't a [`DaveUiTool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ListGroupTool {
+    /// [`LIST_GROUP`]: the top-level sections, [`Grouping::by`].
+    Group,
+    /// [`LIST_SUBGROUP`]: the sections inside each, [`Grouping::sub`].
+    Subgroup,
+}
+
+/// The arguments of [`LIST_GROUP`] and [`LIST_SUBGROUP`]: a [`GroupBy`] name
+/// or one of its synonyms (see its [`FromStr`](std::str::FromStr)).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupByArgs {
+    by: String,
+}
+
+impl ListGroupTool {
+    /// Both tools, in the order [`Dave`](crate::Dave)'s `ui_tools` lists them.
+    pub(crate) const ALL: [Self; 2] = [Self::Group, Self::Subgroup];
+
+    /// The tool's name.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Group => LIST_GROUP,
+            Self::Subgroup => LIST_SUBGROUP,
+        }
+    }
+
+    /// The tool called `name`, if it is one of these.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tool| tool.name() == name)
+    }
+
+    /// This tool's spec; `by` offers every [`GroupBy`] by name.
+    pub(crate) fn spec(self) -> ToolSpec {
+        let (description, title, doc) = match self {
+            Self::Group => (
+                "Group the session list's rows: by host, project, workspace (cwd), the \
+                 board or epic of the session's card, status, or none for a flat list. \
+                 Answers the list's grouping as {\"by\": .., \"sub\": ..}.",
+                "Group sessions by",
+                "What to group by.",
+            ),
+            Self::Subgroup => (
+                "Split each of the session list's groups again: by host, project, \
+                 workspace (cwd), the board or epic of the session's card, status, or \
+                 none. Answers the list's grouping as {\"by\": .., \"sub\": ..}.",
+                "Sub-group sessions by",
+                "What to sub-group by.",
+            ),
+        };
+        let names = GroupBy::ALL.into_iter().map(GroupBy::name).collect();
+        ToolSpec::new(
+            self.name(),
+            description,
+            vec![ToolArg::new("by", ToolArgType::Enum(names), doc).required(true)],
+        )
+        .ui()
+        .titled(title)
+        .filed_under(TOOL_CATEGORY)
+    }
+
+    /// `grouping` with this tool's level set to the call's `by`. Errors on
+    /// arguments that aren't `{"by": "<name>"}` or a name that is no
+    /// [`GroupBy`]'s, listing the ones there are.
+    pub(crate) fn apply(self, args: &Value, grouping: Grouping) -> Result<Grouping, String> {
+        let name = self.name();
+        let GroupByArgs { by } = parse_args(name, args)?;
+        let by: GroupBy = by.parse().map_err(|e| format!("'{name}': {e}"))?;
+        Ok(match self {
+            Self::Group => Grouping { by, ..grouping },
+            Self::Subgroup => Grouping {
+                sub: by,
+                ..grouping
+            },
+        })
+    }
+}
+
+/// What [`LIST_GROUP`] and [`LIST_SUBGROUP`] answer: the grouping now in
+/// force, by name, e.g. `{"by": "project", "sub": "workspace"}`.
+pub(crate) fn grouping_answer(grouping: Grouping) -> Value {
+    json!({ "by": grouping.by.name(), "sub": grouping.sub.name() })
 }
 
 /// One of Dave's UI tools, by name. Its arguments pick the [`KeyAction`]
@@ -946,8 +1044,13 @@ mod dispatch_tests {
 
     impl Fixture {
         fn new() -> Self {
+            Self::over(TestDave::new())
+        }
+
+        /// The fixture over `test`, e.g. one whose settings live where a
+        /// test can reload them.
+        fn over(mut test: TestDave) -> Self {
             let egui = egui::Context::default();
-            let mut test = TestDave::new();
             let sessions = test.add_sessions(["/tmp/tool-a", "/tmp/tool-b"], BackendType::Remote);
             test.dave.normal_mode.open(&egui);
             Fixture {
@@ -1083,6 +1186,131 @@ mod dispatch_tests {
             .ui_tools()
             .iter()
             .any(|spec| spec.name() == SESSION_ISSUE));
+    }
+
+    /// Call the grouping tool `name` with `args`, and return the grouping
+    /// it answered, which must be what Dave now groups by, in the state it
+    /// saves and the list it draws alike.
+    fn answered_grouping(f: &mut Fixture, name: &str, args: Value) -> Grouping {
+        let ToolOutcome::Data(data) = f.call(name, args) else {
+            panic!("expected the grouping as data");
+        };
+        let grouping = f.dave.collapse_state.grouping();
+        assert_eq!(data, grouping_answer(grouping));
+        assert_eq!(f.dave.session_manager.grouping(), grouping);
+        grouping
+    }
+
+    /// `dave_list_group` and `dave_list_subgroup` set the session list's two
+    /// levels as the Display menu does, in any mode and without a window,
+    /// and read a dimension's synonyms too.
+    #[test]
+    fn list_group_tools_set_each_level_in_any_mode() {
+        let mut f = Fixture::new();
+        f.dave.normal_mode = NormalMode::default();
+        assert!(!f.dave.normal_mode.is_normal());
+        for tool in ListGroupTool::ALL {
+            assert!(f.dave.ui_tool_available(tool.name()), "{tool:?}");
+            assert_eq!(ListGroupTool::from_name(tool.name()), Some(tool));
+        }
+        assert_eq!(
+            f.dave.collapse_state.grouping(),
+            Grouping::PROJECT_WORKSPACE
+        );
+
+        let grouping = answered_grouping(&mut f, LIST_GROUP, json!({"by": "board"}));
+        assert_eq!(
+            grouping,
+            Grouping {
+                by: GroupBy::Board,
+                sub: GroupBy::Workspace,
+            }
+        );
+
+        let grouping = answered_grouping(&mut f, LIST_SUBGROUP, json!({"by": "epic"}));
+        assert_eq!(grouping, Grouping::BOARD_EPIC);
+
+        let grouping = answered_grouping(&mut f, LIST_SUBGROUP, json!({"by": "cwd"}));
+        assert_eq!(grouping.sub, GroupBy::Workspace, "cwd is workspace");
+        let grouping = answered_grouping(&mut f, LIST_GROUP, json!({"by": " Status "}));
+        assert_eq!(grouping.by, GroupBy::Status);
+
+        let specs = f.dave.ui_tools();
+        for tool in ListGroupTool::ALL {
+            let spec = specs
+                .iter()
+                .find(|spec| spec.name() == tool.name())
+                .unwrap_or_else(|| panic!("{} is listed", tool.name()));
+            let ToolArgType::Enum(values) = spec.arguments()[0].typ() else {
+                panic!("`by` is an enum");
+            };
+            let names: Vec<_> = GroupBy::ALL.into_iter().map(GroupBy::name).collect();
+            assert_eq!(values, &names, "{} offers every dimension", tool.name());
+            assert!(spec.arguments()[0].is_required());
+        }
+    }
+
+    /// A name that is no dimension's, or arguments that aren't `{"by": ..}`,
+    /// error and leave the grouping alone; the unknown name's error lists
+    /// the dimensions there are.
+    #[test]
+    fn a_bad_grouping_errors_and_changes_nothing() {
+        let mut f = Fixture::new();
+        answered_grouping(&mut f, LIST_GROUP, json!({"by": "host"}));
+        let before = f.dave.collapse_state.grouping();
+
+        match f.call(LIST_GROUP, json!({"by": "colour"})) {
+            ToolOutcome::Error(err) => {
+                assert!(err.contains("colour"), "{err}");
+                for by in GroupBy::ALL {
+                    assert!(err.contains(by.name()), "{err} lists {by}");
+                }
+            }
+            _ => panic!("an unknown grouping is an error"),
+        }
+        for args in [
+            Value::Null,
+            json!({}),
+            json!("status"),
+            json!({"by": 3}),
+            json!({"by": "status", "sub": "epic"}),
+        ] {
+            assert!(
+                matches!(f.call(LIST_SUBGROUP, args.clone()), ToolOutcome::Error(_)),
+                "{args}"
+            );
+        }
+        assert_eq!(f.dave.collapse_state.grouping(), before);
+        assert_eq!(f.dave.session_manager.grouping(), before);
+    }
+
+    /// A grouping a tool set is saved, so a restarted Dave groups the same.
+    #[test]
+    fn a_tool_set_grouping_persists() {
+        use notedeck::timed_serializer::TimedSerializer;
+        use notedeck::{DataPath, DataPathType};
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_path = DataPath::new(dir.path());
+        let mut f = Fixture::over(TestDave::at(&data_path));
+        f.dave.collapse_serializer = TimedSerializer::new(
+            &data_path,
+            DataPathType::Setting,
+            "collapse_state.json".to_owned(),
+        )
+        .with_delay(std::time::Duration::ZERO);
+
+        answered_grouping(&mut f, LIST_GROUP, json!({"by": "status"}));
+        answered_grouping(&mut f, LIST_SUBGROUP, json!({"by": "host"}));
+        drop(f);
+
+        let restored = TestDave::at(&data_path);
+        assert_eq!(
+            restored.dave.collapse_state.grouping(),
+            Grouping {
+                by: GroupBy::Status,
+                sub: GroupBy::Host,
+            }
+        );
     }
 
     /// `dd`, `v`, `n`, `q` and `l`, as tools, do what their keys do.

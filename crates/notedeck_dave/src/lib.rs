@@ -1867,6 +1867,7 @@ impl notedeck::App for Dave {
         let mut specs = ui_tools::DaveUiTool::specs();
         specs.push(ui_tools::session_issue_spec());
         specs.push(ui_tools::spawn_session_spec());
+        specs.extend(ui_tools::ListGroupTool::ALL.map(ui_tools::ListGroupTool::spec));
         specs
     }
 
@@ -1886,6 +1887,22 @@ impl notedeck::App for Dave {
                 None => notedeck::ToolOutcome::Error("the active session has no issue".to_owned()),
             };
         }
+        // Grouping the session list sets persisted state, as the Display
+        // menu does, so it needs no window or normal mode either.
+        if let Some(tool) = ui_tools::ListGroupTool::from_name(name) {
+            return match tool.apply(args, self.collapse_state.grouping()) {
+                Ok(grouping) => {
+                    self.set_session_grouping(grouping);
+                    // A socket call answered with data wakes no frame, so
+                    // an idle window would keep drawing the old sections.
+                    if let Some(egui) = ctx.egui {
+                        egui.request_repaint();
+                    }
+                    notedeck::ToolOutcome::Data(ui_tools::grouping_answer(grouping))
+                }
+                Err(err) => notedeck::ToolOutcome::Error(err),
+            };
+        }
         // Spawning needs no window either: `--headless` serves it, unless
         // this Dave is no host to run the session.
         if name == ui_tools::SPAWN_SESSION {
@@ -1903,14 +1920,18 @@ impl notedeck::App for Dave {
         self.run_ui_tool(name, args, egui_ctx)
     }
 
-    /// `dave_session_issue` whenever the active session has an issue, in any
-    /// mode; the others as [`ui_tools::available`] says.
+    /// `dave_session_issue` whenever the active session has an issue, and
+    /// the session-list grouping tools always, in any mode; the others as
+    /// [`ui_tools::available`] says.
     fn ui_tool_available(&self, name: &str) -> bool {
         if name == ui_tools::SESSION_ISSUE {
             return self.active_issue().is_some();
         }
         if name == ui_tools::SPAWN_SESSION {
             return self.host;
+        }
+        if ui_tools::ListGroupTool::from_name(name).is_some() {
+            return true;
         }
         ui_tools::DaveUiTool::from_name(name)
             .is_some_and(|tool| ui_tools::available(tool, self.normal_view()))

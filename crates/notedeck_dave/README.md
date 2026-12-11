@@ -166,7 +166,8 @@ Dave is structured around several key components:
 6. **Tools System** - Provides structured ways for the AI to interact with Nostr data
 7. **Auto-Accept Rules** - Configurable permission auto-approval
 8. **Spawn Tool** - `dave_spawn_session`, which the chrome calls for external spawn requests on notedeck's socket
-9. **Session Discovery** - Finds resumable Claude sessions from `~/.claude/projects/`
+9. **Grouping Tools** - `dave_list_group` / `dave_list_subgroup` (`{"by": "status"}`), which set the session list's grouping and sub-grouping as its Display menu does, in any mode
+10. **Session Discovery** - Finds resumable Claude sessions from `~/.claude/projects/`
 
 ## Getting Started
 
