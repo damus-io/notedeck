@@ -77,6 +77,7 @@ enum AddColumnOption {
     Algo(AlgoOption),
     Notification(PubkeySource),
     Contacts(PubkeySource),
+    Highlights(PubkeySource),
     UndecidedHashtag,
     UndecidedIndividual,
     ExternalIndividual,
@@ -177,6 +178,9 @@ impl AddColumnOption {
             AddColumnOption::UndecidedNotification => AddColumnResponse::UndecidedNotification,
             AddColumnOption::Contacts(pk_src) => AddColumnResponse::Timeline(
                 TimelineKind::contact_list(*pk_src.as_pubkey(&cur_account.key.pubkey)),
+            ),
+            AddColumnOption::Highlights(pk_src) => AddColumnResponse::Timeline(
+                TimelineKind::Highlights(*pk_src.as_pubkey(&cur_account.key.pubkey)),
             ),
             AddColumnOption::ExternalNotification => AddColumnResponse::ExternalNotification,
             AddColumnOption::UndecidedHashtag => AddColumnResponse::Hashtag,
@@ -619,6 +623,11 @@ impl<'a> AddColumnView<'a> {
     }
 
     fn get_base_options(&mut self, ui: &mut Ui) -> Vec<ColumnOptionData> {
+        let own = if self.cur_account.key.secret_key.is_some() {
+            PubkeySource::DeckAuthor
+        } else {
+            PubkeySource::Explicit(self.cur_account.key.pubkey)
+        };
         let mut vec = Vec::new();
         vec.push(ColumnOptionData {
             title: tr!(self.i18n, "Home", "Title for Home column"),
@@ -628,11 +637,7 @@ impl<'a> AddColumnView<'a> {
                 "Description for Home column"
             ),
             icon: app_images::home_image(),
-            option: AddColumnOption::Contacts(if self.cur_account.key.secret_key.is_some() {
-                PubkeySource::DeckAuthor
-            } else {
-                PubkeySource::Explicit(self.cur_account.key.pubkey)
-            }),
+            option: AddColumnOption::Contacts(own),
         });
         vec.push(ColumnOptionData {
             title: tr!(self.i18n, "Notifications", "Title for notifications column"),
@@ -663,6 +668,16 @@ impl<'a> AddColumnView<'a> {
             ),
             icon: app_images::hashtag_image(),
             option: AddColumnOption::UndecidedHashtag,
+        });
+        vec.push(ColumnOptionData {
+            title: tr!(self.i18n, "Highlights", "Title for highlights column"),
+            description: tr!(
+                self.i18n,
+                "See what your contacts highlight",
+                "Description for highlights column"
+            ),
+            icon: app_images::highlight_image(),
+            option: AddColumnOption::Highlights(own),
         });
         vec.push(ColumnOptionData {
             title: tr!(self.i18n, "Individual", "Title for individual user column"),

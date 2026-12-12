@@ -1,5 +1,6 @@
 pub mod contents;
 pub mod context;
+mod highlight;
 pub mod media;
 pub mod options;
 pub mod reply_description;
@@ -27,6 +28,7 @@ use egui::{Id, Pos2, Rect, Response, Sense};
 use nostrdb::{Ndb, Note, NoteKey, NoteMetadataEntryVariant, ProfileRecord, Transaction};
 use nostrdb_net::{KeypairUnowned, NoteId, Pubkey};
 use notedeck::{
+    highlight::is_highlight,
     note::{NoteAction, NoteContext, NoteDetail, ReactAction, ZapAction},
     tr, AnyZapState, ContextSelection, NoteZapTarget, NoteZapTargetOwned, ZapTarget, Zaps,
 };
@@ -488,7 +490,8 @@ impl<'a, 'd> NoteView<'a, 'd> {
                             .reply
                             .borrow(self.note.tags());
 
-                        if note_reply.reply().is_none() {
+                        // A highlight's `e` tag names its source, not a parent.
+                        if note_reply.reply().is_none() || is_highlight(self.note) {
                             return;
                         }
 
@@ -595,7 +598,8 @@ impl<'a, 'd> NoteView<'a, 'd> {
                             .reply
                             .borrow(self.note.tags());
 
-                        if note_reply.reply().is_none() {
+                        // A highlight's `e` tag names its source, not a parent.
+                        if note_reply.reply().is_none() || is_highlight(self.note) {
                             return;
                         }
 

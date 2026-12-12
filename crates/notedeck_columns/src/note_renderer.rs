@@ -1,7 +1,8 @@
-//! Inline renderer for plain nostr notes (kind 1), contributed by the columns
-//! app to notedeck's [`KindRenderer`] registry so surfaces like the notebook can
-//! draw a referenced note using the same `NoteView` widget the timeline uses,
-//! and a list (the Cmd-K bar's search hits) can draw it as one compact row.
+//! Inline renderer for plain nostr notes (kind 1) and highlights (kind 9802),
+//! contributed by the columns app to notedeck's [`KindRenderer`] registry so
+//! surfaces like the notebook can draw a referenced note using the same
+//! `NoteView` widget the timeline uses, and a list (the Cmd-K bar's search
+//! hits) can draw it as one compact row.
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{FontFamily, FontId, Sense};
@@ -29,9 +30,10 @@ const ROW_TEXT_SIZE: f32 = 13.0;
 /// The size of a row's timestamp.
 const ROW_SMALL_SIZE: f32 = 12.0;
 
-/// Renders a kind-1 nostr note inline via notedeck_ui's [`NoteView`], in a
-/// compact preview style (framed, small pfp, no action bar). Registered into
-/// [`notedeck::KindRendererRegistry`] at app startup.
+/// Renders a kind-1 nostr note or a kind-9802 highlight inline via
+/// notedeck_ui's [`NoteView`], in a compact preview style (framed, small pfp,
+/// no action bar). Registered into [`notedeck::KindRendererRegistry`] at app
+/// startup.
 pub struct NoteKindRenderer;
 
 impl KindRenderer for NoteKindRenderer {
@@ -44,7 +46,7 @@ impl KindRenderer for NoteKindRenderer {
     }
 
     fn kinds(&self) -> &'static [u32] {
-        &[1]
+        &[1, notedeck::HIGHLIGHT_KIND]
     }
 
     fn render(

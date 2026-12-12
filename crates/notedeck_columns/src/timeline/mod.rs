@@ -12,8 +12,9 @@ use crate::{
 };
 
 use notedeck::{
-    contacts::{hybrid_contacts_filter, hybrid_last_per_pubkey_filter},
+    contacts::{hybrid_contacts_filter, hybrid_highlights_filter, hybrid_last_per_pubkey_filter},
     filter::{self},
+    highlight::is_highlight,
     is_future_timestamp, tr, unix_time_secs, Accounts, CachedNote, ContactState, FilterError,
     FilterState, Localization, NoteCache, NoteRef, ScopedSubApi,
 };
@@ -91,8 +92,10 @@ impl ViewFilter {
         }
     }
 
+    /// Top-level posts: reposts, highlights (whose `e` tag names a source,
+    /// not a parent), and notes that aren't replies.
     pub fn filter_notes(cache: &CachedNote, note: &Note) -> bool {
-        note.kind() == 6 || !cache.reply.borrow(note.tags()).is_reply()
+        note.kind() == 6 || is_highlight(note) || !cache.reply.borrow(note.tags()).is_reply()
     }
 
     fn identity(_cache: &CachedNote, _note: &Note) -> bool {
@@ -100,7 +103,7 @@ impl ViewFilter {
     }
 
     fn notes_and_replies(_cache: &CachedNote, note: &Note) -> bool {
-        note.kind() == 1 || note.kind() == 6
+        note.kind() == 1 || note.kind() == 6 || is_highlight(note)
     }
 
     fn mentions_only(cache: &CachedNote, note: &Note) -> bool {
@@ -903,7 +906,8 @@ pub(crate) fn is_timeline_ready(
 
     let note_key = match &timeline.kind {
         TimelineKind::List(ListKind::Contact(_))
-        | TimelineKind::Algo(AlgoTimeline::LastPerPubkey(ListKind::Contact(_))) => {
+        | TimelineKind::Algo(AlgoTimeline::LastPerPubkey(ListKind::Contact(_)))
+        | TimelineKind::Highlights(_) => {
             let ContactState::Received {
                 contacts: _,
                 note_key,
@@ -944,7 +948,10 @@ pub(crate) fn is_timeline_ready(
         let txn = Transaction::new(ndb).expect("txn");
         let note = ndb.get_note_by_key(&txn, note_key).expect("note");
         let add_pk = timeline.kind.pubkey().map(|pk| pk.bytes());
-        hybrid_contacts_filter(&note, add_pk, with_hashtags)
+        match &timeline.kind {
+            TimelineKind::Highlights(_) => hybrid_highlights_filter(&note, add_pk),
+            _ => hybrid_contacts_filter(&note, add_pk, with_hashtags),
+        }
     };
 
     // TODO: into_follow_filter is hardcoded to contact lists, let's generalize
@@ -995,7 +1002,7 @@ mod tests {
     use super::*;
     use enostr::{FullKeypair, NormRelayUrl};
     use nostrdb::{NoteBuilder, Transaction};
-    use notedeck::{Accounts, Notedeck, ScopedSubApi};
+    use notedeck::{Accounts, Notedeck, ScopedSubApi, HIGHLIGHT_KIND};
     use notedeck_testing::fixtures::TempNdb;
     use serde_json::Value;
     use tempfile::TempDir;
@@ -1121,6 +1128,62 @@ mod tests {
         timeline.insert_new(&txn, &ndb, &mut note_cache, &[note_ref]);
 
         assert_eq!(timeline.all_or_any_entries().len(), 1);
+    }
+
+    /// A highlight joins a profile timeline as a top-level post in both the
+    /// Notes and Notes & Replies tabs. Its `e` tag names the note it quotes,
+    /// which NIP-10 would otherwise read as a reply and drop from Notes.
+    #[test]
+    fn highlights_are_top_level_timeline_posts() {
+        let TempNdb { dir: _dir, ndb } = TempNdb::new();
+        let author = FullKeypair::generate();
+        let secret = author.secret_key.secret_bytes();
+
+        let source = NoteBuilder::new()
+            .kind(1)
+            .content("a note worth quoting")
+            .created_at(1)
+            .sign(&secret)
+            .build()
+            .expect("source note");
+        let highlight = NoteBuilder::new()
+            .kind(HIGHLIGHT_KIND)
+            .content("worth quoting")
+            .created_at(2)
+            .start_tag()
+            .tag_str("e")
+            .tag_id(source.id())
+            .sign(&secret)
+            .build()
+            .expect("highlight note");
+        for note in [&source, &highlight] {
+            ndb.process_client_event(&note.json().expect("note json"))
+                .expect("ingest note");
+        }
+        let source_ref =
+            wait_for_note_ref(&ndb, &Filter::new().ids([source.id()]).limit(1).build());
+        let highlight_ref =
+            wait_for_note_ref(&ndb, &Filter::new().ids([highlight.id()]).limit(1).build());
+
+        let txn = Transaction::new(&ndb).expect("txn");
+        let filter = Filter::new()
+            .authors([author.pubkey.bytes()])
+            .kinds([1, HIGHLIGHT_KIND as u64])
+            .limit(20)
+            .build();
+        let mut timeline = Timeline::new(
+            TimelineKind::profile(author.pubkey),
+            FilterState::ready(vec![filter]),
+            TimelineTab::full_tabs(),
+        );
+        let mut note_cache = NoteCache::default();
+
+        timeline.insert_new(&txn, &ndb, &mut note_cache, &[source_ref, highlight_ref]);
+
+        for view in [ViewFilter::Notes, ViewFilter::NotesAndReplies] {
+            let units = &timeline.view(view).expect("tab").units;
+            assert_eq!(units.len(), 2, "{view:?} holds the note and its highlight");
+        }
     }
 
     #[test]
@@ -1264,7 +1327,7 @@ mod tests {
                 TimelineKind::profile(pk),
                 vec![Filter::new()
                     .authors([pk.bytes()])
-                    .kinds([1, 6, 0, 3])
+                    .kinds([1, 6, HIGHLIGHT_KIND as u64, 0, 3])
                     .limit(20)
                     .build()],
             ),

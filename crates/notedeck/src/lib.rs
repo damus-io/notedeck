@@ -16,6 +16,7 @@ pub mod filter;
 pub mod fonts;
 mod frame_history;
 pub mod fuzzy;
+pub mod highlight;
 pub mod i18n;
 mod imgcache;
 pub mod jobs;
@@ -107,6 +108,7 @@ pub use error::{show_one_error_message, Error, FilterError, ZapError};
 pub use events::{EventBus, EventSource};
 pub use filter::{FilterState, UnifiedSubscription};
 pub use fonts::NamedFontFamily;
+pub use highlight::{Highlight, HighlightAddress, HighlightSource, HIGHLIGHT_KIND};
 pub use i18n::{CacheStats, FluentArgs, FluentValue, LanguageIdentifier, Localization};
 pub use imgcache::{
     Animation, GifState, GifStateMap, ImageFrame, Images, LatestTexture, MediaCache,

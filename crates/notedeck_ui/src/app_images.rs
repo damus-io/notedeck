@@ -109,6 +109,10 @@ pub fn filled_zap_image() -> Image<'static> {
     Image::new(include_image!("../../../assets/icons/filled_zap_icon.svg"))
 }
 
+pub fn highlight_image() -> Image<'static> {
+    Image::new(include_image!("../../../assets/icons/highlight.svg"))
+}
+
 pub fn hashtag_image() -> Image<'static> {
     Image::new(include_image!("../../../assets/icons/hashtag_icon_4x.png"))
 }

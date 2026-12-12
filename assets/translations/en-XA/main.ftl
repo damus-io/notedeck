@@ -520,6 +520,18 @@ Headway_b5c8 = {"["}Héàdwày{"]"}
 # Dave session inspector files: hide an output log's last lines
 Hide_f1d5 = {"["}Hídé{"]"}
 
+# Source line under a highlight whose source is a nostr note
+Highlighted_from_a_note_7ab6 = {"["}Híghlíghtéd fróm à ñóté{"]"}
+
+# Source line under a highlight whose source article hasn't loaded
+Highlighted_from_an_article_3d60 = {"["}Híghlíghtéd fróm àñ àrtíçlé{"]"}
+
+# Title for highlights column
+Highlights_03b8 = {"["}Híghlíghts{"]"}
+
+# Column title for highlights feed
+Highlights_ffe9 = {"["}Híghlíghts{"]"}
+
 # Title for Home column
 Home_8c19 = {"["}Hómé{"]"}
 
@@ -895,6 +907,9 @@ Open_e932 = {"["}Ópéñ{"]"}
 # Button label to open email client
 Open_Email_25e9 = {"["}Ópéñ Émàíl{"]"}
 
+# Hover text on a highlight that opens its source in the Boris reader
+Open_in_Boris_a6e1 = {"["}Ópéñ íñ Bórís{"]"}
+
 # Universal search: subtitle of the row opening a hashtag's timeline
 Open_timeline_287c = {"["}Ópéñ tímélíñé{"]"}
 
@@ -1167,6 +1182,9 @@ See_notes_from_your_contacts_ac16 = {"["}Séé ñótés fróm yóúr çóñtàç
 
 # Description for universe column
 See_the_whole_nostr_universe_7694 = {"["}Séé thé whólé ñóstr úñívérsé{"]"}
+
+# Description for highlights column
+See_what_your_contacts_highlight_e381 = {"["}Séé whàt yóúr çóñtàçts híghlíght{"]"}
 
 # Key hints under Dave's /model list of models
 select___Enter_switch___Esc_back_to_commands_f457 = {"["}↑↓ séléçt · Éñtér swítçh · Ésç bàçk tó çómmàñds{"]"}

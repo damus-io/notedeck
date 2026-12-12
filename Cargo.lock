@@ -7617,6 +7617,7 @@ dependencies = [
  "tracing",
  "unic-langid",
  "url",
+ "urlencoding",
  "uuid",
  "zip 2.4.2",
 ]
@@ -8093,6 +8094,7 @@ dependencies = [
  "notedeck_testing",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "poll-promise",
  "pollster 0.4.0",
  "profiling",

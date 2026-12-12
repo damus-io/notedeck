@@ -5,6 +5,7 @@ use crate::{
 };
 use egui::{Color32, Hyperlink, Label, RichText};
 use nostrdb::{BlockType, Mention, Note, NoteKey, Transaction};
+use notedeck::highlight::{is_highlight, Highlight};
 use notedeck::Localization;
 use notedeck::RenderableMedia;
 use notedeck::{time_format, update_imeta_blurhashes, NoteCache, NoteContext, NotedeckTextStyle};
@@ -76,7 +77,7 @@ pub fn render_note_preview(
 ) -> NoteResponse {
     let note = if let Ok(note) = note_context.ndb.get_note_by_id(txn, id) {
         // TODO: support other preview kinds
-        if note.kind() == 1 {
+        if note.kind() == 1 || is_highlight(&note) {
             note
         } else {
             return NoteResponse::new(ui.colored_label(
@@ -115,7 +116,14 @@ fn render_note_contents(
     note: &Note,
     options: NoteOptions,
 ) -> NoteResponse {
-    let response = render_undecorated_note_contents(ui, note_context, txn, note, options);
+    // A highlight's content is a quoted passage, not text of the author's own,
+    // so it gets its own layout rather than the note-body block renderer.
+    let response = match Highlight::from_note(note) {
+        Some(highlight) => {
+            super::highlight::highlight_ui(ui, note_context, txn, note, &highlight, options)
+        }
+        None => render_undecorated_note_contents(ui, note_context, txn, note, options),
+    };
 
     ui.horizontal_wrapped(|ui| {
         note_bottom_metadata_ui(
@@ -465,7 +473,7 @@ fn flush_pending_refs(
     pending.clear();
 }
 
-fn rot13(input: &str) -> String {
+pub(super) fn rot13(input: &str) -> String {
     input
         .chars()
         .map(|c| {
