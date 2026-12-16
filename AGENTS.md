@@ -22,6 +22,14 @@ running, and signs as that notedeck's account.
   the session transcript for in-progress work, not just finished work. Find your
   ref with `echo "$AGENTIUM_SESSION"` — see the `agentium` skill
   (`.claude/skills/agentium/SKILL.md`) for the fallback when that's unset.
+  If you are a Dave agentic session, once the card exists and work on it
+  starts in this session, title the session with the card's full ref and link
+  it to the card, so Dave's session list draws the row as the card's live chip
+  and `nd agentium show` names the card: `nd agentium rename
+  "$AGENTIUM_SESSION" headway:<board>/<word-id>` and `nd agentium link
+  "$AGENTIUM_SESSION" headway:<board>/<word-id>`. A session spawned for the
+  card with `--title`/`--issue-url` has both already; the commands then say
+  `(already)`.
 - **Task breakdown**: Use one card per unit of work; `desc`/`label` for detail.
 - **When done with the work**: Always commit your changes (see Committing
   below), then record the commit on the card with `nd headway review <card>`, run

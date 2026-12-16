@@ -151,14 +151,14 @@ terminal width); piped frames aren't clipped. **An agent should use `--once`**
 
 ## Selecting a session
 
-`show`, `log`, `resume`, `send`, `interrupt`, `approve`/`deny`, `mode`, and
-`link`/`unlink` take a **session selector** —
+`show`, `log`, `resume`, `send`, `interrupt`, `approve`/`deny`, `mode`,
+`link`/`unlink` and `rename` take a **session selector** —
 any of: the raw `claude_session_id` (d-tag), the `cli_session_id`, an
 `agentium:<word-id>` ref (with or without the `agentium:` prefix), a unique id
-prefix, or a unique title substring. For `show` and `log` the selector is
-**optional** and defaults to `$AGENTIUM_SESSION`, so an agent running inside a
-session can address itself (the commands that act on a session always require
-an explicit selector):
+prefix, or a unique title substring. For `show`, `log` and `rename` the
+selector is **optional** and defaults to `$AGENTIUM_SESSION`, so an agent
+running inside a session can address itself (the other commands that act on a
+session always require an explicit selector):
 
 ```bash
 nd agentium show                    # this session (via $AGENTIUM_SESSION)
@@ -570,6 +570,37 @@ nd agentium unlink agentium:maple-river-canyon
 - Linking to the issue it already has publishes nothing and says `(already)`.
 - A deleted session is refused (no host republishes it); `resume` it first.
 - `--json`: one line `{session, issue_url, event_id, unchanged}`.
+
+## `rename` — title a session
+
+`rename [<session>] <title>` sets a **live** session's title: its sticky
+`custom_title`, the same name a rename in Dave gives it, which later messages
+don't replace. The session defaults to your own (`$AGENTIUM_SESSION`), so a
+lone argument is the title.
+
+```bash
+nd agentium rename headway:dave/<word-id>                   # this session
+nd agentium rename "$AGENTIUM_SESSION" headway:dave/<word-id>
+nd agentium rename agentium:maple-river-canyon "Fix the relay reconnect"
+nd agentium rename agentium:maple-river-canyon ""            # clear the title
+```
+
+- **Starting work on a card mid-session?** Title the session with the card's
+  full ref and link it, so Dave's session list draws the row as the card's live
+  chip and `show` names the card:
+  `nd agentium rename "$AGENTIUM_SESSION" headway:<board>/<word-id>` then
+  `nd agentium link "$AGENTIUM_SESSION" headway:<board>/<word-id>`. A session
+  spawned with `--title`/`--issue-url` for the card has both already.
+- An **empty** (or all-space) title clears the name, so the session shows the
+  title derived from its conversation again.
+- Like `link`, it publishes a kind-1988 `set_title` command the host applies and
+  republishes, waits up to 10s for that republish, and **fails** when none
+  comes: the host is offline (it applies the command when it next syncs) or runs
+  a Dave build from before `rename` (which ignores it — rebuild the host).
+- Renaming to the title it already has publishes nothing and says `(already)`.
+- A deleted session is refused; `resume` it first.
+- `--json`: one line `{session, title, event_id, unchanged}`; `title` is null
+  when cleared.
 
 ## `config` — manage run configs
 

@@ -1,5 +1,6 @@
 //! The `agentium` CLI's control cases (`send`, `spawn`, `resume`,
-//! `interrupt`, `approve`/`deny`, `mode`, `link`/`unlink`, `config`), ported
+//! `interrupt`, `approve`/`deny`, `mode`, `link`/`unlink`, `rename`,
+//! `config`), ported
 //! to the tools that replace it. Each call runs through the registry against
 //! the same fresh-account notedeck as the reads, and the test reads back the
 //! event the call published from nostrdb, where the engine's PNS ingest left
@@ -455,6 +456,88 @@ fn link_refuses_a_bare_word_id_and_unlink_of_an_unlinked_session_is_a_no_op() {
 }
 
 // ---------------------------------------------------------------------------
+// rename
+// ---------------------------------------------------------------------------
+
+/// `rename` publishes a set-title command and succeeds only once the host
+/// republishes the session under the new name; here the test plays the host.
+/// Renaming it to the same title again publishes nothing.
+#[test]
+fn rename_waits_for_the_host_to_republish() {
+    let mut live = sessions();
+    let title = "headway:dave/some-card-ref";
+    let notedeck::Started::Pending(pending) = live.start(
+        "agentium_rename",
+        json!({ "session": WORKING, "title": title }),
+    ) else {
+        panic!("a rename that changes something waits for the host");
+    };
+    live.expect(1);
+    let commands = live.conversation(WORKING, "set_title");
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].tag("custom_title"), Some(title));
+
+    live.state_at(
+        WORKING,
+        "working",
+        now_secs() + 5,
+        &[["custom_title", title]],
+    );
+    let done = pending.run();
+    let json = done.result.expect("the host answered");
+    assert_eq!(json["title"], title);
+    assert_eq!(json["unchanged"], false);
+    assert_event_id(&json);
+    assert_eq!(
+        done.text.as_deref(),
+        Some(format!("renamed {} to {title}\n", uri(WORKING)).as_str())
+    );
+
+    let again = live.call(
+        "agentium_rename",
+        json!({ "session": WORKING, "title": title }),
+    );
+    assert_eq!(again.json["unchanged"], true);
+    assert!(again.json["event_id"].is_null());
+    assert!(again.text.ends_with("(already)\n"), "{}", again.text);
+}
+
+/// An empty title clears the name: on a session that has none it is a no-op,
+/// and on a named one it publishes an empty `custom_title`, which the host
+/// reads as a clear. A rename with no session (no `$AGENTIUM_SESSION`) or of a
+/// deleted one is refused.
+#[test]
+fn rename_clears_on_an_empty_title_and_refuses_no_session() {
+    let mut live = sessions();
+    let done = live.call("agentium_rename", json!({ "session": IDLE, "title": "  " }));
+    assert_eq!(done.json["unchanged"], true);
+    assert!(done.json["title"].is_null());
+    assert_eq!(
+        done.text,
+        format!("cleared {}'s title (already)\n", uri(IDLE))
+    );
+
+    live.state_at(IDLE, "idle", now_secs() + 5, &[["custom_title", "Named"]]);
+    let notedeck::Started::Pending(_pending) =
+        live.start("agentium_rename", json!({ "session": IDLE, "title": "" }))
+    else {
+        panic!("clearing a name waits for the host");
+    };
+    live.expect(1);
+    let commands = live.conversation(IDLE, "set_title");
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].tag("custom_title"), Some(""));
+
+    let err = live
+        .try_call("agentium_rename", json!({ "title": "x" }))
+        .unwrap_err();
+    assert!(err.contains("AGENTIUM_SESSION"), "{err}");
+    assert!(live
+        .try_call("agentium_rename", json!({ "session": GONE, "title": "x" }))
+        .is_err());
+}
+
+// ---------------------------------------------------------------------------
 // spawn
 // ---------------------------------------------------------------------------
 
@@ -763,6 +846,7 @@ fn control_tools_have_their_command_paths() {
         ("agentium mode", false),
         ("agentium link", false),
         ("agentium unlink", false),
+        ("agentium rename", false),
         ("agentium config list", true),
         ("agentium config show", true),
         ("agentium config add", false),

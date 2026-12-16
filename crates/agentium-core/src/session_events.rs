@@ -2622,6 +2622,67 @@ pub fn decode_set_issue(content: &str) -> Option<Option<String>> {
     }
 }
 
+/// The `role` of a kind-1988 set-title command (see [`build_set_title_event`]).
+pub const SET_TITLE_ROLE: &str = "set_title";
+
+/// Build a kind-1988 command event that renames a session, or clears its name.
+///
+/// The title is the session's sticky `custom_title`, part of its kind-31988
+/// state, which only the session's host publishes for a session it runs. This
+/// command asks the host to set it: the host subscribes for these
+/// (`role = "set_title"`, `t = ai-command`), sets the session's `custom_title`
+/// and republishes its state, as a rename in the Dave UI does.
+///
+/// The title rides a `custom_title` tag, as on the spawn command. `Some` with
+/// text renames; `None` or an empty title writes the tag empty, which clears
+/// the name so the session shows its derived title again. [`decode_set_title`]
+/// reads it back.
+pub fn build_set_title_event(
+    title: Option<&str>,
+    session_id: &str,
+    threading: &mut ThreadingState,
+    secret_key: &[u8; 32],
+) -> Result<BuiltEvent, EventBuildError> {
+    let now_ms = now_millis();
+    let mut builder = init_note_builder(AI_CONVERSATION_KIND, "{}", Some(now_ms / 1000));
+
+    builder = builder.start_tag().tag_str("d").tag_str(session_id);
+
+    // Ordering tags: `ms` sub-second (primary tiebreak), `seq` monotonic index.
+    // Every kind-1988 conversation event carries a `seq` — see the
+    // `no_conversation_event_is_seqless` invariant test.
+    builder = stamp_ms_tag(builder, Some(now_ms));
+    let seq_str = threading.seq.to_string();
+    builder = builder.start_tag().tag_str("seq").tag_str(&seq_str);
+
+    builder = builder
+        .start_tag()
+        .tag_str("custom_title")
+        .tag_str(title.unwrap_or_default());
+    builder = builder.start_tag().tag_str("role").tag_str(SET_TITLE_ROLE);
+    builder = builder
+        .start_tag()
+        .tag_str("source")
+        .tag_str("notedeck-dave");
+    builder = builder.start_tag().tag_str("t").tag_str("ai-conversation");
+    builder = builder.start_tag().tag_str("t").tag_str("ai-command");
+
+    let event = finalize_built_event(builder, secret_key, AI_CONVERSATION_KIND)?;
+    threading.record(None, event.note_id, false);
+    Ok(event)
+}
+
+/// Decode a set-title command (see [`build_set_title_event`]).
+///
+/// `Some(Some(title))` renames the session, `Some(None)` clears its name (an
+/// empty `custom_title` tag), and `None` means the command carries no
+/// `custom_title` tag at all, which the host ignores rather than reading as a
+/// clear, so a malformed command can't silently drop a name.
+pub fn decode_set_title(note: &nostrdb::Note) -> Option<Option<String>> {
+    let title = get_tag_value(note, "custom_title")?;
+    Some((!title.is_empty()).then(|| title.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3472,6 +3533,12 @@ mod tests {
             assert_has_seq(&set_issue.note_json);
         }
 
+        // Set-title command, both renaming and clearing.
+        for title in [Some("headway:dave/some-card"), None] {
+            let set_title = build_set_title_event(title, session_id, &mut threading, &sk).unwrap();
+            assert_has_seq(&set_title.note_json);
+        }
+
         // Subagent lifecycle note.
         let subagent = build_subagent_event(
             &crate::messages::SubagentInfo::running("t", "d", "Explore"),
@@ -3554,6 +3621,58 @@ mod tests {
         assert_eq!(decode_set_issue("{}"), None);
         assert_eq!(decode_set_issue("not json"), None);
         assert_eq!(decode_set_issue(r#"{"issue_url":3}"#), None);
+    }
+
+    /// A set-title command round-trips through [`decode_set_title`]: a title
+    /// renames, `None` or an empty title clears, and either way it is a tagged
+    /// ai-command. A command without the tag decodes to `None`, never a clear.
+    #[tokio::test]
+    async fn set_title_event_round_trips_rename_and_clear() {
+        use nostrdb::{IngestMetadata, Ndb, Transaction};
+        use tempfile::TempDir;
+
+        let sk = test_secret_key();
+        let mut threading = ThreadingState::new();
+        let rename = build_set_title_event(
+            Some("headway:dave/wall-harsh-hip"),
+            "s",
+            &mut threading,
+            &sk,
+        )
+        .unwrap();
+        assert_eq!(rename.kind, AI_CONVERSATION_KIND);
+        assert!(rename.note_json.contains(r#"["role","set_title"]"#));
+        assert!(rename.note_json.contains(r#"["t","ai-command"]"#));
+        assert!(rename.note_json.contains(r#"["d","s"]"#));
+        let clear = build_set_title_event(None, "s", &mut threading, &sk).unwrap();
+        let empty = build_set_title_event(Some(""), "s", &mut threading, &sk).unwrap();
+        // An interrupt has no `custom_title` tag: not a set-title payload.
+        let untagged = build_interrupt_event("s", &mut threading, &sk).unwrap();
+
+        let tmp_dir = TempDir::new().unwrap();
+        let ndb = Ndb::new(tmp_dir.path().to_str().unwrap(), &test_config()).unwrap();
+        let filter = nostrdb::Filter::new()
+            .kinds([AI_CONVERSATION_KIND as u64])
+            .build();
+        for event in [&rename, &clear, &empty, &untagged] {
+            let sub_id = ndb.subscribe(std::slice::from_ref(&filter)).unwrap();
+            ndb.process_event_with(&event.to_event_json(), IngestMetadata::new().client(true))
+                .expect("ingest failed");
+            let _keys = ndb.wait_for_notes(sub_id, 1).await.unwrap();
+        }
+
+        let txn = Transaction::new(&ndb).unwrap();
+        let decoded = |event: &BuiltEvent| {
+            let note = ndb.get_note_by_id(&txn, &event.note_id).unwrap();
+            decode_set_title(&note)
+        };
+        assert_eq!(
+            decoded(&rename),
+            Some(Some("headway:dave/wall-harsh-hip".to_string()))
+        );
+        assert_eq!(decoded(&clear), Some(None));
+        assert_eq!(decoded(&empty), Some(None));
+        assert_eq!(decoded(&untagged), None);
     }
 
     #[test]

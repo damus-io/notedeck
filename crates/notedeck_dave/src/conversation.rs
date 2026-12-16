@@ -51,6 +51,8 @@ impl Dave {
     /// - `permission_response`: route through oneshot channel (first-response-wins)
     /// - `set_permission_mode`: apply mode change locally
     /// - `interrupt`: abort the session's in-flight turn on the local backend
+    /// - `set_issue`: link the session to an issue, or clear its link
+    /// - `set_title`: rename the session, or clear its name
     ///
     /// Returns the backend applications (mode changes and interrupts) that
     /// [`Self::apply_remote_conversation_actions`] forwards to each session's
@@ -144,6 +146,9 @@ impl Dave {
                 }
                 Some(session_events::SET_ISSUE_ROLE) => {
                     handle_remote_set_issue(&note, session);
+                }
+                Some(session_events::SET_TITLE_ROLE) => {
+                    handle_remote_set_title(&note, session);
                 }
                 _ => {}
             }
@@ -1049,6 +1054,28 @@ pub(crate) fn handle_remote_set_issue(note: &nostrdb::Note, session: &mut sessio
         issue_url,
     );
     session.details.issue_url = issue_url;
+    session.state_dirty = true;
+}
+
+/// Handle a remote set-title command (see
+/// [`build_set_title_event`](session_events::build_set_title_event)) on a
+/// local session: rename it, or clear its name so it shows its derived title.
+///
+/// The same apply as a rename in the UI (`Dave::rename_session`): the name is
+/// the sticky `custom_title`, which lives only in the session's kind-31988
+/// state, so marking the session dirty publishes it. A command without a
+/// `custom_title` tag is ignored rather than read as a clear.
+pub(crate) fn handle_remote_set_title(note: &nostrdb::Note, session: &mut session::ChatSession) {
+    let Some(title) = session_events::decode_set_title(note) else {
+        tracing::warn!("set_title command without a custom_title tag");
+        return;
+    };
+    tracing::info!(
+        "remote command: rename session {} to {:?}",
+        session.id,
+        title
+    );
+    session.details.custom_title = title;
     session.state_dirty = true;
 }
 
@@ -2345,6 +2372,59 @@ mod tests {
         store(&ndb, &clear).await;
         apply(&clear, &mut session);
         assert_eq!(session.details.issue_url, None);
+        assert!(session.state_dirty, "the clear must be republished");
+    }
+
+    /// A set-title command from another device (the `agentium rename` CLI)
+    /// renames a local session and marks it dirty, so the next state publish
+    /// carries the name; a clear command drops the name the same way.
+    #[tokio::test]
+    async fn remote_set_title_renames_and_clears_a_local_session() {
+        let sk = test_secret_key();
+        let tmp_dir = TempDir::new().unwrap();
+        let ndb = Ndb::new(tmp_dir.path().to_str().unwrap(), &test_config()).unwrap();
+
+        let mut session = session::ChatSession::new(
+            1,
+            PathBuf::from("/tmp"),
+            AiMode::Agentic,
+            BackendType::Claude,
+        );
+        session
+            .agentic
+            .as_mut()
+            .unwrap()
+            .set_event_id("set-title".to_string());
+        session.state_dirty = false;
+
+        let mut threading = ThreadingState::new();
+        let rename = session_events::build_set_title_event(
+            Some("headway:dave/wall-harsh-hip"),
+            "set-title",
+            &mut threading,
+            &sk,
+        )
+        .unwrap();
+        let clear =
+            session_events::build_set_title_event(None, "set-title", &mut threading, &sk).unwrap();
+        let apply = |evt: &session_events::BuiltEvent, session: &mut session::ChatSession| {
+            let txn = Transaction::new(&ndb).unwrap();
+            let note = ndb.get_note_by_id(&txn, &evt.note_id).unwrap();
+            handle_remote_set_title(&note, session);
+        };
+
+        store(&ndb, &rename).await;
+        apply(&rename, &mut session);
+        assert_eq!(
+            session.details.custom_title.as_deref(),
+            Some("headway:dave/wall-harsh-hip")
+        );
+        assert!(session.state_dirty, "the rename must be republished");
+
+        session.state_dirty = false;
+        store(&ndb, &clear).await;
+        apply(&clear, &mut session);
+        assert_eq!(session.details.custom_title, None);
         assert!(session.state_dirty, "the clear must be republished");
     }
 

@@ -937,6 +937,32 @@ impl Engine {
         Ok(built)
     }
 
+    /// Rename a session (`Some(title)`), or clear its name (`None` or an empty
+    /// title) so it shows its derived title again, on its host.
+    ///
+    /// The name is the session's sticky `custom_title`, in its kind-31988
+    /// state, which only the host publishes, so this publishes a kind-1988
+    /// set-title command (see
+    /// [`build_set_title_event`](crate::session_events::build_set_title_event))
+    /// that the host applies by setting the session's `custom_title` and
+    /// republishing its state. Returns the command so a caller can report its id.
+    pub fn set_custom_title(
+        &self,
+        session_id: &str,
+        title: Option<&str>,
+    ) -> Result<crate::session_events::BuiltEvent, EngineError> {
+        let mut threading = self.session_threading(session_id);
+        let built = crate::session_events::build_set_title_event(
+            title,
+            session_id,
+            &mut threading,
+            &self.seckey(),
+        )
+        .map_err(|e| EngineError::Build(e.to_string()))?;
+        self.publish_session_event(&built)?;
+        Ok(built)
+    }
+
     /// The 32-byte account secret that signs inner session events.
     fn seckey(&self) -> [u8; 32] {
         self.account.secret_key.secret_bytes()

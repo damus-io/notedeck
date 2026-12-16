@@ -1,6 +1,6 @@
 //! Data tools that drive agentium sessions — send a message, spawn, resume,
 //! interrupt, answer a permission request, change the mode, link an issue,
-//! and edit run configs — one per `agentium` CLI command, so
+//! rename, and edit run configs — one per `agentium` CLI command, so
 //! `nd agentium send|spawn|…` is that CLI.
 //!
 //! Each builds its event with an [embedded](agentium_core::Engine::embedded)
@@ -11,7 +11,7 @@
 //! Dave open, and the session's host — this machine's Dave or another's —
 //! picks the command up off its own subscription.
 //!
-//! `spawn --wait` and `link` wait for the host to answer. They are
+//! `spawn --wait`, `link` and `rename` wait for the host to answer. They are
 //! [`SlowTool`]s: the wait runs on the socket's worker thread, never on a
 //! frame.
 
@@ -52,10 +52,11 @@ use serde::{Deserialize, Serialize, Serializer};
 use super::{open_txn, SESSION_ENV, TOOL_CATEGORY};
 use crate::backend::BackendType;
 
-/// How long `link`/`unlink` waits for the host to republish the session with
-/// the new link before reporting that it hasn't. The host applies the command
-/// on its next frame and publishes the state on the same pass, so a live host
-/// answers well inside a second; the margin is for the relay round trip.
+/// How long `link`/`unlink`/`rename` waits for the host to republish the
+/// session with the change before reporting that it hasn't. The host applies
+/// the command on its next frame and publishes the state on the same pass, so
+/// a live host answers well inside a second; the margin is for the relay round
+/// trip.
 const LINK_CONFIRM: Duration = Duration::from_secs(10);
 
 /// Every control tool, ready to register.
@@ -70,6 +71,7 @@ pub(super) fn tools() -> Vec<RegisteredTool> {
         RegisteredTool::new(Mode),
         RegisteredTool::slow(Link { unlink: false }),
         RegisteredTool::slow(Link { unlink: true }),
+        RegisteredTool::slow(Rename),
         RegisteredTool::new(ConfigList),
         RegisteredTool::new(ConfigShow),
         RegisteredTool::new(ConfigAdd),
@@ -157,6 +159,8 @@ struct Target {
     status: String,
     /// The state's linked issue.
     issue_url: Option<String>,
+    /// The state's sticky name, when it has one.
+    custom_title: Option<String>,
 }
 
 impl Target {
@@ -166,6 +170,7 @@ impl Target {
             session_id: state.claude_session_id,
             status: state.status,
             issue_url: state.issue_url,
+            custom_title: state.custom_title.filter(|t| !t.is_empty()),
         }
     }
 }
@@ -1208,6 +1213,138 @@ impl SlowTool for Link {
         Some(match &out.issue_url {
             Some(issue) => format!("linked {} to {issue}{already}\n", out.session),
             None => format!("unlinked {}{already}\n", out.session),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// rename
+// ---------------------------------------------------------------------------
+
+/// `agentium_rename`: set or clear a live session's sticky title, as a rename
+/// in the Dave UI does.
+struct Rename;
+
+/// Arguments for [`Rename`].
+#[derive(Deserialize)]
+struct RenameArgs {
+    /// Left out, the caller's own session (`$AGENTIUM_SESSION`).
+    #[serde(default)]
+    session: Option<String>,
+    title: String,
+}
+
+/// [`Rename`]'s answer: `{session, title, event_id, unchanged}`; `title` is
+/// null when the name was cleared, `event_id` when nothing was published.
+#[derive(Serialize)]
+struct Renamed {
+    session: String,
+    title: Option<String>,
+    event_id: Option<String>,
+    unchanged: bool,
+}
+
+impl SlowTool for Rename {
+    type Args = RenameArgs;
+    type Output = Renamed;
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::new(
+            "agentium_rename",
+            "Rename a live agentium session, as renaming it in Dave does — its sticky title, which later messages don't replace — then wait for its host to republish the session with it, as `nd agentium rename` does. An empty title clears the name, so the session shows the title derived from its conversation again. A title that is a reference, e.g. `headway:<board>/<word-id>`, shows as that card's live chip. Answers `{session, title, event_id, unchanged}`.",
+            vec![
+                ToolArg::new(
+                    "session",
+                    ToolArgType::String,
+                    "The session: an `agentium:<word-id>` ref, a word-id, a session id or a unique prefix. Defaults to the session the caller runs inside, so `nd agentium rename <title>` renames your own.",
+                )
+                .positional()
+                .env(SESSION_ENV),
+                ToolArg::new(
+                    "title",
+                    ToolArgType::String,
+                    "The new title, e.g. `headway:<board>/<word-id>`. Empty (`\"\"`) clears it back to the derived title.",
+                )
+                .required(true)
+                .positional(),
+            ],
+        )
+        .titled("Rename agent session")
+        .command(&["agentium", "rename"])
+        .filed_under(TOOL_CATEGORY)
+    }
+
+    /// The title lives in the session's kind-31988 state, which only its
+    /// host publishes for a session it runs, so this publishes a set-title
+    /// command and the job waits for the republished state to carry the
+    /// change, as [`Link`] does. A session already so named publishes
+    /// nothing.
+    fn prepare(&self, cx: &mut ToolContext, args: Self::Args) -> Result<ToolJob<Renamed>, String> {
+        let Some(session) = args.session.as_deref().filter(|s| !s.is_empty()) else {
+            return Err(format!(
+                "name the session to rename: no session given, and ${SESSION_ENV} is unset"
+            ));
+        };
+        let title = Some(args.title.trim())
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        let writer = Writer::new(cx)?;
+        let target = writer.live(session, DeletedMiss::Running)?;
+        if target.custom_title == title {
+            let renamed = Renamed {
+                session: target.uri,
+                title,
+                event_id: None,
+                unchanged: true,
+            };
+            return Ok(Box::new(move || Ok(renamed)));
+        }
+
+        let watch = writer
+            .engine
+            .watch_sessions()
+            .map_err(|e| format!("watching the session list: {e:?}"))?;
+        let built = writer
+            .engine
+            .set_custom_title(&target.session_id, title.as_deref())
+            .map_err(|e| format!("renaming {}: {e:?}", target.uri))?;
+        let event_id = event_hex(&built);
+        let ndb = writer.engine.ndb().clone();
+        let author = writer.author;
+        Ok(Box::new(move || {
+            let landed = wait_for(watch, LINK_CONFIRM, || {
+                let txn = Transaction::new(&ndb).ok()?;
+                latest_valid_session_for_author(&ndb, &txn, &author, &target.session_id)
+                    .filter(|s| {
+                        s.custom_title.as_deref().filter(|t| !t.is_empty()) == title.as_deref()
+                    })
+                    .map(|_| ())
+            });
+            if landed.is_none() {
+                return Err(format!(
+                    "sent the command to {} (event {}…), but its host hasn't republished the \
+                     session within {}s. An offline host applies it when it next syncs; a host \
+                     running a Dave build from before `nd agentium rename` ignores it and needs \
+                     rebuilding.",
+                    target.uri,
+                    short_event(&event_id),
+                    LINK_CONFIRM.as_secs(),
+                ));
+            }
+            Ok(Renamed {
+                session: target.uri,
+                title,
+                event_id: Some(event_id),
+                unchanged: false,
+            })
+        }))
+    }
+
+    fn render(&self, out: &Renamed) -> Option<String> {
+        let already = if out.unchanged { " (already)" } else { "" };
+        Some(match &out.title {
+            Some(title) => format!("renamed {} to {title}{already}\n", out.session),
+            None => format!("cleared {}'s title{already}\n", out.session),
         })
     }
 }

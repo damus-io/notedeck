@@ -15,7 +15,10 @@
 //!   `--` ends the flags. A positional that declares an `x-nd-short` or
 //!   `x-nd-long` takes its flag as well as bare words: `label <card> a -l b`.
 //! - **Env fallback**: an argument left out is read from its `x-nd-env`
-//!   variable when that is set and not empty.
+//!   variable when that is set and not empty. An optional positional with
+//!   one takes a bare word only when the required positionals after it
+//!   leave one spare, so `agentium rename [<session>] <title>` reads a lone
+//!   word as the title and the session from the env.
 //! - **Caller-side kinds**, since the tool runs in notedeck and can't see
 //!   this shell: a `path` (`x-nd-kind`) is made absolute against nd's
 //!   working directory and canonicalized, so a missing one fails here, and
@@ -440,7 +443,21 @@ impl<'w> Line<'w> {
     fn pairs(&self, entry: &Entry, caller: &dyn Caller) -> Result<Vec<String>, String> {
         let mut given: Vec<Given> = Vec::new();
         let mut words = self.positionals.iter();
+        // The words left over once every required positional has one. An
+        // optional positional with an env fallback takes a word only from
+        // these, so `rename <title>` leaves `[<session>]` to the env and
+        // gives the one word to the title.
+        let mut spare = self
+            .positionals
+            .len()
+            .saturating_sub(entry.words_needed(self).count());
         for arg in entry.positionals() {
+            if !arg.required {
+                if spare == 0 && arg.env.is_some() {
+                    continue;
+                }
+                spare = spare.saturating_sub(1);
+            }
             let rest = arg.positional == Some(Slot::Rest);
             if rest && arg.client == Some(ClientKind::List) {
                 given.extend(words.by_ref().map(|w| Given::typed(arg, w)));
@@ -1811,6 +1828,56 @@ mod tests {
             panic!("no call");
         };
         assert_eq!(args["session"], json!("agentium:x"));
+    }
+
+    /// An optional positional with an env fallback gives a lone word to the
+    /// required positional after it and reads its own value from the env;
+    /// with a word to spare it takes the word as usual.
+    #[test]
+    fn an_env_positional_yields_a_lone_word_to_the_next() {
+        let tools = [tool(
+            "agentium_rename",
+            &["agentium", "rename"],
+            json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string", "description": "Which.", "x-nd-positional": 0, "x-nd-env": "AGENTIUM_SESSION"},
+                    "title": {"type": "string", "description": "The title.", "x-nd-positional": 1},
+                },
+                "required": ["title"],
+                "x-nd-order": ["session", "title"],
+            }),
+        )];
+        let env = [("AGENTIUM_SESSION", "agentium:gaze-cross-blossom")];
+        let args = |line: &[&str], env: &[(&str, &str)]| {
+            let caller = Fake {
+                env,
+                cwd: PathBuf::from("/"),
+                stdin: "",
+            };
+            let words: Vec<String> = line.iter().map(|w| (*w).to_owned()).collect();
+            match resolve(&tools, &words, false, &caller) {
+                Ok(Action::Call { args, .. }) => args,
+                other => panic!("{line:?}: {other:?}"),
+            }
+        };
+        assert_eq!(
+            args(&["agentium", "rename", "headway:dave/x"], &env),
+            json!({"session": "agentium:gaze-cross-blossom", "title": "headway:dave/x"})
+        );
+        assert_eq!(
+            args(
+                &["agentium", "rename", "agentium:y", "headway:dave/x"],
+                &env
+            ),
+            json!({"session": "agentium:y", "title": "headway:dave/x"})
+        );
+        // Outside a session the lone word is still the title; the tool says
+        // which session is missing.
+        assert_eq!(
+            args(&["agentium", "rename", "headway:dave/x"], &[]),
+            json!({"title": "headway:dave/x"})
+        );
     }
 
     /// The page says how each caller-side kind reads.

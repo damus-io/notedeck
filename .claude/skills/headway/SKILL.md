@@ -590,6 +590,24 @@ from any key, attributed to its signer, so the agent's comment is published
 plaintext and shows there too. A key that isn't the owner's can only comment;
 its edits, moves and cards never fold into the board.
 
+## Starting work on a card
+
+Move the card to In Progress (or `add` it there) and comment that work has
+begun with your `agentium:` ref. In a Dave agentic session, once the card
+exists and work on it starts in this session, also title the session with the
+card's full ref and link it to the card, so Dave's session list draws the row
+as the card's live chip and `nd agentium show` names the card:
+
+```bash
+ref=$(nd headway add "Cap the media cache" --board b --col in-progress --json | jq -r .ref)
+nd headway comment "$ref" "starting work ($AGENTIUM_SESSION): …"
+nd agentium rename "$AGENTIUM_SESSION" "$ref"
+nd agentium link "$AGENTIUM_SESSION" "$ref"
+```
+
+A session spawned for the card with `--title`/`--issue-url` (the `handoff`
+skill does) has both already; the two commands then say `(already)`.
+
 ## Typical workflow
 
 Move a card from In Progress to Done:

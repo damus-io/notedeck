@@ -35,6 +35,12 @@ a short TL;DR — not the card's full text.)
   `--issue-url headway:<board>/<word-id>` (the full ref, never a bare word-id —
   `spawn` rejects one). The card is then recorded on the session itself, so
   `nd agentium show` names it and `s` on the session in Dave opens it.
+- If the task has **no card yet**, title the session with a terse summary.
+  The new session makes the card when it starts (Work Tracking's *Before
+  starting work*), then renames itself to the card's ref and links itself:
+  `nd agentium rename "$AGENTIUM_SESSION" headway:<board>/<word-id>` and
+  `nd agentium link "$AGENTIUM_SESSION" headway:<board>/<word-id>`. Say so in
+  the prompt if its instructions might not.
 - If the invocation includes **`autowork`** (`/handoff autowork <task>`, or
   `--autowork`), the new session works on the `autowork` branch. Follow
   [*`autowork`: land on the `autowork` branch*](#autowork-land-on-the-autowork-branch)
